@@ -238,6 +238,7 @@ async function testReferenceDelivery(tool) {
   if (layoutValidation) assert.deepEqual(preview.graph, sourceGraph);
   const saved = await (await confirmInTestBrowser(waiting.confirmationUrl, cookie)).json();
   assert.equal(saved.status, 'added');
+  assert.equal(saved.discovery, 'not-required');
   const db = new DatabaseSync(path.join(root, 'state', 'local-mcp.sqlite'), { readOnly: true });
   let binding;
   let layoutProof;
@@ -605,7 +606,13 @@ try {
     const add = { requestId: 'monthly-cli-add', sourceRef: draft.id, candidateHash: identity.candidateHash };
     const waiting = await tool('flowkit_add_workflow', add);
     saved = await (await confirmInTestBrowser(waiting.confirmationUrl, cookie)).json();
-    assert.equal(saved.status, 'added');
+    if (nativeProfessional && saved.status === 'saved_pending_discovery') {
+      const publicationId = saved.publicationId;
+      saved = await tool('flowkit_add_workflow', add);
+      assert.equal(saved.publicationId, publicationId);
+    }
+    assert.equal(saved.status, 'added', JSON.stringify(saved));
+    assert.equal(saved.discovery, nativeProfessional ? 'active' : 'not-required');
     assert.deepEqual(await tool('flowkit_add_workflow', add), saved);
     if (professional) {
       await verifyApprovedSkillRun(exported, saved);

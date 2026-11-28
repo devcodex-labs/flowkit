@@ -767,9 +767,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       return dependencies.resolveRunProfessionalSkill?.(pin, scope);
     }
+    const discoveryBinding = nativeSkills?.discovery ?? dependencies.discovery;
     authorHost = await createWorkflowAuthorHost({ namespace, storageFile: storeFile, collectionIds: [collectionId], hostProfile,
       hostExecutionContracts: dependencies.hostExecutionContracts,
-      discovery: nativeSkills?.discovery ?? dependencies.discovery,
+      discovery: discoveryBinding,
       capabilityGraph: dependencies.capabilityGraph ?? localGraph?.registry,
       discoverCapabilities: dependencies.discoverCapabilities ?? (dependencies.capabilityGraph ? undefined : localGraph?.discoverAuthor),
       resolveCapabilityGraphContext: dependencies.resolveCapabilityGraphContext,
@@ -984,6 +985,32 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       status, collectionId, collectionName, workflowId: candidate.manifest.skillId,
       version: candidate.manifest.version, candidateHash: candidate.hash, ...extra
     });
+    // The Author publication is the authoritative saved receipt. An add result
+    // must not turn a readable approved version into a claim of native discovery.
+    function savedAddResult(candidate, requestId, receipt, original) {
+      const discovery = discoveryBinding ?
+        (receipt?.discovery === 'not-required' ? 'pending' : receipt?.discovery ?? 'not-checked') : 'not-required';
+      return resultFor(original ? (discovery === 'pending' ? 'saved_pending_discovery' : 'added') : 'already_added', candidate, {
+        requestId, destination: 'flowkit', discovery,
+        ...(receipt ? { publicationId: receipt.publicationId, draftId: receipt.draftId, previousHash: receipt.previousHash } : {})
+      });
+    }
+    // Only an unbound already-added result may be cached. A bound draft has
+    // an authoritative receipt, even when another request owns publication.
+    // Older add receipts may have cached 'added' before discovery was confirmed.
+    const completedAdd = operation => operation?.result && !operation.draftId;
+    async function recoverSavedAdd(draft, operation, requestId, signal) {
+      let receipt = draft.savedReceipt;
+      const original = receipt?.publicationId === operation.publicationId;
+      if (original && discoveryBinding && ['pending', 'not-required'].includes(receipt.discovery) && trustedDraft(draft)) {
+        // Publish replay already checks the exact fingerprint, current Host
+        // authorization and frozen snapshot; never allocate a new publication.
+        receipt = await authorHost.publish({ draftId: draft.id, candidateHash: draft.candidate.hash,
+          previousHash: draft.previousHash, expectedStateVersion: draft.stateVersion, reviewRef: draft.reviewReceipt.reviewRef,
+          approvalRef: draft.approvalReceipt.approvalRef, publicationId: operation.publicationId }, context, signal);
+      }
+      return savedAddResult(draft.candidate, requestId, receipt, original);
+    }
     const activeHash = draft => binding.store.readActive(collectionId, draft.candidate.manifest.skillId)?.hash ?? null;
     const changedTargetReason = '接收端当前版本已变更，请重新发起添加并复审。';
 
@@ -1024,7 +1051,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const operationKey = 'add:' + requestId;
       const prior = get(operationKey);
       if (prior && prior.material !== material) return { requestId, status: 'conflict', reason: '该请求 ID 已关联其他来源或版本。' };
-      if (prior?.result) return prior.result;
+      if (completedAdd(prior)) return prior.result;
       if (!prior?.draftId && !firstParty && !compatible(external)) return { requestId, status: 'rejected', reason: untrusted ?
         untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。' };
       const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(requestId).slice(7),
@@ -1043,7 +1070,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const installed = binding.store.readVersion(collectionId, skillId, incoming.hash) ??
           (issuer && binding.store.readVersion(collectionId, skillId, rebindImportedCandidate(external, { collectionId, skillId }).hash));
         if (installed) {
-          const result = resultFor('already_added', installed, { requestId, destination: 'flowkit' });
+          const result = savedAddResult(installed, requestId, undefined, false);
           put(operationKey, { ...operation, result });
           return result;
         }
@@ -1067,7 +1094,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         }
       }
       const current = get(operationKey);
-      if (current.result) return current.result;
+      if (completedAdd(current)) return current.result;
       if (current.draftId && (current.draftId !== draft.id || current.candidateHash !== draft.candidate.hash)) {
         return { requestId, status: 'conflict', reason: '添加请求已绑定其他候选，请使用新的请求 ID。' };
       }
@@ -1075,11 +1102,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       put(operationKey, bound);
       const existing = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, draft.candidate.hash);
       if (existing) {
-        const original = draft.savedReceipt?.publicationId === operation.publicationId;
-        const result = resultFor(original ? 'added' : 'already_added', draft.candidate, { requestId, destination: 'flowkit',
-          ...(original ? { publicationId: operation.publicationId } : {}) });
-        put(operationKey, { ...bound, result });
-        return result;
+        // The original publication remains authoritative; do not cache a
+        // transient discovery status or overwrite a newer recovery receipt.
+        return recoverSavedAdd(draft, operation, requestId, signal);
       }
       if (!trustedDraft(draft)) return { requestId, status: 'rejected', reason: untrustedReason };
       if (activeHash(draft) !== draft.previousHash) return { requestId, status: 'conflict', reason: changedTargetReason };
@@ -1106,10 +1131,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         if (/conflict|UNIQUE/i.test(error.code + ' ' + error.message)) return { requestId, status: 'conflict', reason: '同一目标版本正在变更或内容冲突。' };
         throw error;
       }
-      const visible = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, receipt.candidateHash);
-      const result = resultFor(visible ? 'added' : 'saved_pending_discovery', draft.candidate, { requestId, destination: 'flowkit', publicationId: receipt.publicationId });
-      if (visible) put(operationKey, { ...bound, result });
-      return result;
+      const saved = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, receipt.candidateHash);
+      if (!saved || receipt.status !== 'saved' || receipt.publicationId !== operation.publicationId) {
+        throw new Error('Original publication receipt or saved version is unavailable; reconcile the exact operation');
+      }
+      return savedAddResult(saved, requestId, receipt, true);
     }
 
     function present(draft) {

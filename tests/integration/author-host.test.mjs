@@ -350,7 +350,7 @@ test('I1 installed core performs actual parse/Plan/compile/review and atomically
   const approved = await f.host.recordApproval(approval, context);
   const publication = { ...approval, expectedStateVersion: approved.stateVersion, publicationId: 'save-1' };
   await assert.rejects(f.host.publish({ ...publication, candidateHash: 'wrong' }, context), /exact review/);
-  const saved = await f.host.publish(publication, context); assert.equal(saved.status, 'saved'); assert.equal(saved.discovery, 'pending');
+  const saved = await f.host.publish(publication, context); assert.equal(saved.status, 'saved'); assert.equal(saved.discovery, 'not-required');
   assert.equal(saved.collectionSnapshot, undefined);
   const replaySave = await f.host.publish(publication, context); assert.equal(replaySave.currentActive, ready.candidate.hash);
   const db = new DatabaseSync(path.join(f.directory, 'author.sqlite'), { readOnly: true });

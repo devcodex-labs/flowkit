@@ -38,7 +38,8 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       'When preparation returns a running draft, use flowkit_get_workflow_draft with its ID to get the result. ' +
       (workflowUi.recover ? 'For a draft with recovery information, use flowkit_recover_workflow before sending another turn. ' : '') +
       'Open the candidate preview for visual review and user confirmation. Use flowkit_export_workflow for the three files and ' +
-      'flowkit_add_workflow only for an explicit request to add the exact candidate or import a selected source.'
+      'flowkit_add_workflow only for an explicit request to add the exact candidate or import a selected source. ' +
+      'If it returns saved_pending_discovery, the approved version is already saved; retry the exact original request to recover discovery.'
   } : undefined);
   const baseUri = `skill://${namespace}/`;
 
@@ -263,7 +264,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       { collectionId: id, draftId: id, candidateHash: hash, exportReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         ...(workflowUi.relayout ? { layoutRevision: hash.optional() } : {}) },
       (input, ctx) => workflowUi.export(input, requestContext, ctx.signal));
-    tool('flowkit_add_workflow', 'Add a verified candidate or inspect the supported destinations for an external workflow.',
+    tool('flowkit_add_workflow', 'Add a verified candidate, inspect supported destinations, or retry discovery using the exact original add request.',
       { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional(),
         destination: z.enum(['flowkit','codex']).optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
   }

@@ -714,7 +714,7 @@ export async function createWorkflowAuthorHost(supplied) {
           }
           store.publishAtomically({ candidate: current.candidate, ...input });
         } finally { publishing = null; }
-        const saved = { publicationId: input.publicationId, fingerprint, ...binding, status: 'saved', discovery: 'pending',
+        const saved = { publicationId: input.publicationId, fingerprint, ...binding, status: 'saved', discovery: options.discovery ? 'pending' : 'not-required',
           sequence: state.nextPublicationSequence(current.collectionId), operationId: hash([meta.store_id, current.id, input.publicationId]),
           collectionSnapshot: store.readCollectionMetadata(current.collectionId, { limit: 10001 }), savedAt: new Date().toISOString() };
         saved.snapshotHash = hash(saved.collectionSnapshot);

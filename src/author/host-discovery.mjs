@@ -17,7 +17,9 @@ function expand(store, frozen) {
 /** Reconcile one immutable saved operation. A replay never writes the active Skill pointer. */
 export async function discoverPublication({ store, options, draftId, publicationId, context, signal, read, mutate, authorize }) {
   let draft = read(draftId), op = draft.publications[publicationId];
-  if (op.generationRemoved) return;
+  // No native/discovery binding is required for MCP-only publication. Keep
+  // its original receipt; do not change it merely because other versions exist.
+  if (op.generationRemoved || !options.discovery) return;
   const writeOp = operation => mutate(draftId, undefined, current => {
     const currentOp = current.publications[publicationId];
     operation(currentOp);

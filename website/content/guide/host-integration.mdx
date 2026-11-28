@@ -68,7 +68,7 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 ### 发现与清理
 
-写文件前持久固定全集合 snapshotHash、generationId 和路径，逐文件核验、flush、marker、rename 后，再 CAS Host 映射并读回 operationId/generation/root/manifestHash。失败如实 saved/discovery-pending；数据库、文件系统和 Host 映射不宣称跨系统原子。只续建已验证自有暂存；未知目录或用户改动保留。其他 Skill、目录或 active 变化时旧操作 superseded。
+写文件前持久固定全集合 snapshotHash、generationId 和路径，逐文件核验、flush、marker、rename 后，再 CAS Host 映射并读回 operationId/generation/root/manifestHash。配置了发现却未确认时如实 saved/discovery-pending；未配置发现的 MCP-only 发布为 discovery=not-required，不算发布失败。本机添加工具从原 Author publication 回执取得发现状态，pending 时用相同请求恢复原 publication；不会因批准库可读而直接报告原生发现成功。数据库、文件系统和 Host 映射不宣称跨系统原子。只续建已验证自有暂存；未知目录或用户改动保留。其他 Skill、目录或 active 变化时旧操作 superseded。
 
 集合 rename 的 reviewed plan 必须有 expectedSnapshotHash，绑定完整 readCollectionMetadata（含全部批准 Skill hashes）；按对象键排序后 JSON 编码、取 sha256: 摘要，同一事务复核。集合 ID 和旧 Artifact/Run pin 不变。
 

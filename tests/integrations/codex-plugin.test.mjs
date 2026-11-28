@@ -1687,6 +1687,152 @@ test('relayout is versioned and idempotent and preserves old signed downloads on
   assert.equal((await fetch(renewed.files.find(file => file.name === 'workflow.html').url)).status, 409);
 });
 
+test('local add recovers the original saved publication after native observation failure and restart', async t => {
+  let service, client, cookie;
+  t.after(async () => { await client?.close(); await service?.close(); });
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'state');
+  await mkdir(workspace);
+  const credential = 'fixture-native-add-recovery-credential', config = { listen: { port: 0 }, dataDir,
+    exportDir: path.join(root, 'exports'), codexSkillsWorkspace: workspace };
+  const modelBinding = monthlyTimesheetModel(), request = modelBinding.execution.request;
+  let visible = false, observations = 0, modelCalls = 0;
+  modelBinding.execution.request = (...args) => { modelCalls++; return request(...args); };
+  // The real native mapping adapter observes the actual owned directory.
+  // Only the Host catalog response is controlled; this is not live Codex.
+  const options = { credential, modelBinding, async readNativeSkillCatalog() {
+    observations++;
+    const entries = [];
+    if (visible) {
+      const skills = path.join(workspace, '.agents', 'skills');
+      for (const mapping of await readdir(skills)) {
+        const parent = path.join(skills, mapping, 'skills');
+        for (const name of await readdir(parent)) {
+          const file = path.join(parent, name, 'SKILL.md');
+          assert.match(await readFile(file, 'utf8'), /name:/);
+          entries.push({ name, description: name, path: file, scope: 'repo', enabled: true });
+        }
+      }
+    }
+    return { skills: entries, errors: [] };
+  } };
+  const connect = async () => {
+    service = await startLocalMcp(config, options);
+    client = new Client({ name: 'native-add-recovery', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    cookie = await browserIdentity(service);
+  };
+  const stop = async () => {
+    await client.close(); client = null;
+    assert.equal((await service.close()).closed, true); service = null;
+  };
+  const tool = async (name, args) => {
+    const response = await client.callTool({ name, arguments: args });
+    assert.ok(!response.isError, JSON.stringify(response)); return JSON.parse(response.content[0].text);
+  };
+  const stored = draftId => {
+    const db = new DatabaseSync(path.join(dataDir, 'author.sqlite'), { readOnly: true });
+    try {
+      const draft = JSON.parse(db.prepare('SELECT payload FROM fk_author_drafts WHERE draft_id=?').get(draftId).payload);
+      return { draft, receipt: draft.savedReceipt, versions: db.prepare('SELECT count(*) AS total FROM fk_author_versions').get().total };
+    } finally { db.close(); }
+  };
+  const approvals = () => {
+    const db = new DatabaseSync(path.join(dataDir, 'local-mcp.sqlite'), { readOnly: true });
+    try { return db.prepare("SELECT count(*) AS total FROM local_mcp WHERE key LIKE 'approval:%'").get().total; }
+    finally { db.close(); }
+  };
+  const create = async name => {
+    const draft = await tool('flowkit_start_workflow', { operation: 'create', requestId: name, goal: 'Review monthly timesheets.' });
+    const ready = await tool('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: name,
+      expectedStateVersion: draft.stateVersion, input: 'Review monthly timesheets.', target: { name } } });
+    assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready));
+    const args = { requestId: 'add-' + name, sourceRef: draft.id, candidateHash: ready.candidate.candidateHash };
+    const waiting = await tool('flowkit_add_workflow', args);
+    const result = await (await confirmInTestBrowser(waiting.confirmationUrl, cookie)).json();
+    return { args, result, draftId: draft.id };
+  };
+  await connect();
+  const first = await create('native-pending');
+  assert.equal(first.result.status, 'saved_pending_discovery');
+  assert.equal(first.result.discovery, 'pending');
+  assert.equal(first.result.draftId, first.draftId);
+  assert.equal(first.result.previousHash, null);
+  const original = stored(first.draftId);
+  assert.equal(original.receipt.publicationId, first.result.publicationId);
+  assert.equal(original.receipt.discovery, 'pending');
+  assert.ok(original.receipt.generation.generationId);
+  assert.equal(original.versions, 1);
+  assert.equal(approvals(), 1);
+  assert.equal((await approvedResources(client)).length, 1, 'MCP resources do not depend on native observation');
+  const identity = { draftId: first.draftId, candidateHash: first.args.candidateHash,
+    previousHash: null, publicationId: first.result.publicationId };
+  const queried = await tool('flowkit_review_candidate', identity);
+  assert.equal(queried.status, 'saved'); assert.equal(queried.discovery, 'pending');
+  const before = observations, calls = modelCalls;
+  const repeated = await tool('flowkit_add_workflow', first.args);
+  assert.deepEqual(repeated, first.result);
+  assert.ok(observations > before, 'The original pending publication is retried');
+  assert.equal(modelCalls, calls);
+  assert.equal(approvals(), 1);
+  assert.equal(stored(first.draftId).receipt.generation.generationId, original.receipt.generation.generationId);
+  const observed = observations;
+  const existing = await tool('flowkit_add_workflow', { ...first.args, requestId: 'different-request' });
+  assert.equal(existing.status, 'already_added');
+  assert.equal(existing.publicationId, first.result.publicationId);
+  assert.equal(existing.discovery, 'pending');
+  assert.equal(observations, observed, 'A different add request does not create or retry a publication');
+  await stop();
+  // Simulate the optimistic cached result produced by the previous implementation.
+  // The exact durable Author receipt, not the add cache, must win on restart.
+  const journal = new DatabaseSync(path.join(dataDir, 'local-mcp.sqlite'));
+  try {
+    const key = 'add:' + first.args.requestId;
+    const operation = JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
+    const { discovery: _discovery, ...oldResult } = first.result;
+    journal.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify({
+      ...operation, result: { ...oldResult, status: 'added' }
+    }), key);
+  } finally { journal.close(); }
+  visible = true;
+  await connect();
+  const recovered = await tool('flowkit_add_workflow', first.args);
+  assert.equal(recovered.status, 'added');
+  assert.equal(recovered.discovery, 'active');
+  assert.equal(recovered.publicationId, first.result.publicationId);
+  const finished = stored(first.draftId);
+  assert.equal(finished.receipt.generation.generationId, original.receipt.generation.generationId);
+  assert.equal(finished.receipt.operationId, original.receipt.operationId);
+  assert.equal(finished.versions, 1);
+  assert.equal(modelCalls, calls);
+  assert.equal(approvals(), 1);
+  assert.equal((await tool('flowkit_review_candidate', identity)).discovery, 'active');
+  assert.deepEqual(await tool('flowkit_add_workflow', first.args), recovered);
+  const refreshed = await tool('flowkit_add_workflow', { ...first.args, requestId: 'different-request' });
+  assert.equal(refreshed.status, 'already_added');
+  assert.equal(refreshed.discovery, 'active');
+  assert.equal(refreshed.publicationId, first.result.publicationId);
+
+  // A pending publication that lost the collection snapshot race is historical,
+  // not eligible to reactivate its old generation.
+  visible = false;
+  const older = await create('native-older');
+  assert.equal(older.result.status, 'saved_pending_discovery');
+  visible = true;
+  const newer = await create('native-newer');
+  assert.equal(newer.result.discovery, 'active');
+  const winner = stored(newer.draftId).receipt, afterNewer = observations;
+  const historical = await tool('flowkit_add_workflow', older.args);
+  assert.equal(historical.status, 'added');
+  assert.equal(historical.discovery, 'superseded');
+  assert.equal(historical.publicationId, older.result.publicationId);
+  assert.equal(observations, afterNewer);
+  assert.deepEqual(stored(newer.draftId).receipt.mappingReceipt, winner.mappingReceipt);
+  assert.equal(stored(newer.draftId).versions, 3);
+  assert.equal(approvals(), 3);
+});
+
 test('local MCP pins a validated model layout, confirms the candidate and replays the three-file export after restart', async t => {
   let service, client;
   t.after(async () => { await client?.close(); await service?.close(); });
@@ -1801,6 +1947,7 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   assert.equal((await approvedResources(client)).length, 0);
   const added = await (await confirmInTestBrowser(readyToAdd.confirmationUrl, cookie)).json();
   assert.equal(added.status, 'added');
+  assert.equal(added.discovery, 'not-required');
   assert.equal(added.candidateHash, args.candidateHash);
   assert.equal((await approvedResources(client)).length, 1);
   await client.close(); client = null;
