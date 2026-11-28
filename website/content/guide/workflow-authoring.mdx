@@ -70,7 +70,7 @@ bearer_token_env_var = "FLOWKIT_MCP_TOKEN"
 
 草稿若收到 `FKA_INTENT_BASELINE_REVIEW_REQUIRED`，请核对原请求与现有约束，再用新 turn ID 和 `reconfirmIntentBaseline: true` 提交复核后的输入。重确认时遇到模型失败或服务重启，可以继续使用新 turn ID 重确认。调用 Author SDK 时若收到 `FKA_INTENT_BASELINE_INVALID`，提供有效的 `baseline` 与 `baselineId`，或省略整对并使用草稿基线。约束在身份和语义一致时保留确认，实质变化后须重新确认。历史解释保留为参考，已批准的 Workflow Skill 和 Run 回执按原身份读取。
 
-原生模式保留工作区中普通 `SKILL.md` 的字节及可移植文本资源。专业节点通过当前 Codex 目录选择精确来源与摘要。复审读取精确正文作为证据，重开复审时重新检查授权和摘要。普通描述节点直接编排。`codexSkillsWorkspace` 启用时，原生目录由 Codex 负责发现；同一服务的独立获授权 MCP 客户端仍可使用标准 Resources 或协商的 Skills 扩展读取 FlowKit 批准库中的主入口和业务 Skill，不提供重复的自定义集合分页工具。仅支持 Tools 的 Host 需提供已授权的准确目标引用。
+原生模式保留工作区中普通 `SKILL.md` 的字节及可移植文本资源。专业节点优先复用已验证的候选：批准库与获授权的外部原生目录分别提供元数据，FlowKit 自身目录投影不重复作为候选。只读取实际匹配的正文，沿用现有 Host 预算，不以固定正文份数代替预算；正匹配不代表全库唯一。只有所有相关来源完成核对且无匹配、名称和逻辑 ID 均未占用才可起草新 Skill；目录故障、空短名单或预算不足不能证明不存在。明确选择必须核对精确来源、ID、版本和摘要，撤权不能改走另一来源。复审读取精确正文作为证据，重开复审时重新检查授权和摘要。普通描述节点直接编排。`codexSkillsWorkspace` 启用时，原生目录由 Codex 负责发现；同一服务的独立获授权 MCP 客户端仍可使用标准 Resources 或协商的 Skills 扩展读取 FlowKit 批准库中的主入口和业务 Skill，不提供重复的自定义集合分页工具。仅支持 Tools 的 Host 需提供已授权的准确目标引用。
 
 签名的三件导出可携带指向固定 Git 提交的 FlowKit 公开站点文档证据。接收端添加时仍核对来源、精确摘要和本地授权。文档是设计与复审的依据，批准的工作流只加载其实际运行所需的依赖。
 

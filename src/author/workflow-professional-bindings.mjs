@@ -1,4 +1,4 @@
-import { checkProfessionalSkill, prepareProfessionalSkill } from './professional-skills.mjs';
+import { checkProfessionalSkill, prepareProfessionalSkill, professionalMatchKey } from './professional-skills.mjs';
 import { isWorkflowId } from '../shared/contracts.mjs';
 
 /** Search always precedes drafting. Only Host-supplied material can become a Plan pin. */
@@ -8,14 +8,13 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
     id: `skill-${node.id}-${need.id}`, kind: 'resource-gap', blocking: true, relatedIntentIds: [],
     description: `${node.id}/${need.id}: ${reason}`,
     options: [
-      ...candidates.slice(0, 4).map(({ source, candidate: { manifest } }) => ({
+      ...candidates.slice(0, 3).map(({ source, candidate: { manifest } }) => ({
         value: JSON.stringify([source, manifest.skillId, manifest.version, manifest.digest]),
         label: `${manifest.name} ${manifest.version} (${source})`, reason: 'Use this exact approved Skill and source.'
       })),
-      { value: 'resolve-catalog', label: 'Review Skill access and selection', reason: 'Keep the workflow blocked until the required Skill can be verified.' },
+      { value: 'resolve-catalog', label: 'Review Skill access and selection', reason: 'Narrow the request by name or source, or provide an exact [source, ID, version, digest] pin; keep the workflow blocked until verified.' },
       { value: 'revise-workflow', label: 'Revise the workflow requirement', reason: 'Change the explicit Skill requirement in a new reviewed Plan.' }
-    ].slice(0, 5), recommended: candidates.length ? JSON.stringify([candidates[0].source, candidates[0].candidate.manifest.skillId,
-      candidates[0].candidate.manifest.version, candidates[0].candidate.manifest.digest]) : 'resolve-catalog'
+    ], recommended: 'resolve-catalog'
   });
   const issues = [], nodes = [];
   for (const node of proposal.nodes) {
@@ -32,7 +31,7 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
       const selection = selectionFor(node.id, id);
       const result = catalog && await read({ findProfessionalSkill: id }, () =>
         catalog.search({ id, description, selection, collection, requestContext, signal, selectCandidates, verifyApplicability }));
-      if (result?.denied === true || result?.complete !== true || !Array.isArray(result.matches) || result.matches.length > 32) {
+      if (result?.denied === true || !Array.isArray(result?.matches) || (!result.matches.length && result.complete !== true)) {
         issues.push(question(node, { id }, result?.denied ? 'Skill discovery was denied' : 'Skill discovery was incomplete or unavailable'));
         continue;
       }
@@ -42,13 +41,14 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
           throw new TypeError('Catalog matches must identify an approved Skill and authorized source');
         }
         checkProfessionalSkill(candidate);
-        if (candidate.manifest.format === 'codex-native' && !source.startsWith('codex-skill:')) {
-          throw new TypeError('An existing native Skill must bind to its exact Codex source');
+        if (candidate.manifest.format === 'codex-native' && !source.startsWith('codex-skill:') ||
+            source.startsWith('collection:') && source !== 'collection:' + candidate.manifest.collectionId) {
+          throw new TypeError('An existing Skill must bind to its exact authorized source');
         }
         return match;
       });
-      let matched = selection === undefined && matches.length === 1 ? matches[0] : matches.find(({ source, candidate: { manifest } }) =>
-        selection === JSON.stringify([source, manifest.skillId, manifest.version, manifest.digest]));
+      let matched = selection === undefined && matches.length === 1 ? matches[0] : matches.find(match =>
+        selection === professionalMatchKey(match));
       if (!matched && !matches.length && result.occupied) {
         issues.push(question(node, { id }, 'Existing Skill does not satisfy this procedure. Select a different Skill ID or review the existing one.'));
         continue;
@@ -82,7 +82,7 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
       }
       requiredSkills.push({ id: skillId, version });
       requirements.push({ kind: 'professional-skill', nodeId: node.id, needId: id, id: skillId, version, digest, source: matched.source,
-        required: true, lookup: { complete: true, matches: matches.length, resolution: matched.approved ? 'reuse-approved' : 'draft-after-no-match' },
+        required: true, lookup: { complete: result.complete === true, matches: matches.length, resolution: matched.approved ? 'reuse-approved' : 'draft-after-no-match' },
         ...(selection === undefined ? {} : { selection }) });
     }
     nodes.push({ ...node, options: { ...node.options, requiredSkills } });

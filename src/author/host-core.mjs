@@ -8,6 +8,7 @@ import { reviewStandardCandidate } from './standard-artifact.mjs';
 import { materializePlan, roleBearingKinds, validWorkflowRole } from './workflow-plan.mjs';
 import { executionContracts, pinExecutionContracts } from './execution-contracts.mjs';
 import { bindProfessionalNeeds } from './workflow-professional-bindings.mjs';
+import { professionalSelection } from './professional-skills.mjs';
 import { runArtifact } from '../runtime/run.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { authorError, isIntentModelOutputError } from './host-budget.mjs';
@@ -545,9 +546,15 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           proposal = await bindProfessionalNeeds(proposal, { catalog: collection && catalog, collection,
             requestContext, signal, read: ports.read, drafts: skillDrafts,
             selectionFor(nodeId, needId) {
-              const option = draft.questions.find(item => item.id === `skill-${nodeId}-${needId}`)?.options?.find(({ value, label }) =>
-                value.startsWith('[') && (value === turn.request.input.trim() || label === turn.request.input.trim()));
-              return option?.value ?? draft.plan?.resourceRequirements?.find(pin => pin.nodeId === nodeId && pin.needId === needId)?.selection;
+              const questionId = `skill-${nodeId}-${needId}`, input = turn.request.input.trim();
+              const pending = draft.questions.filter(item => item.id.startsWith('skill-'));
+              const option = pending.find(item => item.id === questionId)?.options?.find(({ value, label }) =>
+                value.startsWith('[') && (value === input || label === input));
+              // A bounded display cannot hide an otherwise authorized exact pin.
+              // An unlabelled exact input is unambiguous only for one pending Skill question.
+              const explicit = pending.length === 1 && pending[0].id === questionId && professionalSelection(input);
+              return option?.value ?? (explicit ? JSON.stringify(explicit) : undefined) ??
+                draft.plan?.resourceRequirements?.find(pin => pin.nodeId === nodeId && pin.needId === needId)?.selection;
             },
             async selectCandidates(need, entries) {
               const result = await ports.request({ flowkitProfessionalSkillSelection: { need, entries } });

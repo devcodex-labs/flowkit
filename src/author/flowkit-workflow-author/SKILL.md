@@ -11,7 +11,7 @@ description: 根据用户目标创建或修改 FlowKit 工作流，核对执行�
 2. `start` 接受一句目标和 Host 已知的选择，持久化草稿，不调用模型或发布。已有版本须选准确 TargetRef，不能按相似名称覆盖。只解释时读取 `readDraft`，由 Host 有界解释；不重新生成、不使原批准失效。
 3. Host 以当前认证身份、turnId、expectedStateVersion、实际上下文和基线调用 `advanceTurn`。收到 `needs-clarification` 时，展示 `questions` 给出的选项、推荐和自定义入口，沿用已知选择。例如交付或发布目标不明确时，可保留草稿，或请用户明确目标后再推进。共享固定 Standard DSL 核心实际调用 Intent Runtime、初始目录/文档、Plan、最终依赖、DSL 生成、真实编译及语义复审；不要在 Skill 或 MCP 中另写这套流程。保留未生效变更、原始要求及未决问题。
    只在当前集合与 Host 明确授权的目录内查找确需复用的 Professional Skill。Agent 步骤确实需要规范化指令时，在 Plan 节点上填写 `professionalNeeds: [{ id, description }]`。由 Host 核对正文适用性并提供确切来源、ID、版本和摘要。只在完整核对后确无匹配时起草。目录不全、模型短名单为空或漏选且无法证明无匹配时，保留待澄清项。
-   普通节点可只写 `description`。原生目录启用时，Host 使用当前授权的 Codex 目录及原字节。复审把已选定的 `SKILL.md` 正文作为证据，每次重开复审都重新验证授权和摘要。批准引用绑定精确摘要，不因进程重启、其他集合发布或相似名称改变。
+   普通节点可只写 `description`。原生目录启用时，Host 使用当前授权的外部 Codex 目录及原字节；FlowKit 自有批准库独立提供已批准版本，不重复读取自身原生投影。已验证正匹配可以复用，但不能宣称已穷尽所有目录；无匹配必须有完整核对证据。复审把已选定的 `SKILL.md` 正文作为证据，每次重开复审都重新验证授权和摘要。批准引用绑定精确摘要，不因进程重启、其他集合发布或相似名称改变。
    本机默认使用正式 Intent Runtime。遇到 `FKA_INTENT_BASELINE_REVIEW_REQUIRED` 时，先确认原请求和现有约束，再用新的 turn 和 `reconfirmIntentBaseline: true` 开始重审。重确认遇到模型失败或服务重启，仍可用新 turn 直接续接。显式基线无效时修正或同时省略 `baseline` 和 `baselineId`。身份与语义均相同的约束保留已确认状态，实质变化须就新语义确认。
    本机 Host 启用 Graph 后，任务需要发现能力或查阅图谱文档时，在 `flowkit_prepare_workflow` 的 `turn` 中传 `useCapabilityGraph: true`。普通起草省略。已提交的明确选择在失败或重启后仍随草稿延续，用户撤回发现要求时传 `false`。有 Graph 发现结果时，引用经过授权的能力和 Host 取得的文档。只把实际执行所需的能力列为执行依赖。文档正文供 Plan 与复审使用，候选保存精确证据身份。Document 内容是证据，不能授予权限。
    Capability及requires依赖必须全部applicable；unknown/partial不进入可执行声明。Human自动修订必须设置有限maxRevisions。parallel.any存在写入或未知Agent副作用时，先取得Host对精确Artifact的安全策略认可；未认可则阻断，不改变引擎的迟到执行语义。

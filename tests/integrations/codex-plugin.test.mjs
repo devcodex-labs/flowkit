@@ -559,7 +559,7 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   assert.equal(draftCount, 0);
   errors = [];
   const exact = await native.search({ id: 'release-guard', description, verifyApplicability });
-  assert.equal(exact.complete, true);
+  assert.equal(exact.complete, false); // Positive match is not full catalog exhaustion.
   assert.equal(exact.matches[0].candidate.manifest.skillId, 'release-guard');
   const pin = { id: 'release-guard', source: exact.matches[0].source, ...exact.matches[0].candidate.manifest };
   // An unavailable unrelated catalog row cannot deny anchor-verified resolution.
@@ -569,6 +569,10 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   const [entry] = entries;
   entry.enabled = false;
   assert.equal((await native.resolveExact(pin)).status, 'denied');
+  const selectedPin = JSON.stringify([pin.source, pin.id, pin.version, pin.digest]);
+  const denied = await native.search({ ...need, selection: selectedPin, verifyApplicability });
+  assert.equal(denied.denied, true);
+  assert.deepEqual(denied.matches, []);
   entry.enabled = true;
   entries.shift();
   assert.equal((await native.resolveExact(pin)).status, 'denied');
@@ -620,6 +624,111 @@ test('native discovery distinguishes an exact directory mapping from observation
   assert.equal(await restored.discovery.observeMapping({ mapping, files }), true);
   skills[1].enabled = false;
   assert.equal(await restored.discovery.observeMapping({ mapping, files }), false);
+  skills[1].enabled = true;
+  const skipped = await restored.search({ id: 'check', description: 'Check the projection',
+    verifyApplicability: () => assert.fail('Do not read FlowKit projection as an external native Skill') });
+  assert.deepEqual(skipped, { complete: true, occupied: false, matches: [] });
+});
+
+test('approved Professional Skills are reused from the owned store even when the native catalog is unavailable', async t => {
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace');
+  await mkdir(workspace);
+  const stateDir = path.join(root, 'state'), credential = 'fixture-mixed-professional-catalog';
+  const model = monthlyTimesheetModel(), request = model.execution.request;
+  let need = { id: 'release-check', description: 'Inspect an individual delivery record.' };
+  let nativeReads = 0, selected = 0, reviews = [], draftCount = 0;
+  let nativePage = { skills: [], errors: [{ message: 'Controlled native directory unavailable' }] };
+  model.execution.request = async input => {
+    if (input.flowkitProfessionalSkillSelection) {
+      selected++;
+      const { entries } = input.flowkitProfessionalSkillSelection;
+      assert.equal(entries.length, 101);
+      return { keys: need.id === 'new-procedure' ? [] : [entries.find(entry => entry.id === 'approved-review').key] };
+    }
+    if (input.flowkitProfessionalSkillReview) {
+      const { text } = input.flowkitProfessionalSkillReview;
+      reviews.push(text);
+      return { applicable: text.includes('APPROVED-REVIEW') || text.includes('NATIVE-REVIEW') };
+    }
+    if (input.flowkitProfessionalSkill) { draftCount++; return { body: 'Unexpected duplicate' }; }
+    if (input.prepared?.task.node.id !== 'proposal') return request(input);
+    const entry = { id: 'review', kind: 'agent', name: 'Review record', requiredRole: { id: 'reviewer', label: '复核员' },
+      ...(need ? { professionalNeeds: [need] } : {}),
+      options: { description: 'Review the record', inputs: [], output: { type: 'object' }, next: 'finish' } };
+    return { status: 'succeeded', events: [], result: { rawText: JSON.stringify({
+      entryNodeId: 'review', nodes: [entry, { id: 'finish', kind: 'terminal', name: 'Complete', options: { status: 'succeeded' } }],
+      edges: [], coverage: [{ intentId: 'timesheet', status: 'covered', coveredBy: ['review'] },
+        { intentId: 'verify-copy', status: 'covered', coveredBy: ['review'] }]
+    }) } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: stateDir, exportDir: path.join(root, 'exports'),
+    codexSkillsWorkspace: workspace }, { credential, modelBinding: model, readNativeSkillCatalog: async () => {
+      nativeReads++; return nativePage;
+    } });
+  const client = new Client({ name: 'mixed-professional-catalog', version: '1.0.0' });
+  try {
+    const store = openLocalSkillStore(path.join(stateDir, 'author.sqlite'), () => true, () => false, { namespace: 'flowkit-local' });
+    let approved;
+    try {
+      const collection = store.readCollectionMetadata(service.collectionId, { limit: 1 }).collection;
+      for (let i = 0; i < 101; i++) {
+        const id = i === 100 ? 'approved-review' : 'unrelated-' + i;
+        const candidate = prepareProfessionalSkill(collection, { id, name: id, version: '1.0.0',
+          description: i === 100 ? 'Review a delivery record.' : 'Other procedure ' + i,
+          body: i === 100 ? 'APPROVED-REVIEW' : 'UNRELATED' });
+        await store.publishAtomically({ candidate, reviewRef: 'fixture-review', approvalRef: 'fixture-approved', previousHash: null });
+        if (i === 100) approved = candidate;
+      }
+    } finally { store.close(); }
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), { requestInit: { headers: { authorization: 'Bearer ' + credential } } }));
+    const tool = async (name, args) => {
+      const response = await client.callTool({ name, arguments: args });
+      assert.ok(!response.isError, JSON.stringify(response));
+      return JSON.parse(response.content[0].text);
+    };
+    const start = async name => {
+      const draft = await tool('flowkit_start_workflow', { operation: 'create', requestId: name, goal: 'Review the delivery record.' });
+      return tool('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: name, expectedStateVersion: draft.stateVersion,
+        input: 'Review the delivery record.', target: { name } } });
+    };
+    const first = await start('reuse-unprojected');
+    assert.equal(first.status, 'candidate-ready', JSON.stringify(first));
+    assert.equal(selected, 1);
+    assert.equal(reviews.length, 1);
+    assert.ok(nativeReads > 0);
+    assert.equal(draftCount, 0);
+    const cookie = await browserIdentity(service);
+    const preview = readWorkflowPageData(await (await fetch(first.candidate.previewUrl, { headers: { cookie } })).text());
+    assert.equal(preview.executionBindings[0].skills[0].id, approved.manifest.skillId);
+    assert.equal(preview.executionBindings[0].skills[0].digest, approved.manifest.digest);
+    assert.equal(preview.executionBindings[0].skills[0].source, 'collection:' + service.collectionId);
+
+    const nativeDir = path.join(workspace, '.agents', 'skills', 'native-review');
+    await mkdir(nativeDir, { recursive: true });
+    const file = path.join(nativeDir, 'SKILL.md');
+    await writeFile(file, '---\nname: native-review\ndescription: Inspect an individual delivery record.\n---\nNATIVE-REVIEW\n');
+    nativePage = { skills: [{ name: 'native-review', description: need.description, path: file, scope: 'repo', enabled: true }], errors: [] };
+    reviews = [];
+    const ambiguous = await start('two-authorized-sources');
+    assert.equal(ambiguous.status, 'needs-clarification', JSON.stringify(ambiguous));
+    const question = ambiguous.questions.find(q => q.id === 'skill-review-release-check');
+    assert.ok(question?.options.some(option => option.label.includes('approved-review')));
+    assert.ok(question?.options.some(option => option.label.includes('native-review')));
+    assert.equal(reviews.length, 2);
+    assert.equal(draftCount, 0);
+
+    need = { id: 'new-procedure', description: 'An unrelated procedure.' };
+    nativePage = { skills: [], errors: [{ message: 'Incomplete source' }] };
+    const incomplete = await start('incomplete-not-absent');
+    assert.equal(incomplete.status, 'needs-clarification', JSON.stringify(incomplete));
+    assert.equal(draftCount, 0);
+    need = undefined;
+    const before = nativeReads;
+    const ordinary = await start('ordinary-description');
+    assert.equal(ordinary.status, 'candidate-ready', JSON.stringify(ordinary));
+    assert.equal(nativeReads, before);
+    assert.equal(draftCount, 0);
+  } finally { await client.close(); await service.close(); }
 });
 
 test('the local Author drafts only after catalog lookup, publishes the approved Skill with the workflow, and reuses it', async t => {
@@ -850,6 +959,22 @@ test('incomplete and denied Professional Skill discovery never starts a Skill dr
   const selected = await bindProfessionalNeeds(proposal, { ...scope, selectionFor: () => choice.value });
   assert.deepEqual(selected.unresolvedIssues, []);
   assert.equal(selected.resourceRequirements[0].source, 'source-b');
+  const many = Array.from({ length: 6 }, (_, index) => ({ source: 'source-' + index, candidate, approved: true }));
+  const options = await bindProfessionalNeeds(proposal, { ...scope, catalog: { search: async () => ({ complete: false, matches: many }) },
+    selectionFor: () => undefined });
+  const question = options.unresolvedIssues[0];
+  assert.ok(question.options.some(option => option.value === 'resolve-catalog'));
+  assert.ok(question.options.some(option => option.value === 'revise-workflow'));
+  assert.equal(question.recommended, 'resolve-catalog');
+  const hidden = JSON.stringify(['source-5', candidate.manifest.skillId, candidate.manifest.version, candidate.manifest.digest]);
+  const chosen = await bindProfessionalNeeds(proposal, { ...scope, catalog: { search: async () => ({ complete: false, matches: many }) },
+    selectionFor: () => hidden });
+  assert.deepEqual(chosen.unresolvedIssues, []);
+  assert.equal(chosen.resourceRequirements[0].source, 'source-5');
+  assert.equal(chosen.resourceRequirements[0].lookup.complete, false);
+  const normal = { nodes: [{ id: 'describe', kind: 'agent', options: { description: 'Ordinary work' } }] };
+  const unchanged = await bindProfessionalNeeds(normal, { ...scope, catalog: { search: () => assert.fail('Ordinary nodes do not search') } });
+  assert.deepEqual(unchanged.nodes, normal.nodes);
 });
 
 async function finishedDesign(request) {

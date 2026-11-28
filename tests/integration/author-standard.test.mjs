@@ -17,7 +17,7 @@ import { stageCollectionForDiscovery,removeCollectionGeneration } from '../../sr
 import { collectionSkill, planCollectionRename, planNewCollection, verifiedCollectionPlan } from '../../src/author/collections.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
-import { planProfessionalSkills, prepareProfessionalSkill, publishProfessionalSkill } from '../../src/author/professional-skills.mjs';
+import { matchProfessionalCandidates, mergeProfessionalSearchResults, professionalMatchKey, prepareProfessionalSkill, publishProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { startAuthorDraft } from '../../src/author/draft.mjs';
 import { createWorkflowPlan, materializePlan } from '../../src/author/workflow-plan.mjs';
 import { checkCandidate, prepareStandardSkill, publishStandardSkill,reviewStandardCandidate } from '../../src/author/standard-artifact.mjs';
@@ -576,6 +576,10 @@ test('approved collection generation exposes a two-layer tree and preserves prev
     { ...metadata, resources: { 'references/checklist.md': 'Review the public API.' } });
   grants.set('professional', professional.hash);
   await publishProfessionalSkill(professional, { reviewRef: 'reviewed', approvalRef: 'professional', previousHash: null }, store);
+  const filtered = store.readCollectionMetadata(id, { limit: 1, includeProfessionalDescription: true, professionalNeedId: 'unrelated-need' });
+  assert.deepEqual(filtered.skills.map(({ manifest }) => manifest.kind), ['professional']);
+  const collision = store.readCollectionMetadata(id, { professionalNeedId: options.skillId });
+  assert.ok(collision.skills.some(({ manifest }) => manifest.skillId === options.skillId && manifest.kind !== 'professional'));
   const approved = await stageCollectionForDiscovery(store, id, hostReadRoot);
   assert.deepEqual((await readdir(path.join(approved.directory, 'skills'))).sort(), ['project-flows', options.name, 'review'].sort());
   assert.equal(await readFile(path.join(approved.directory, 'skills', 'project-flows', 'SKILL.md'), 'utf8'), initial.destination.rootSkill);
@@ -694,41 +698,78 @@ test('OpenAI native Skill transport scopes the upload and verifies the published
   assert.deepEqual(requests.map(([method]) => method), ['POST', 'GET', 'GET', 'GET']);
 });
 
-test('Professional Skill planning reads only matching authorized second-layer bodies and reuses one Skill', async () => {
+test('Professional matching reads selected bodies, separates positive evidence from absence and preserves exact pins', async () => {
   const { destination: collection } = planNewCollection({ name: 'team' }, [], () => null);
-  const digest = artifactDigest('test skill files');
-  const skill = { collectionId: collection.id, id: 'review', name: 'review', kind: 'professional',
-    path: 'team/skills/review/SKILL.md', description: 'Review changes', version: '1.0.0', digest };
-  const read = [];
-  const pages = [];
-  const host = {
-    listProfessionalMetadata({ collectionId, cursor }) {
-      assert.equal(collectionId, collection.id);
-      pages.push(cursor);
-      if (cursor === null) return { items: [
-        { ...skill, collectionId: 'other-collection' },
-        { ...skill, name: 'nested', path: 'team/skills/review/skills/nested/SKILL.md' },
-        { ...skill, name: 'scripts', path: 'team/skills/scripts/SKILL.md' },
-        { ...skill, name: 'workflow', kind: 'workflow', path: 'team/skills/workflow/SKILL.md' },
-      ], nextCursor: 'next' };
-      return { items: [skill], nextCursor: null };
+  const source = 'collection:' + collection.id;
+  const need = { id: 'review-request', description: 'Inspect an individual record' };
+  const rows = Array.from({ length: 101 }, (_, i) => ({ id: 'skill-' + i, name: 'skill-' + i,
+    description: i === 100 ? 'Review one record' : 'Other procedure ' + i, source }));
+  const reads = [], verified = [];
+  const create = row => prepareProfessionalSkill(collection, { ...row, version: '1.0.0', body: 'Approved procedure.' });
+  const ports = { readCandidate: row => { reads.push(row.id); return create(row); },
+    selectCandidates: (_need, entries) => {
+      assert.equal(entries.length, 101);
+      assert.ok(entries.every(entry => !Object.hasOwn(entry, 'files')));
+      return [entries.find(row => row.id === 'skill-100').key];
     },
-    matchesMetadata: (need, item) => need.id.includes('review') && item.description === 'Review changes',
-    readProfessionalSkill: ({ skillId }) => { read.push(skillId); return 'Review changes and tests'; },
-    confirmApplicability: (_need, body) => body.includes('and tests')
-  };
-  const budget = { maxPages: 2, maxBodies: 1 };
-  assert.deepEqual(await planProfessionalSkills(collection, { id: 'work', professionalNeeds: [] }, host, budget),
-    { reuse: [], unmatched: [], conflicts: [] });
-  assert.deepEqual(pages, []);
-  const plan = await planProfessionalSkills(collection, { id: 'work', professionalNeeds: [{ id: 'review-api' },
-    { id: 'review-tests' }, { id: 'translate' }] }, host, budget);
-  assert.deepEqual(plan, { reuse: [{ nodeId: 'work', id: 'review', version: '1.0.0', digest }],
-    unmatched: [{ id: 'translate' }], conflicts: [] });
-  assert.deepEqual(read, ['review']);
-  assert.deepEqual(pages, [null, 'next']);
-  await assert.rejects(planProfessionalSkills(collection, { id: 'work', professionalNeeds: [{ id: 'review' }] }, host,
-    { ...budget, maxPages: 1 }), /exhausted its page budget/);
+    verifyApplicability: (_need, candidate) => { verified.push(candidate.manifest.skillId); return candidate.manifest.skillId === 'skill-100'; } };
+  const positive = await matchProfessionalCandidates(need, rows, ports);
+  assert.equal(positive.complete, false);
+  assert.equal(positive.matches[0].candidate.manifest.skillId, 'skill-100');
+  assert.deepEqual(reads, ['skill-100']);
+  assert.deepEqual(verified, reads);
+  const pin = professionalMatchKey(positive.matches[0]);
+  const exact = await matchProfessionalCandidates(need, rows, { ...ports, selection: pin,
+    selectCandidates: () => assert.fail('Exact selection must not shortlist again') });
+  assert.equal(exact.complete, false);
+  assert.equal(professionalMatchKey(exact.matches[0]), pin);
+  const before = verified.length;
+  const changed = await matchProfessionalCandidates(need, rows, { ...ports, selection: pin.replace('1.0.0','2.0.0') });
+  assert.deepEqual(changed.matches, []);
+  assert.equal(changed.complete, false);
+  assert.equal(verified.length, before, 'A stale pin cannot be replaced by another version');
+  for (const selectCandidates of [() => [], () => ['invalid'], (_need, entries) => [entries[0].key]]) {
+    const result = await matchProfessionalCandidates(need, rows, { ...ports, selectCandidates, verifyApplicability: () => false });
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.matches, []);
+  }
+  const samePurpose = rows.slice(0, 6).map(row => ({ ...row, description: need.description }));
+  let checked = 0;
+  const absent = await matchProfessionalCandidates(need, samePurpose, { ...ports,
+    verifyApplicability: () => { checked++; return false; } });
+  assert.equal(checked, 6, 'No fixed four-body cutoff');
+  assert.equal(absent.complete, true);
+  assert.deepEqual(absent.matches, []);
+  checked = 0;
+  const limited = await matchProfessionalCandidates(need, samePurpose, { ...ports, verifyApplicability: () => {
+    if (++checked === 3) throw Object.assign(new Error('Guarded request budget'), { code: 'FKA_BUDGET_EXHAUSTED' });
+    return false;
+  } });
+  assert.equal(checked, 3);
+  assert.equal(limited.complete, false);
+  assert.deepEqual(limited.matches, []);
+  assert.equal((await matchProfessionalCandidates(need, [], { ...ports, inventoryComplete: false })).complete, false);
+  assert.equal((await matchProfessionalCandidates(need, [], ports)).complete, true);
+});
+
+test('independent Professional sources retain verified matches without claiming incomplete inventory is absent', () => {
+  const { destination: collection } = planNewCollection({ name: 'team' }, [], () => null);
+  const candidate = prepareProfessionalSkill(collection, { id: 'review', name: 'review', description: 'Review changes',
+    version: '1.0.0', body: 'Review and record the evidence.' });
+  const local = { source: 'collection:' + collection.id, candidate, approved: true };
+  const external = { source: 'source-b', candidate, approved: true };
+  const unavailable = { complete: false, matches: [] };
+  const positive = mergeProfessionalSearchResults([{ complete: true, matches: [local] }, unavailable]);
+  assert.equal(positive.complete, false);
+  assert.deepEqual(positive.matches, [local]);
+  const multiple = mergeProfessionalSearchResults([{ complete: true, matches: [local] }, { complete: false, matches: [external, local] }]);
+  assert.equal(multiple.complete, false);
+  assert.deepEqual(multiple.matches, [local, external]);
+  const denied = mergeProfessionalSearchResults([{ complete: true, matches: [local] }, { denied: true, matches: [external] }]);
+  assert.deepEqual(denied.matches, [local]);
+  assert.equal(denied.complete, false);
+  assert.equal(mergeProfessionalSearchResults([unavailable, { complete: true, matches: [] }]).complete, false);
+  assert.equal(mergeProfessionalSearchResults([{ complete: true, matches: [] }, { complete: true, matches: [] }]).complete, true);
 });
 
 test('candidate retains the effective intent and Plan identity and rejects a changed entry', async t => {

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { artifactDigest, professionalSkillFileHashes } from '../src/shared/artifact-identity.mjs';
 import { validateSkillName } from '../src/author/skill-document.mjs';
 import { collectionRootSkillPath } from '../src/author/collections.mjs';
+import { matchProfessionalCandidates, professionalSelection } from '../src/author/professional-skills.mjs';
 import { readRegularResource } from '../src/runtime/task-resources.mjs';
 
 const inside = (root, file) => {
@@ -101,7 +102,7 @@ async function nativeCandidate(entry, file, collection, signal) {
 }
 
 /** Adapt the authority of one explicitly authorized workspace to the existing publication and Skill ports. */
-export async function createLocalCodexSkills({ workspace, root, collection, get, put, readManaged, readCatalog = codexSkills }) {
+export async function createLocalCodexSkills({ workspace, root, collection, get, put, readCatalog = codexSkills }) {
   if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) throw new TypeError('codexSkillsWorkspace must be an absolute directory');
   const cwd = await realpath(workspace);
   const agents = path.join(cwd, '.agents');
@@ -148,13 +149,6 @@ export async function createLocalCodexSkills({ workspace, root, collection, get,
       (inside(cwd, entry.path) || inside(root, entry.path));
   }
 
-  async function managedSkill(entry, file, mapping) {
-    if (!mapping || path.dirname(path.dirname(file)) !== path.join(mapping.target, 'skills')) return null;
-    const stored = readManaged?.(mapping.receipt, path.basename(path.dirname(file)));
-    if (!stored || stored.manifest.kind !== 'professional' || entry.name !== stored.manifest.name) return null;
-    return stored;
-  }
-
   async function resolveExact(pin, { signal } = {}) {
     if (!pin.source?.startsWith('codex-skill:')) return { status: 'unavailable' };
     try {
@@ -163,6 +157,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, get,
       for (const entry of page.skills ?? []) {
         if (!allowedEntry(entry) || entry.name !== pin.id) continue;
         const catalogPath = path.resolve(entry.path);
+        if (inside(active, catalogPath) || inside(root, catalogPath)) continue;
         const sameCatalogPath = nativeSource(catalogPath) === pin.source || catalogPath === remembered?.catalogPath;
         let file;
         try { file = await realpath(entry.path); }
@@ -242,56 +237,49 @@ export async function createLocalCodexSkills({ workspace, root, collection, get,
         return true;
       })
     },
-    async search({ id, description, selection, selectCandidates, verifyApplicability, signal }) {
+    async search(scope) {
+      const { id, description, signal } = scope;
       try {
+        const selected = professionalSelection(scope.selection);
+        if (selected?.[0].startsWith('codex-skill:')) {
+          const [source, skillId, version, digest] = selected;
+          const resolved = await resolveExact({ source, id: skillId, version, digest }, { signal });
+          if (resolved.status !== 'resolved') return { complete: false, matches: [], denied: resolved.status === 'denied' };
+          const candidate = resolved.value.candidate;
+          return matchProfessionalCandidates({ id, description }, [{ source, id: skillId,
+            name: candidate.manifest.name, description: candidate.manifest.description }], { ...scope,
+            inventoryComplete: false, readCandidate: () => candidate });
+        }
         const page = await readCatalog(cwd, signal);
-        if (page.errors?.length || !Array.isArray(page.skills)) return { complete: false };
-        const mapping = await withMapping(mapped);
+        if (!Array.isArray(page.skills)) return { complete: false, matches: [] };
+        let inventoryComplete = !page.errors?.length, occupied = false;
         const entries = new Map();
-        let occupied = false;
         for (const entry of page.skills.filter(allowedEntry)) {
+          const catalogPath = path.resolve(entry.path);
+          // Our publication is a projection, not a second authority.
+          if (inside(active, catalogPath) || inside(root, catalogPath)) continue;
+          if (entry.enabled === false) { occupied ||= entry.name === id; continue; }
+          let file;
+          try { file = await realpath(entry.path); }
+          catch { inventoryComplete = false; continue; }
+          if (inside(root, file)) continue;
+          if (!inside(cwd, file)) { inventoryComplete = false; continue; }
           occupied ||= entry.name === id;
-          if (entry.enabled === false) continue;
-          if (typeof entry.description !== 'string' || !entry.description.trim()) return { complete: false };
-          const file = await realpath(entry.path);
-          if (!inside(cwd, file) && !inside(root, file)) continue;
-          if (mapping && file === path.join(path.dirname(mapping.target), collectionRootSkillPath(collection))) continue;
-          const stored = inside(root, file) ? await managedSkill(entry, file, mapping) : null;
-          if (inside(root, file) && !stored) continue;
-          const source = stored ? 'collection:' + collection.id : nativeSource(file);
-          const logicalId = stored?.manifest.skillId ?? entry.name;
-          occupied ||= logicalId === id;
-          entries.set(JSON.stringify([source, logicalId]), { entry, source, file, stored, logicalId });
+          if (typeof entry.description !== 'string' || !entry.description.trim()) { inventoryComplete = false; continue; }
+          const source = nativeSource(file);
+          entries.set(JSON.stringify([source, entry.name]), { id: entry.name, name: entry.name,
+            description: entry.description, source, entry, file });
         }
-        if (!entries.size) return { complete: true, occupied, matches: [] };
-        const selected = selection && JSON.stringify(JSON.parse(selection).slice(0, 2));
-        const exact = [...entries].filter(([, item]) => item.logicalId === id || item.entry.description === description).map(([key]) => key);
-        const shortlist = selected && entries.has(selected) ? [selected] :
-          entries.size === 1 ? [...entries.keys()] :
-            await selectCandidates?.({ id, description }, [...entries].map(([key, { entry, logicalId, source }]) =>
-              ({ key, id: logicalId, name: entry.name, description: entry.description, source })));
-        if (!Array.isArray(shortlist) && !exact.length) return { complete: false };
-        const keys = [...new Set([...(shortlist ?? []), ...exact])];
-        if (keys.some(key => !entries.has(key))) return { complete: false };
-        const matches = [];
-        for (const key of keys) {
-          signal?.throwIfAborted();
-          const { entry, file, source, stored } = entries.get(key);
-          const observed = await nativeCandidate(entry, file, collection, signal);
-          if (stored && stored.manifest.digest !== observed.manifest.digest) return { complete: false };
-          const candidate = stored ?? observed;
-          const applicable = await verifyApplicability({ id, description }, candidate);
-          if (typeof applicable !== 'boolean') return { complete: false };
-          if (applicable) {
-            if (!stored) put?.(sourceKey(source), { catalogPath: path.resolve(entry.path), file });
-            matches.push({ candidate, source, approved: true });
-          }
+        const result = await matchProfessionalCandidates({ id, description }, [...entries.values()], { ...scope,
+          inventoryComplete, occupied, readCandidate: ({ entry, file }) => nativeCandidate(entry, file, collection, signal) });
+        for (const match of result.matches) {
+          const { entry, file } = entries.get(JSON.stringify([match.source, match.candidate.manifest.skillId]));
+          put?.(sourceKey(match.source), { catalogPath: path.resolve(entry.path), file });
         }
-        // Metadata shortlists permit positive reuse, but only a complete search proves absence.
-        return { complete: matches.length > 0 || keys.length === entries.size, occupied, matches };
+        return result;
       } catch (error) {
-        if (signal?.aborted) throw error;
-        return { complete: false };
+        if (signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+        return { complete: false, matches: [] };
       }
     },
     resolveExact,

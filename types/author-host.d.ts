@@ -133,6 +133,7 @@ export interface AuthorHostOptions {
       selectCandidates?(need: { id: string; description: string },
         entries: { key: string; id: string; name: string; description: string; source: string }[]): Promise<string[] | null>;
       verifyApplicability(need: { id: string; description: string }, candidate: AuthorProfessionalSkill): Promise<boolean | null> }): Promise<{
+      /** True only when all relevant authorized candidates were checked. A verified positive match can exist even when false. */
       complete?: boolean; denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
   };
   resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope): Promise<{

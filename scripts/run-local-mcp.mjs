@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createWorkflowAuthorHost } from '../dist/host.mjs';
-import { checkProfessionalSkill, planProfessionalSkills, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
+import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalSearchResults, professionalSelection, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
 import { during } from '../src/runtime/tasks.mjs';
@@ -269,16 +269,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const provider = config.authorProvider ?? 'codex';
     const nativeSkills = config.codexSkillsWorkspace === undefined ? undefined : await createLocalCodexSkills({
       workspace: config.codexSkillsWorkspace, root: path.join(dataDir, 'codex-skill-generations'),
-      collection: collectionPlan.destination, get, put,
-      readManaged: (mapping, name) => {
-        const entry = binding.store.authorTransaction(state => {
-          const op = state.findPublication(mapping.operationId);
-          if (op?.snapshotHash !== mapping.snapshotHash || op.generation?.manifestHash !== mapping.manifestHash ||
-              op.generation?.generationId !== mapping.generationId) return null;
-          return op.collectionSnapshot?.skills.find(({ manifest }) => manifest.name === name && manifest.kind === 'professional');
-        });
-        return entry && binding.store.readVersion(collectionId, entry.manifest.skillId, entry.hash);
-      }
+      collection: collectionPlan.destination, get, put, readCatalog: dependencies.readNativeSkillCatalog
     });
     if (!dependencies.modelBinding && provider === 'codex') modelWorkspace = await mkdtemp(path.join(tmpdir(), 'flowkit-local-model-'));
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
@@ -695,72 +686,74 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
     const skillSource = 'collection:' + collectionId;
     const localProfessionalSkills = {
-      collection: ({ collectionId: scope }) => scope === collectionId ? collectionPlan.destination : null,
-      async search({ id, description, collection, verifyApplicability, signal }) {
+      collection: ({ collectionId: scope }) => scope === collectionId ? binding.store.readCollectionMetadata(scope, { limit: 1 })?.collection ?? null : null,
+      async search(scope) {
+        const { id, description, collection, selection, signal } = scope;
         if (collection.id !== collectionId) return { denied: true };
-        const snapshot = binding.store.readCollectionMetadata(collection.id, { limit: 1001, includeProfessionalDescription: true });
-        if (!snapshot || snapshot.skills.length === 1001) return { complete: false };
-        const skills = snapshot.skills.map(({ manifest }) => manifest).filter(manifest => manifest.kind === 'professional');
-        const exact = [], samePurpose = [], other = [];
-        const normalize = value => value?.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-        const purpose = normalize(description);
-        for (const skill of skills) {
-          if (skill.skillId === id || skill.name === id) exact.push(skill);
-          else if (normalize(skill.description) === purpose) samePurpose.push(skill);
-          else other.push(skill);
+        const pin = professionalSelection(selection);
+        const toEntry = ({ manifest, hash }) => ({ ...manifest, hash, id: manifest.skillId, source: skillSource });
+        let entries, inventoryComplete, occupied;
+        if (pin && pin[0] === skillSource) {
+          const selected = binding.store.readActive(collectionId, pin[1]);
+          entries = selected?.manifest.kind === 'professional' ? [toEntry(selected)] : [];
+          inventoryComplete = false;
+          occupied = !!selected;
+        } else {
+          // Filter before limiting: unrelated Workflow assets do not consume
+          // the Professional inventory; possible name/ID collisions still count.
+          const snapshot = binding.store.readCollectionMetadata(collectionId, {
+            limit: 10001, includeProfessionalDescription: true, professionalNeedId: id
+          });
+          if (!snapshot) return { complete: false, matches: [] };
+          inventoryComplete = snapshot.skills.length < 10001;
+          occupied = snapshot.collection.name === id || snapshot.skills.some(({ manifest }) =>
+            manifest.skillId === id || manifest.name === id);
+          entries = snapshot.skills.filter(({ manifest }) => manifest.kind === 'professional').map(toEntry);
         }
-        const candidates = new Map();
-        const maxBodies = 4;
-        let checked = 0, uncertain = false;
-        for (const group of [exact, samePurpose, other]) {
-          if (!group.length) continue;
-          checked += group.length;
-          if (checked > maxBodies) return { complete: false };
-          const result = await planProfessionalSkills(collection, { id, professionalNeeds: [{ id, description }] }, {
-            listProfessionalMetadata: async () => ({ nextCursor: null, items: group.map(manifest => ({
-              ...manifest, id: manifest.skillId, path: `${collection.directory}/skills/${manifest.name}/SKILL.md`
-            })) }),
-            matchesMetadata: () => true,
-            readProfessionalSkill: ({ collectionId: scope, skillId, version, digest }) => {
-              const candidate = binding.store.readProfessionalVersion(scope, skillId, version);
-              if (!candidate || candidate.manifest.digest !== digest) throw new Error('Exact catalog Skill disappeared');
-              checkProfessionalSkill(candidate);
-              return candidate;
-            },
-            async confirmApplicability(need, candidate, item) {
-              signal?.throwIfAborted();
-              let compatible;
-              try {
-                compatible = dependencies.confirmProfessionalSkill ? await dependencies.confirmProfessionalSkill({ need, candidate, item }) :
-                  await verifyApplicability(need, candidate);
-              } catch (error) {
-                if (error.code !== 'FKA_BUDGET_EXHAUSTED') throw error;
-              }
-              if (compatible === true) candidates.set(item.id, candidate);
-              if (typeof compatible !== 'boolean') uncertain = true;
-              return compatible === true;
-            }
-          }, { maxPages: 1, maxBodies });
-          if (uncertain) return { complete: false };
-          const matches = result.conflicts[0]?.candidates ?? result.reuse;
-          if (matches.length) return { complete: true,
-            matches: matches.map(({ id }) => ({ candidate: candidates.get(id), source: skillSource, approved: true })) };
-        }
-        return { complete: true, occupied: exact.length > 0, matches: [] };
+        return matchProfessionalCandidates({ id, description }, entries, { ...scope, inventoryComplete, occupied,
+          readCandidate(entry) {
+            const candidate = binding.store.readActive(collectionId, entry.id);
+            return candidate?.hash === entry.hash ? candidate : null;
+          },
+          async verifyApplicability(need, candidate, entry) {
+            signal?.throwIfAborted();
+            return dependencies.confirmProfessionalSkill ? await dependencies.confirmProfessionalSkill({ need, candidate,
+              item: { ...entry, path: `${collection.directory}/skills/${entry.name}/SKILL.md` } }) :
+              await scope.verifyApplicability(need, candidate);
+          }
+        });
       }
     };
     const professionalSkillCatalog = {
       collection: localProfessionalSkills.collection,
       async search(scope) {
-        const local = await (nativeSkills ?? localProfessionalSkills).search(scope);
-        const external = await dependencies.professionalSkillCatalog?.search(scope);
-        if (!external) return local;
-        if (local.complete !== true || external.complete !== true || !Array.isArray(external.matches) || external.denied) {
-          return { complete: false, denied: local.denied || external.denied };
+        const pin = professionalSelection(scope.selection);
+        // A selected owned pin is resolved only through its authority, never
+        // through an external catalog returning a stale copy.
+        if (pin?.[0] === skillSource) return localProfessionalSkills.search(scope);
+        const results = [];
+        async function search(catalog, external = false) {
+          if (!catalog) return;
+          scope.signal?.throwIfAborted();
+          try {
+            let result = await catalog.search(scope);
+            if (external && Array.isArray(result?.matches)) {
+              result = { ...result, matches: result.matches.filter(match => match.source !== skillSource) };
+            }
+            results.push(result);
+          } catch (error) {
+            if (scope.signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+            results.push({ complete: false, matches: [] });
+          }
         }
-        const matches = [...local.matches, ...external.matches];
-        return { complete: true, occupied: local.occupied || external.occupied, matches: [...new Map(matches.map(match =>
-          [JSON.stringify([match.source, match.candidate.hash]), match])).values()] };
+        if (!pin) await search(localProfessionalSkills);
+        if (!pin || pin[0].startsWith('codex-skill:')) {
+          await search(nativeSkills);
+          // An explicit native pin must not escape a denial by its source.
+          if (pin && results[0]?.denied === true) return results[0];
+        }
+        await search(dependencies.professionalSkillCatalog, true);
+        return mergeProfessionalSearchResults(results);
       }
     };
     async function resolveApprovedSkill(pin, scope) {
