@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { buildCodexMarketplace } from './build-codex-plugin.mjs';
 import { startLocalMcp } from './run-local-mcp.mjs';
 import { deliveryNames, exportTrust, newExportKey, publicDelivery, readPortableExport } from './local-mcp-artifacts.mjs';
@@ -469,6 +470,28 @@ async function withAppServer(env, test) {
   }
 }
 
+// Independently verify the service's standard MCP resource surface. This
+// is not evidence that the Codex app server automatically consumes it.
+async function readApprovedResources() {
+  const client = new Client({ name: 'flowkit-standard-resource-acceptance', version: '1.0.0' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + token } }
+    }));
+    const { resources } = await client.listResources();
+    const rootEntry = resources.find(resource => {
+      const parts = resource.uri.split('/').slice(3).map(decodeURIComponent);
+      return parts.length === 4 && parts[0] === service.collectionId && parts[3] === 'SKILL.md';
+    });
+    assert.ok(rootEntry, 'The authorized collection entry must be discoverable');
+    assert.match((await client.readResource({ uri: rootEntry.uri })).contents[0].text, /flowkit_start_workflow/);
+    return resources.flatMap(resource => {
+      const parts = resource.uri.split('/').slice(3).map(decodeURIComponent);
+      return parts.length === 5 && parts[4] === 'SKILL.md' ? [{ skillId: parts[1], candidateHash: 'sha256:' + parts[2] }] : [];
+    });
+  } finally { await client.close(); }
+}
+
 try {
   const directEnv = envFor('direct');
   await mkdir(directEnv.CODEX_HOME);
@@ -479,8 +502,8 @@ try {
   await withAppServer(directEnv, async ({ flowkit, tool }) => {
     assert.ok(flowkit);
     assert.equal(Boolean(flowkit.pluginId), false);
-    if (nativeProfessional) assert.equal(Object.hasOwn(flowkit.tools, 'flowkit_collection'), false);
-    else assert.equal((await tool('flowkit_collection')).collection.id, service.collectionId);
+    assert.equal(Object.hasOwn(flowkit.tools, 'flowkit_collection'), false);
+    await readApprovedResources();
     if (referenceMode) {
       saved = await testReferenceDelivery(tool);
       return;
@@ -629,9 +652,10 @@ try {
       console.log(JSON.stringify({ path: 'approved-native-skill-discovery', names, candidateHash: saved.candidateHash }));
       return;
     }
-    const data = await tool('flowkit_collection');
-    if (professional) assert.ok(data.skills.some(item => item.candidateHash === saved.candidateHash));
-    else assert.deepEqual(data.skills.map(({ candidateHash }) => candidateHash), [saved.candidateHash]);
+    assert.equal(Object.hasOwn(flowkit.tools, 'flowkit_collection'), false);
+    const approved = await readApprovedResources();
+    if (professional) assert.ok(approved.some(item => item.candidateHash === saved.candidateHash));
+    else assert.deepEqual(approved.map(({ candidateHash }) => candidateHash), [saved.candidateHash]);
     console.log(JSON.stringify({ path: 'plugin-only', pluginId: selector, candidateHash: saved.candidateHash }));
   });
   for (const [name, badEnv] of [['wrong-token', { ...pluginEnv, FLOWKIT_MCP_TOKEN:'incorrect' }],

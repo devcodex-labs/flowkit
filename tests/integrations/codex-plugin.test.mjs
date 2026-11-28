@@ -26,6 +26,16 @@ import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 
+// Acceptance observes approved versions through the existing standard resource
+// inventory, not a FlowKit-specific directory query tool.
+async function approvedResources(client) {
+  return (await client.listResources()).resources.flatMap(resource => {
+    const parts = resource.uri.split('/').slice(3).map(decodeURIComponent);
+    return parts.length === 5 && parts[4] === 'SKILL.md' ?
+      [{ collectionId: parts[0], skillId: parts[1], candidateHash: 'sha256:' + parts[2], name: parts[3], uri: resource.uri }] : [];
+  });
+}
+
 async function ownedDirectory(t) {
   const parent = await realpath(tmpdir());
   const root = await mkdtemp(path.join(parent, 'flowkit-mcp-test-'));
@@ -36,6 +46,36 @@ async function ownedDirectory(t) {
   });
   return root;
 }
+
+test('native workspace registration does not suppress standard MCP resources for other connections', async t => {
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace');
+  await mkdir(workspace);
+  const credential = 'native-mixed-connections-fixture';
+  const service = await startLocalMcp({ dataDir: path.join(root, 'data'), exportDir: path.join(root, 'exports'),
+    listen: { port: 0 }, codexSkillsWorkspace: workspace }, { credential, modelBinding: monthlyTimesheetModel() });
+  const clients = [];
+  try {
+    for (const name of ['native-workspace-client', 'independent-resource-client']) {
+      const client = new Client({ name, version: '1.0.0' });
+      clients.push(client);
+      await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+        requestInit: { headers: { authorization: 'Bearer ' + credential } }
+      }));
+      assert.ok(client.getServerCapabilities().resources);
+      assert.ok(!(await client.listTools()).tools.some(item => item.name === 'flowkit_collection'));
+      const { resources } = await client.listResources();
+      assert.equal(resources.length, 1);
+      assert.equal(resources[0].name, 'flowkit-workflows');
+      const read = await client.readResource({ uri: resources[0].uri });
+      assert.match(read.contents[0].text, /flowkit_start_workflow/);
+      await assert.rejects(client.readResource({ uri: resources[0].uri.replace(encodeURIComponent(service.collectionId), 'unrelated-collection') }));
+    }
+    assert.deepEqual(await clients[0].listResources(), await clients[1].listResources());
+  } finally {
+    for (const client of clients) await client.close();
+    assert.equal((await service.close()).closed, true);
+  }
+});
 
 test('local service rejects unknown and invalid configuration before creating data', async t => {
   const root = await ownedDirectory(t);
@@ -1574,10 +1614,12 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
     assert.equal(result.isError, true, JSON.stringify(result));
     assert.match(JSON.stringify(result.content), new RegExp(field));
   }
-  assert.equal(client.getServerCapabilities().resources, undefined);
-  const collection = await tool('flowkit_collection', {});
-  assert.equal(collection.collection.name, 'flowkit-workflows');
-  assert.equal(Object.hasOwn(collection.collection, 'rootSkill'), false);
+  assert.ok(client.getServerCapabilities().resources);
+  assert.ok(!availableTools.some(item => item.name === 'flowkit_collection'));
+  const entries = (await client.listResources()).resources;
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'flowkit-workflows');
+  assert.match((await client.readResource({ uri: entries[0].uri })).contents[0].text, /flowkit_start_workflow/);
   const startRequest = { operation: 'create', requestId: 'monthly-start',
     goal: '校验月度工时输入，写入副本并二次校验，失败结束。' };
   await assertUnsupported('flowkit_start_workflow', { ...startRequest, includeSource: true }, 'includeSource');
@@ -1628,14 +1670,14 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   }
   const addRequest = { requestId: 'add-monthly', sourceRef: draft.id, candidateHash: args.candidateHash };
   await assertUnsupported('flowkit_add_workflow', { ...addRequest, approvalRef: 'caller-supplied-approval' }, 'approvalRef');
-  assert.equal((await tool('flowkit_collection', {})).skills.length, 0);
+  assert.equal((await approvedResources(client)).length, 0);
   const readyToAdd = await tool('flowkit_add_workflow', addRequest);
   assert.equal(readyToAdd.status, 'rejected');
-  assert.equal((await tool('flowkit_collection', {})).skills.length, 0);
+  assert.equal((await approvedResources(client)).length, 0);
   const added = await (await confirmInTestBrowser(readyToAdd.confirmationUrl, cookie)).json();
   assert.equal(added.status, 'added');
   assert.equal(added.candidateHash, args.candidateHash);
-  assert.equal((await tool('flowkit_collection', {})).skills.length, 1);
+  assert.equal((await approvedResources(client)).length, 1);
   await client.close(); client = null;
   const oldId = service.collectionId;
   await service.close(); service = null;
@@ -1694,7 +1736,7 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   const imported = await (await confirmInTestBrowser(confirmExternal.confirmationUrl, newCookie)).json();
   assert.equal(imported.status, 'added');
   assert.equal(layoutRequests, 4);
-  assert.equal((await tool('flowkit_collection', {})).skills.length, 2);
+  assert.equal((await approvedResources(client)).length, 2);
   assert.deepEqual(await tool('flowkit_add_workflow', externalRequest), imported);
 });
 
@@ -1772,7 +1814,7 @@ test('local MCP imports an intact three-file export only from a trusted origin a
   assert.notEqual(receiverView.candidateHash,sourceView.candidateHash);
   assert.deepEqual(receiverView.graph,sourceView.graph);
   assert.equal(receiverView.mermaid,sourceView.mermaid);
-  assert.equal((await call(targetClient, 'flowkit_collection')).skills.length, 0);
+  assert.equal((await approvedResources(targetClient)).length, 0);
   const accepted = await (await confirmInTestBrowser(pending.confirmationUrl, cookie)).json();
   assert.equal(accepted.status, 'added');
   assert.equal(accepted.collectionId, receiver.collectionId);
@@ -1856,7 +1898,7 @@ test('local MCP rechecks revoked imports and saves a reviewed same-origin update
   assert.equal((await tool('flowkit_add_workflow', pending.args)).status, 'rejected');
   assert.equal((await tool('flowkit_add_workflow', { requestId: 'draft-after-revoke', sourceRef: draftId, candidateHash })).status, 'rejected');
   assert.equal((await submitChallenge(oldLink)).status, 403);
-  assert.equal((await tool('flowkit_collection')).skills.length, 0);
+  assert.equal((await approvedResources(client)).length, 0);
   await stop();
 
   await start([signer.publicKey, otherSigner.publicKey]);
@@ -1866,14 +1908,14 @@ test('local MCP rechecks revoked imports and saves a reviewed same-origin update
   const next = await add('install-revision', v2);
   const update = await confirmation(next.result);
   assert.match(update.html, /当前版本 1\.0\.0，更新到 1\.1\.0/);
-  assert.equal((await tool('flowkit_collection')).skills[0].candidateHash, firstSaved.candidateHash);
+  assert.equal((await approvedResources(client))[0].candidateHash, firstSaved.candidateHash);
   const nextSaved = await (await submitChallenge(update)).json();
   assert.equal(nextSaved.status, 'added');
   assert.equal(nextSaved.version, '1.1.0');
   assert.equal(nextSaved.workflowId, firstSaved.workflowId);
   assert.equal((await add('historical-files', v1)).result.status, 'already_added');
   assert.deepEqual(await tool('flowkit_add_workflow', first.args), firstSaved);
-  assert.equal((await tool('flowkit_collection')).skills[0].candidateHash, nextSaved.candidateHash);
+  assert.equal((await approvedResources(client))[0].candidateHash, nextSaved.candidateHash);
   assert.equal((await add('same-version-other-content', await createFiles('1.1.0', 'replacement'))).result.status, 'conflict');
   assert.equal((await add('older-version', await createFiles('1.0.1', 'downgrade'))).result.status, 'conflict');
   assert.match((await add('wrong-signer', await createFiles('1.2.0', 'wrong-signer', otherSigner))).result.reason, /同一签名来源/);
@@ -1886,8 +1928,8 @@ test('local MCP rechecks revoked imports and saves a reviewed same-origin update
   await stop();
   await start([]);
   assert.deepEqual(await tool('flowkit_add_workflow', later.args), latest);
-  const { skills } = await tool('flowkit_collection');
-  assert.deepEqual(skills.map(({ skillId, version }) => [skillId, version]), [[firstSaved.workflowId, '1.3.0']]);
+  const skills = await approvedResources(client);
+  assert.deepEqual(skills.map(({ skillId, candidateHash }) => [skillId, candidateHash]), [[firstSaved.workflowId, latest.candidateHash]]);
 });
 
 async function verifyLocalRecovery(t, interruptedEffect) {

@@ -5,6 +5,7 @@ import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import * as z from 'zod/v4';
 import { workflowExecutionModes } from './interactive/protocol.mjs';
 import { hasLongAuthorMaterials } from './author/document-work.mjs';
+import { artifactDigest } from './shared/artifact-identity.mjs';
 
 const id = z.string().min(1).max(256);
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -14,7 +15,7 @@ const minimumErrorText = JSON.stringify({ error: { code: responseLimitCode } });
 
 /** Bind one MCP connection to one authenticated Host scope and the existing Author services. */
 export function createFlowkitMcpServer({ namespace, collectionIds, store, authorHost, requestContext, authorize,
-  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, runWorkflow, workflowUi, queueAuthoringTurn, nativeSkillDiscovery = false, limits = {} },
+  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, runWorkflow, workflowUi, queueAuthoringTurn, limits = {} },
   transportSignal = undefined, trackOperation = operation => operation) {
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
     !Array.isArray(collectionIds) || collectionIds.some(value => typeof value !== 'string' || !value) ||
@@ -49,16 +50,14 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     ctx?.signal?.throwIfAborted();
   }
 
-  function catalog(collectionId) {
+  function catalog(collectionId, limit = Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1)) {
     if (!store) throw new Error('Host approved Skill store is unavailable');
     const snapshot = typeof store.readCollectionMetadata === 'function' ? store.readCollectionMetadata(collectionId,
-      {limit:Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1)}) : store.readCollection(collectionId);
+      {limit}) : store.readCollection(collectionId);
     if (!snapshot) throw new Error('Collection is unavailable');
     return snapshot;
   }
 
-  const metadata = candidate => ({ skillId: candidate.manifest.skillId, name: candidate.manifest.name,
-    version: candidate.manifest.version, candidateHash: candidate.hash, kind: candidate.manifest.kind ?? 'workflow' });
   const author = () => {
     if (!authorHost || !requestContext || requestContext.namespace !== namespace) throw new Error('Authenticated AuthorHost request binding is unavailable');
     return authorHost;
@@ -150,16 +149,6 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       }));
   }
 
-  if (!nativeSkillDiscovery) tool('flowkit_collection', 'Read one bounded page of approved collection metadata.', { collectionId: id,cursor:z.string().optional() },
-    ({ collectionId,cursor }) => { const { collection, skills } = catalog(collectionId);
-      const offset=cursor===undefined?0:Number(cursor);
-      if(!Number.isSafeInteger(offset)||offset<0||cursor!==undefined&&String(offset)!==cursor)throw new Error('Invalid Skill cursor');
-      if(skills.length>maxMetadataEntries)throw new Error('Scope collection discovery within the metadata entry budget');
-      const visibleCollection = workflowUi ? { id: collection.id, name: collection.name, description: collection.description } : collection;
-      const page={collection:visibleCollection,skills:skills.slice(offset,offset+pageSize).map(metadata),
-        ...(offset+pageSize<skills.length?{nextCursor:String(offset+pageSize)}:{})};
-      if(Buffer.byteLength(JSON.stringify(page))>maxBytes)throw new Error('Collection page exceeds the metadata byte budget');
-      return page; }, true);
   if (workflowUi?.matchCapability) tool('flowkit_match_capability', 'Find an authorized FlowKit capability for a goal. Discovery does not execute a workflow.',
     { collectionId: id, goal: z.string().trim().min(1).max(65536) },
     ({ goal }, ctx) => workflowUi.matchCapability({ goal }, requestContext, ctx.signal), true);
@@ -170,7 +159,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     executionMode: z.enum(workflowExecutionModes).optional(),
     ...(workflowUi ? {} : { includeSource: z.boolean().optional() })
   }, async ({ collectionId, goal, requestId, operation, targetRef, executionMode, includeSource }, ctx) => draftView(await author().start({ collectionId,
-    goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: { collectionName: catalog(collectionId).collection.name,
+    goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: { collectionName: catalog(collectionId, 1).collection.name,
       ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
         includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal)));
   const turn = z.object({
@@ -277,76 +266,118 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     tool('flowkit_add_workflow', 'Add a verified candidate or inspect the supported destinations for an external workflow.',
       { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional(),
         destination: z.enum(['flowkit','codex']).optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
-    return server;
   }
 
+  // Use the SDK's existing Skills/Resources extension. Native workspace
+  // registration is independent of the current MCP client's capabilities.
   function skillPath(candidate) {
     const { collectionId, skillId, name } = candidate.manifest;
     return [collectionId, skillId, candidate.hash.slice(7), name].map(encodeURIComponent).join('/');
   }
-
-  async function findFile(uri, ctx) {
+  function rootEntry(collectionId, collection) {
+    if (collection.id !== collectionId || typeof collection.name !== 'string' || typeof collection.rootSkill !== 'string') {
+      throw new Error('Collection entry identity or approved body is unavailable');
+    }
+    const files = { 'SKILL.md': collection.rootSkill };
+    // A three-component path cannot collide with four-component business
+    // Skill paths, even if an arbitrary logical Skill ID resembles a root ID.
+    const path = [collectionId, artifactDigest(collection.rootSkill).slice(7), collection.name].map(encodeURIComponent).join('/');
+    return { collectionId, name: collection.name, path, files };
+  }
+  function resourceContext(ctx) {
+    const parent = ctx?.signal ?? ctx?.mcpReq?.signal;
+    return { signal: parent && transportSignal ? AbortSignal.any([parent, transportSignal]) : parent ?? transportSignal };
+  }
+  async function checkScope(operation, ctx) {
+    for (const collectionId of allowed) await access(operation, collectionId, ctx);
+  }
+  async function entriesFor(ctx) {
+    await checkScope('skills/list', ctx);
+    const entries = [];
+    for (const collectionId of allowed) {
+      const { collection, skills } = catalog(collectionId);
+      if (entries.length + skills.length + 1 > maxMetadataEntries) throw new Error('Scope Skill discovery within the metadata entry budget');
+      entries.push(rootEntry(collectionId, collection));
+      for (const item of skills) {
+        if (item.manifest.collectionId !== collectionId) throw new Error('Approved Skill belongs to another collection');
+        entries.push({ collectionId, name: item.manifest.name, path: skillPath(item), item });
+      }
+    }
+    entries.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    if (new Set(entries.map(entry => entry.path)).size !== entries.length) throw new Error('Duplicate approved Skill identity');
+    return entries;
+  }
+  function entryFiles(entry) {
+    if (entry.files) return entry.files;
+    const { item } = entry;
+    const candidate = item.files ? item : store.readVersion(entry.collectionId, item.manifest.skillId, item.hash);
+    if (!candidate || skillPath(candidate) !== entry.path) throw new Error('Listed approved Skill is unavailable');
+    return candidate.files;
+  }
+  async function findFile(uri, rawContext) {
     if (typeof uri !== 'string' || !uri.startsWith(baseUri)) return undefined;
-    const parts = uri.slice(baseUri.length).split('/');
+    const ctx = resourceContext(rawContext), parts = uri.slice(baseUri.length).split('/');
     let collectionId;
     try { collectionId = decodeURIComponent(parts[0]); } catch { return undefined; }
     await access('resources/read', collectionId, ctx);
-    if (parts.length < 5 || !/^[a-f0-9]{64}$/.test(parts[2])) return undefined;
-    let skillId;
-    try { skillId = decodeURIComponent(parts[1]); } catch { return undefined; }
-    const candidate = store.readVersion(collectionId, skillId, `sha256:${parts[2]}`);
-    if (!candidate) return undefined;
-    const prefix = baseUri + skillPath(candidate) + '/';
+    let entry;
+    if (parts.length === 4 && parts[3] === 'SKILL.md' && /^[a-f0-9]{64}$/.test(parts[1])) {
+      entry = rootEntry(collectionId, catalog(collectionId, 1).collection);
+    } else if (parts.length >= 5 && /^[a-f0-9]{64}$/.test(parts[2])) {
+      let skillId;
+      try { skillId = decodeURIComponent(parts[1]); } catch { return undefined; }
+      const candidate = store.readVersion(collectionId, skillId, `sha256:${parts[2]}`);
+      if (!candidate) return undefined;
+      entry = { path: skillPath(candidate), files: candidate.files };
+    } else return undefined;
+    const prefix = baseUri + entry.path + '/';
     if (!uri.startsWith(prefix)) return undefined;
     const relative = uri.slice(prefix.length);
-    if (!Object.hasOwn(candidate.files, relative)) return undefined;
-    const text = candidate.files[relative];
+    if (!Object.hasOwn(entry.files, relative)) return undefined;
+    const text = entry.files[relative];
     if (Buffer.byteLength(text) > maxBytes) throw new Error('Resource exceeds this Host read budget');
-    return { candidate, text };
+    await access('resources/read', collectionId, ctx);
+    return { ...entry, text };
   }
 
   const source = {
-    async list({ cursor }, ctx) {
-      const offset = cursor === undefined ? 0 : Number(cursor);
-      if (!Number.isSafeInteger(offset) || offset < 0 || cursor !== undefined && String(offset) !== cursor) throw new Error('Invalid Skill cursor');
-      const skills = [];
-      for (const collectionId of allowed) {
-        await access('skills/list', collectionId, ctx);
-        const listed=catalog(collectionId).skills;
-        if(skills.length+listed.length>maxMetadataEntries)throw new Error('Scope Skill discovery within the metadata entry budget');
-        skills.push(...listed);
+    async list({ cursor }, rawContext) {
+      const ctx = resourceContext(rawContext), entries = await entriesFor(ctx);
+      // The existing protocol has a cursor. Bind it to the exact visible
+      // inventory so an intervening publication/rename cannot silently skip
+      // or repeat entries. No session catalog or new public search API.
+      const revision = artifactDigest(JSON.stringify(entries.map(entry => entry.path))).slice(7);
+      let offset = 0;
+      if (cursor !== undefined) {
+        const parsed = /^([a-f0-9]{64}):([1-9][0-9]*)$/.exec(cursor);
+        if (!parsed || parsed[1] !== revision || !Number.isSafeInteger(Number(parsed[2])) || Number(parsed[2]) >= entries.length) {
+          throw new Error('Skill inventory changed or cursor is invalid; restart discovery');
+        }
+        offset = Number(parsed[2]);
       }
-      skills.sort((a, b) => skillPath(a).localeCompare(skillPath(b)));
-      const selected = skills.slice(offset, offset + pageSize);
-      const result={skills:await Promise.all(selected.map(async item=>{
-        const candidate=item.files?item:store.readVersion(item.manifest.collectionId,item.manifest.skillId,item.hash);
-        if(!candidate)throw new Error('Listed approved Skill is unavailable');
-        return skillEntry(skillPath(candidate),candidate.files,{baseUri});
-      })),...(offset+pageSize<skills.length?{nextCursor:String(offset+pageSize)}:{})};
-      if(Buffer.byteLength(JSON.stringify(result))>maxBytes)throw new Error('Skill page exceeds the metadata byte budget');
+      const skills = entries.slice(offset, offset + pageSize).map(entry => skillEntry(entry.path, entryFiles(entry), { baseUri }));
+      const result = { skills, ...(offset + pageSize < entries.length ? { nextCursor: revision + ':' + (offset + pageSize) } : {}) };
+      if (Buffer.byteLength(JSON.stringify(result)) > maxBytes) throw new Error('Skill page exceeds the metadata byte budget');
+      await checkScope('skills/list', ctx);
       return result;
     },
     async get(uri, ctx) {
       const file = await findFile(uri, ctx);
-      return file && uri.endsWith('/SKILL.md') ? skillEntry(skillPath(file.candidate), file.candidate.files, { baseUri }) : undefined;
+      return file && uri.endsWith('/SKILL.md') ? skillEntry(file.path, file.files, { baseUri }) : undefined;
     },
     async read(uri, ctx) {
       const file = await findFile(uri, ctx);
       return file ? { text: file.text, mimeType: uri.endsWith('.md') ? 'text/markdown' : 'text/plain' } : undefined;
     },
-    async listResources(ctx) {
-      const resources = [];
-      let cursor;
-      do {
-        const page = await source.list({ cursor }, ctx);
-        resources.push(...page.skills.map(skill => ({ uri: skill.uri, name: skill.frontmatter.name, mimeType: 'text/markdown' })));
-        if (Buffer.byteLength(JSON.stringify(resources)) > maxBytes) throw new Error('Use scoped Skill discovery within the metadata budget');
-        cursor = page.nextCursor;
-      } while (cursor !== undefined);
+    async listResources(rawContext) {
+      const ctx = resourceContext(rawContext), entries = await entriesFor(ctx);
+      const resources = entries.map(entry => ({ uri: baseUri + entry.path + '/SKILL.md', name: entry.name, mimeType: 'text/markdown' }));
+      if (Buffer.byteLength(JSON.stringify(resources)) > maxBytes) throw new Error('Use scoped Skill discovery within the metadata budget');
+      await checkScope('skills/list', ctx);
       return resources;
     }
   };
-  if (!nativeSkillDiscovery) new SkillsExtension({
+  if (store) new SkillsExtension({
     source: Object.fromEntries(Object.entries(source).map(([name, operation]) => [name, trackOperation(operation)])),
     baseUri, cacheHint: { ttlMs: 0, cacheScope: 'private' }
   }).attach(server);

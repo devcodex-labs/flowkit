@@ -11,6 +11,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { createFlowkitHttpHandler, createFlowkitMcpServer } from '../../src/mcp.mjs';
 import { fixtureOptions } from './mcp-fixture.mjs';
+import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 
 async function directory(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'flowkit-mcp-'));
@@ -24,7 +25,8 @@ async function directory(t) {
 
 async function assertClient(client, extended = false) {
   const tools = await client.listTools();
-  assert.equal(tools.tools.length, 8);
+  assert.equal(tools.tools.length, 7);
+  assert.ok(!tools.tools.some(tool => tool.name === 'flowkit_collection'));
   assert.ok(tools.tools.some(tool => tool.name === 'flowkit_start_workflow'));
   const result = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
     collectionId: 'test-collection', requestId: 'fixture-start', operation: 'create', goal: 'Create a review workflow'
@@ -34,11 +36,16 @@ async function assertClient(client, extended = false) {
   assert.equal(draft.status, 'draft');
   assert.equal(draft.choices.collectionName, 'fixture-flows');
   assert.equal(draft.questions[0].recommended, 'standard');
-  const denied = await client.callTool({ name: 'flowkit_collection', arguments: { collectionId: 'another-team' } });
-  assert.equal(denied.isError, true);
   const resources = await client.listResources();
-  assert.equal(resources.resources.length, 1);
-  const uri = resources.resources[0].uri;
+  assert.equal(resources.resources.length, 2);
+  const root = resources.resources.find(resource => resource.name === 'fixture-flows');
+  const main = await client.readResource({ uri: root.uri });
+  assert.match(main.contents[0].text, /flowkit_start_workflow/);
+  assert.doesNotMatch(main.contents[0].text, /flowkit-workflow-author/);
+  assert.equal(root.uri.split('/').at(-3), artifactDigest(main.contents[0].text).slice(7));
+  await assert.rejects(client.readResource({ uri: root.uri.replace('test-collection', 'another-team') }));
+  await assert.rejects(client.readResource({ uri: root.uri.replace(artifactDigest(main.contents[0].text).slice(7), '0'.repeat(64)) }));
+  const uri = resources.resources.find(resource => resource.name === 'fixture-review').uri;
   const read = await client.readResource({ uri });
   assert.match(read.contents[0].text, /Review test output/);
   await assert.rejects(client.readResource({ uri: uri.replace('test-project', 'unrelated-project') }));
@@ -48,9 +55,13 @@ async function assertClient(client, extended = false) {
     const skills = new SkillsClient(client);
     assert.equal(skills.supported, true);
     const catalog = await skills.list();
-    assert.equal(catalog.skills.length, 1);
-    assert.equal(catalog.skills[0].frontmatter.name, 'fixture-review');
-    const file = await skills.read(catalog.skills[0], 'references/check.md');
+    assert.equal(catalog.skills.length, 2);
+    const mainEntry = catalog.skills.find(skill => skill.frontmatter.name === 'fixture-flows');
+    const mainBody = await skills.read(mainEntry, 'SKILL.md');
+    assert.equal(mainBody.verified, true);
+    assert.equal(mainBody.text, main.contents[0].text);
+    const professional = catalog.skills.find(skill => skill.frontmatter.name === 'fixture-review');
+    const file = await skills.read(professional, 'references/check.md');
     assert.equal(file.verified, true);
     assert.equal(file.text, 'Inspect the terminal.');
   }
@@ -421,7 +432,8 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.equal(executed.isError,undefined);
   assert.equal(JSON.parse(executed.content[0].text).terminal,'done');
   const allResources = await client.listResources();
-  assert.equal(allResources.resources.length, 2);
+  assert.equal(allResources.resources.length, 3);
+  assert.ok(allResources.resources.some(resource => resource.uri.includes(candidate.hash.slice(7))));
   const collectionAuthorization=fixture.options.authorize;
   let checks=0;
   fixture.options.authorize=async()=>{if(++checks===2)fixture.revoke();return true;};
@@ -430,8 +442,8 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.ok(!receiptDenied.content[0].text.includes(candidate.hash));
   fixture.options.authorize=collectionAuthorization;
   fixture.revoke();
-  const denied = await client.callTool({ name: 'flowkit_collection', arguments: { collectionId: 'test-collection' } });
-  assert.equal(denied.isError, true);
+  await assert.rejects(client.listResources());
+  for (const { uri } of allResources.resources) await assert.rejects(client.readResource({ uri }));
 });
 
 test('I3 S26/S27/S46/S68/S87/S108/S109: distinct HTTP subjects use one durable service and never inherit previous request authority', async t => {
@@ -447,6 +459,10 @@ test('I3 S26/S27/S46/S68/S87/S108/S109: distinct HTTP subjects use one durable s
     const client = new Client({ name: identity, version: '1' }); clients.push(client); close.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: identity } } }));
   }
+  const authorizedResources = (await clients[0].listResources()).resources;
+  assert.equal(authorizedResources.length, 2);
+  await assert.rejects(clients[1].listResources());
+  for (const { uri } of authorizedResources) await assert.rejects(clients[1].readResource({ uri }));
   const started = await clients[0].callTool({ name: 'flowkit_start_workflow', arguments: { collectionId: 'test-collection', requestId: 'subject', operation: 'create', goal: 'Inspect' } });
   const draft = JSON.parse(started.content[0].text);
   const prepared = await clients[0].callTool({ name: 'flowkit_prepare_workflow', arguments: { collectionId: 'test-collection', inputRef: 'fixture-input-' + draft.id } });

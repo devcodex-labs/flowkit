@@ -1160,7 +1160,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
     });
     const mcp = createFlowkitHttpHandler(req => exact(req.headers.authorization, 'Bearer ' + credential) ?
-      { ...binding, nativeSkillDiscovery: Boolean(nativeSkills), ...(runWorkflow ? { runWorkflow } : {}),
+      { ...binding, ...(runWorkflow ? { runWorkflow } : {}),
         workflowUi: { defaultCollectionId: collectionId, review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
         ...(localGraph ? { matchCapability: ({ goal }, _context, signal) => {

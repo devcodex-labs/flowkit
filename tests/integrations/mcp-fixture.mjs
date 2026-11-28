@@ -69,7 +69,7 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[acti
         {hostProfile,authorizeExecution:()=>executionRef === 'fixture-execution',resolveApplicableSafetyPolicies:()=>[],
           runtime:{isControlSignal,runAction:async()=>{}}});
     },
-    limits: { pageSize: 1, maxResourceBytes: 4096 } };
+    limits: { pageSize: 2, maxResourceBytes: 4096 } };
   const optionsFor = context => ({ ...authorHost.createMcpOptions(context, bindings), store });
   const options = optionsFor(requestContext);
   return { options, optionsFor, authorHost, requestContext, calls, controls, approve: (reference, candidateHash) => approved.set(reference, candidateHash),

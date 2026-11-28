@@ -102,7 +102,7 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可按当前认证上下文选择 Graph 实例。`resolveCapabilityGraphContext` 单独返回适用性所需的 `facts` 和可选 `notes`，供目录预选、计划解析和资源绑定共用。Host 可提供 `initialCapabilityIds` 及任务所需的 `initialDocuments`，远端材料由 `readDocumentUrl` 对精确 URL 授权读取并校验固定版本。没有外部依赖的工作流可独立使用 Author。
 
-对非原生 MCP 消费者，`flowkit_collection` 和协商的 Skills 发现按 `pageSize` 分页，使用 `nextCursor` 获取下一页。默认最多枚举 10000 条 metadata，可用 `maxMetadataEntries` 调整，每页还受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询取得目录，只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以避免全量正文装配。启用本机原生发现后，由指定工作区的 Codex 目录裁定发现和来源。
+优先使用 Host 已有的原生 Skill 发现；对于远程或独立 MCP 消费者，使用现有 MCP SDK 的标准 Resources 和协商的 Skills 扩展读取同一批准库，不提供 FlowKit 自定义目录工具。Skills 扩展按协议使用 `pageSize` 和 `nextCursor`；游标绑定本次可见的精确库存，集合或版本变化后须重新枚举。默认最多枚举 10000 条 metadata（包含集合主入口），可用 `maxMetadataEntries` 调整，返回值受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询读取目录，标准 Resources 列表不读取业务正文，Skills 扩展只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以及真实 collection.id/name/rootSkill。原生工作区是否启用不决定其他 MCP 连接的资源能力；每次读取仍经当前 Host 授权。
 
 `@devcodex-labs/flowkit/mcp` 提供 `createFlowkitMcpServer`、`connectFlowkitStdio` 和 `createFlowkitHttpHandler`。Host 为每个连接或请求绑定项目 namespace、可访问集合、同一 Author 服务和批准版本存储。每次工具或资源操作均调用 Host 授权函数。
 
@@ -114,9 +114,9 @@ Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可�
 
 `flowkit_review_candidate` 返回的 `rejection.actions` 使用相同的两种动作。Host 将动作的 `kind`、`candidateHash` 及当轮材料绑定到新的 `inputRef`，再调用 `flowkit_prepare_workflow`。客户端继续使用现有工具参数，候选变化后需要按当前草稿重新生成引用。
 
-工具覆盖起草、编译候选、查看差异、批准发布、丢弃候选、集合操作和运行。运行回调使用当前授权以及已批准 Artifact。Resources 使用包含 namespace、集合、Skill 和版本摘要的 URI。正文按需读取并受单次字节预算限制。
+工具覆盖起草、编译候选、查看差异、批准发布、丢弃候选、集合操作和运行。运行回调使用当前授权以及已批准 Artifact。Resources 的集合主入口 URI 使用 namespace、集合 ID、根正文 SHA-256、名称；业务 Skill URI 使用 namespace、集合 ID、Skill ID、候选 SHA-256、名称。主入口只读当前批准的根正文，业务历史版本按精确身份和当前权限读取，正文受单次字节预算限制。
 
-支持当前 MCP Skills 扩展的客户端可以分页查询 Skill metadata，并校验资源内容。普通客户端使用 Tools/Resources。工作流和专业 Skill 共用原来的两层集合及批准身份。
+支持当前 MCP Skills 扩展的客户端可通过协议发现并校验资源内容。支持 Resources 的客户端可直接读取批准的主入口或业务 Skill。只支持 Tools 的客户端使用 Host 已授权提供的准确目标引用，不假定其自动拥有原生 Skill 或 Resources 能力，也不通过自建目录绕过授权。主入口、工作流和专业 Skill 共用平级集合及批准身份。
 
 正式批准集合的执行入口要求 Host 提供适用安全策略的解析器。确实无适用策略时由 Host 明确返回空数组。参考 API 适配器需要经准备的必需专业 Skill 正文。仅有身份信息时应先加载正文，或使用 Host 已验证的原生 Skill 挂载入口。
 

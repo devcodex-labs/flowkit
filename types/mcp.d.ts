@@ -1,8 +1,9 @@
 import type { AuthorDraftView, AuthorProfessionalSkill, AuthorRequestContext, AuthorTurnInput, WorkflowAuthorHost } from './author-host.js';
 /** A Host-owned approved artifact store. */
+interface CollectionEntry { id: string; name: string; rootSkill: string }
 interface Store {
-  readCollectionMetadata?(collectionId:string,options?:{limit:number}):{collection:{name:string};skills:Array<Omit<Candidate,'files'>>}|null;
-  readCollection(collectionId: string): { collection: { name: string }; skills: Candidate[] } | null;
+  readCollectionMetadata?(collectionId:string,options?:{limit:number}):{collection:CollectionEntry;skills:Array<Omit<Candidate,'files'>>}|null;
+  readCollection(collectionId: string): { collection: CollectionEntry; skills: Candidate[] } | null;
   readVersion(collectionId: string, skillId: string, hash: string): Candidate | null;
   readProfessionalVersion?(collectionId: string, skillId: string, version: string): AuthorProfessionalSkill | null;
   applyCollectionPlan(plan: { destination: { id: string } }, approvalRef: string): unknown;
@@ -29,7 +30,6 @@ export interface FlowkitMcpOptions {
   applyCollectionPlan?(plan: { destination: { id: string } }, approvalRef: string, context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
   runWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<unknown>;
   queueAuthoringTurn?(input: AuthorTurnInput, context: AuthorRequestContext, admissionSignal?: AbortSignal): Promise<AuthorDraftView>;
-  nativeSkillDiscovery?: boolean;
   workflowUi?: {
     defaultCollectionId: string;
     present(draft: AuthorDraftView, context?: AuthorRequestContext): unknown;
