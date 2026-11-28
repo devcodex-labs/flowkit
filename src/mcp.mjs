@@ -355,7 +355,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
         }
         offset = Number(parsed[2]);
       }
-      const skills = entries.slice(offset, offset + pageSize).map(entry => skillEntry(entry.path, entryFiles(entry), { baseUri }));
+      const skills = await Promise.all(entries.slice(offset, offset + pageSize).map(entry => skillEntry(entry.path, entryFiles(entry), { baseUri })));
       const result = { skills, ...(offset + pageSize < entries.length ? { nextCursor: revision + ':' + (offset + pageSize) } : {}) };
       if (Buffer.byteLength(JSON.stringify(result)) > maxBytes) throw new Error('Skill page exceeds the metadata byte budget');
       await checkScope('skills/list', ctx);
