@@ -102,7 +102,7 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可按当前认证上下文选择 Graph 实例。`resolveCapabilityGraphContext` 单独返回适用性所需的 `facts` 和可选 `notes`，供目录预选、计划解析和资源绑定共用。Host 可提供 `initialCapabilityIds` 及任务所需的 `initialDocuments`，远端材料由 `readDocumentUrl` 对精确 URL 授权读取并校验固定版本。没有外部依赖的工作流可独立使用 Author。
 
-优先使用 Host 已有的原生 Skill 发现；对于远程或独立 MCP 消费者，使用现有 MCP SDK 的标准 Resources 和协商的 Skills 扩展读取同一批准库，不提供 FlowKit 自定义目录工具。Skills 扩展按协议使用 `pageSize` 和 `nextCursor`；游标绑定本次可见的精确库存，集合或版本变化后须重新枚举。默认最多枚举 10000 条 metadata（包含集合主入口），可用 `maxMetadataEntries` 调整，返回值受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询读取目录，标准 Resources 列表不读取业务正文，Skills 扩展只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以及真实 collection.id/name/rootSkill。原生工作区是否启用不决定其他 MCP 连接的资源能力；每次读取仍经当前 Host 授权。
+优先使用 Host 已有的原生 Skill 发现；对于远程或独立 MCP 消费者，使用现有 MCP SDK 的标准 Resources 和协商的 Skills 扩展读取同一批准库，不提供 FlowKit 自定义目录工具。Skills 扩展按协议使用 `pageSize` 和 `nextCursor`；省略 cursor 或显式传 `0` 从头枚举，后续必须使用服务返回的不透明游标。游标绑定本次可见的精确库存，集合或版本变化后须重新枚举。默认最多枚举 10000 条 metadata（包含集合主入口），可用 `maxMetadataEntries` 调整，返回值受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询读取目录，标准 Resources 列表不读取业务正文，Skills 扩展只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以及真实 collection.id/name/rootSkill。原生工作区是否启用不决定其他 MCP 连接的资源能力；每次读取仍经当前 Host 授权。
 
 `@devcodex-labs/flowkit/mcp` 提供 `createFlowkitMcpServer`、`connectFlowkitStdio` 和 `createFlowkitHttpHandler`。Host 为每个连接或请求绑定项目 namespace、可访问集合、同一 Author 服务和批准版本存储。每次工具或资源操作均调用 Host 授权函数。
 

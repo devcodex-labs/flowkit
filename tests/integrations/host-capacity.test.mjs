@@ -37,12 +37,17 @@ test('1026 approved Skills use bounded metadata pages and keep identical logical
     server=createServer(createFlowkitHttpHandler(request=>hosts.get(request.headers.authorization)?.options??null));
     server.listen(0,'127.0.0.1');await once(server,'listening');
     const url=new URL(`http://127.0.0.1:${server.address().port}/mcp`);
+    let foreignCursor;
     for(const tenant of ['alpha','beta']) {
       const client=new Client({name:'scale',version:'1'},{skills:true});clients.push(client);
       await client.connect(new StreamableHTTPClientTransport(url,{requestInit:{headers:{Authorization:tenant}}}));
       const skills=new SkillsClient(client);const page=await skills.list({cursor:'0'});
-      assert.equal(page.skills.length,16);assert.equal(page.nextCursor,'16');
-      assert.equal(hosts.get(tenant).bodyReads(),16);
+      assert.equal(page.skills.length,16);assert.match(page.nextCursor,/^[a-f0-9]{64}:16$/);
+      const rootEntries=page.skills.filter(skill=>skill.frontmatter.name==='fixture-flows');
+      assert.equal(rootEntries.length,1);
+      assert.equal(hosts.get(tenant).bodyReads(),16-rootEntries.length);
+      if(foreignCursor)await assert.rejects(skills.list({cursor:foreignCursor}),/inventory changed|cursor is invalid/);
+      foreignCursor=page.nextCursor;
       assert.ok(Buffer.byteLength(JSON.stringify(page))<32768);
       assert.ok(!JSON.stringify(page).includes('x'.repeat(50)));
       const selected=page.skills.find(skill=>skill.frontmatter.name==='load-0000');assert.ok(selected);
@@ -50,10 +55,30 @@ test('1026 approved Skills use bounded metadata pages and keep identical logical
       assert.ok(payload.text.startsWith(tenant+' '));
       const foreign=selected.uri.replace(`skill://${tenant}/`,`skill://${tenant==='alpha'?'beta':'alpha'}/`);
       await assert.rejects(client.readResource({uri:foreign}));
-      const collection=await client.callTool({name:'flowkit_collection',arguments:{collectionId:'test-collection'}});
-      const metadata=JSON.parse(collection.content[0].text);
-      assert.equal(metadata.skills.length,16);assert.equal(metadata.nextCursor,'16');
-      assert.equal((await skills.list()).skills.length,513);
+      assert.ok(!(await client.listTools()).tools.some(tool=>tool.name==='flowkit_collection'));
+      const next=await skills.list({cursor:page.nextCursor});
+      assert.equal(next.skills.length,16);
+      assert.match(next.nextCursor,/^[a-f0-9]{64}:32$/);
+      assert.ok(next.skills.every(skill=>!page.skills.some(first=>first.uri===skill.uri)));
+      const all=(await skills.list()).skills;
+      assert.equal(all.length,514);
+      assert.equal(new Set(all.map(skill=>skill.uri)).size,514);
+      assert.equal(all.filter(skill=>skill.frontmatter.name==='fixture-flows').length,1);
+      const store=hosts.get(tenant).options.store;
+      const collection=store.readCollectionMetadata('test-collection').collection;
+      const added=prepareProfessionalSkill(collection,{id:'after-page',name:'after-page',version:'1.0.0',
+        description:'Inventory drift fixture',body:'# Added during enumeration'});
+      await publishProfessionalSkill(added,{reviewRef:'review',approvalRef:'fixture-approved',previousHash:null},store);
+      await assert.rejects(skills.list({cursor:page.nextCursor}),/inventory changed|cursor is invalid/);
+      await assert.rejects(skills.list({cursor:'16'}),/inventory changed|cursor is invalid/);
+      const restarted=await skills.list({cursor:'0'});
+      assert.notEqual(restarted.nextCursor,page.nextCursor);
+      const refreshed=(await skills.list()).skills;
+      assert.equal(refreshed.length,515);
+      assert.equal(new Set(refreshed.map(skill=>skill.uri)).size,515);
+      assert.ok(refreshed.some(skill=>skill.frontmatter.name==='after-page'));
+      // Explicitly pinned historical bytes remain readable after inventory changes.
+      assert.equal((await skills.read(selected,'references/payload.md')).text,payload.text);
     }
   } finally {
     for(const client of clients)await client.close();

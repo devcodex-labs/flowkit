@@ -348,7 +348,9 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       // or repeat entries. No session catalog or new public search API.
       const revision = artifactDigest(JSON.stringify(entries.map(entry => entry.path))).slice(7);
       let offset = 0;
-      if (cursor !== undefined) {
+      // The SDK's explicit one-page caller uses the initial cursor '0'.
+      // Only continuations carry a revision; '0' always restarts discovery.
+      if (cursor !== undefined && cursor !== '0') {
         const parsed = /^([a-f0-9]{64}):([1-9][0-9]*)$/.exec(cursor);
         if (!parsed || parsed[1] !== revision || !Number.isSafeInteger(Number(parsed[2])) || Number(parsed[2]) >= entries.length) {
           throw new Error('Skill inventory changed or cursor is invalid; restart discovery');
