@@ -2881,14 +2881,24 @@ test('one native workspace projects two approved collections by identity and wit
   });
   const renamed = await tool('flowkit_apply_collection_plan', { collectionId: secondId, planRef: 'rename-b', approvalRef: 'approved-rename-b' });
   assert.equal(renamed.id, secondId); assert.equal(renamed.name, 'renamed-b');
+  const renameOnlyTarget = await realpath(link(secondId));
+  assert.equal(path.basename(renameOnlyTarget), 'renamed-b');
+  assert.notEqual(renameOnlyTarget, secondTarget);
+  const renameOwner = JSON.parse(await readFile(path.join(path.dirname(renameOnlyTarget), '.flowkit-owner.json'), 'utf8'));
+  assert.equal(renameOwner.operationKind, 'collection-rename');
+  assert.equal(renameOwner.collectionId, secondId);
+  assert.equal(typeof renameOwner.projectionId, 'string');
+  assert.equal(Object.hasOwn(renameOwner, 'publicationId'), false, 'A collection rename is not a Workflow publication');
   assert.equal(await realpath(link(firstId)), firstTarget);
-  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
   assert.equal(await realpath(secondTarget), secondTarget);
   assert.ok((await client.listResources()).resources.some(resource => resource.name === 'renamed-b'));
+  await stop();
+  await connect();
+  assert.equal(await realpath(link(secondId)), renameOnlyTarget, 'Rename-only Native projection survives restart');
   const historical = await tool('flowkit_add_workflow', additions[1].args);
   assert.equal(historical.publicationId, recovered.publicationId);
   assert.equal(historical.candidateHash, recovered.candidateHash);
-  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  assert.equal(await realpath(link(secondId)), renameOnlyTarget, 'Historical replay does not reactivate the old projection');
   const nextDraft = await tool('flowkit_start_workflow', { collectionId: secondId, operation: 'create', requestId: 'after-rename', goal: 'Review record.' });
   const nextReady = await tool('flowkit_prepare_workflow', { collectionId: secondId, turn: { draftId: nextDraft.id, turnId: 'after-rename',
     expectedStateVersion: nextDraft.stateVersion, input: 'Review record.', target: { name: 'after-rename' } } });
@@ -2899,6 +2909,7 @@ test('one native workspace projects two approved collections by identity and wit
   assert.equal(nextSaved.status, 'added'); assert.equal(nextSaved.collectionId, secondId);
   const renamedTarget = await realpath(link(secondId));
   assert.equal(path.basename(renamedTarget), 'renamed-b');
+  assert.notEqual(renamedTarget, renameOnlyTarget, 'The next Workflow publication creates a distinct generation');
   assert.notEqual(renamedTarget, secondTarget);
   assert.equal(await realpath(link(firstId)), firstTarget);
   await stop();
@@ -2909,6 +2920,7 @@ test('one native workspace projects two approved collections by identity and wit
   await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
   assert.equal(await realpath(firstTarget), firstTarget);
   assert.equal(await realpath(secondTarget), secondTarget);
+  assert.equal(await realpath(renameOnlyTarget), renameOnlyTarget);
   assert.equal(await realpath(renamedTarget), renamedTarget);
   assert.equal((await approvedResources(client)).length, 5);
   await stop();

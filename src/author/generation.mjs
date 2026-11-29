@@ -26,20 +26,32 @@ export function collectionGenerationFiles(snapshot) {
   }
   return result;
 }
+const generationOperation = plan => plan.operationKind === 'collection-rename'
+  ? { operationKind: plan.operationKind, projectionId: plan.projectionId }
+  : { publicationId: plan.publicationId };
 const ownerRecord = plan => ({ schemaVersion: 1, namespace: plan.namespace, collectionId: plan.collectionId,
-  publicationId: plan.publicationId, operationId: plan.operationId, generationId: plan.generationId, snapshotHash: plan.snapshotHash,
+  ...generationOperation(plan), operationId: plan.operationId, generationId: plan.generationId, snapshotHash: plan.snapshotHash,
   manifestHash: plan.manifestHash, files: plan.files });
 const completeRecord = plan => ({ collectionId: plan.collectionId, files: plan.files, manifestHash: plan.manifestHash,
-  ownerHash: plan.ownerHash, namespace: plan.namespace, publicationId: plan.publicationId, generationId: plan.generationId, snapshotHash: plan.snapshotHash });
+  ownerHash: plan.ownerHash, namespace: plan.namespace, ...generationOperation(plan),
+  ...(plan.operationKind === 'collection-rename' ? { operationId: plan.operationId } : {}),
+  generationId: plan.generationId, snapshotHash: plan.snapshotHash });
 
 /** Prepare every identity/path/hash before filesystem mutation. The caller durably stores this plan. */
-export function planCollectionGeneration(snapshot, hostOwnedRoot, { namespace, publicationId, operationId, generationId, snapshotHash }) {
-  if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(generationId) || !namespace || !publicationId || !snapshotHash) throw new Error('Generation needs exact Host-owned scope and identity');
+export function planCollectionGeneration(snapshot, hostOwnedRoot, { namespace, publicationId, operationId, generationId, snapshotHash,
+  operationKind, projectionId }) {
+  const renameProjection = operationKind === 'collection-rename';
+  if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(generationId) || !namespace || !operationId || !snapshotHash ||
+      renameProjection && (typeof projectionId !== 'string' || !/^rename-[a-f0-9]{32}$/.test(projectionId) || publicationId !== undefined) ||
+      !renameProjection && (operationKind !== undefined || !publicationId || projectionId !== undefined)) {
+    throw new Error('Generation needs exact Host-owned operation scope and identity');
+  }
   const root = realpathSync.native(hostOwnedRoot), bodies = collectionGenerationFiles(snapshot);
   const files = Object.fromEntries(Object.entries(bodies).map(([name, body]) => [name, artifactDigest(body)]));
   const entries = Object.values(bodies);
   if (entries.length > 10000 || entries.reduce((size, body) => size + Buffer.byteLength(body), 0) > 128 * 1024 * 1024) throw new Error('Generation exceeds its file/byte capacity');
-  const plan = { namespace, publicationId, operationId, generationId, collectionId: snapshot.collection.id, snapshotHash, root,
+  const plan = { namespace, ...generationOperation({ operationKind, projectionId, publicationId }), operationId, generationId,
+    collectionId: snapshot.collection.id, snapshotHash, root,
     staging: path.join(root, '.flowkit-stage-' + generationId), complete: path.join(root, 'flowkit-collection-' + generationId), files,
     manifestHash: artifactDigest(JSON.stringify({ collectionId: snapshot.collection.id, files })) };
   const owner = text(ownerRecord(plan));

@@ -128,7 +128,7 @@ Standard 宿主可以通过同一解析器显示一次真实调用的 trace。�
 
 同一请求可以同时提供业务流程和验收要求。工作流应在执行业务操作前等待人工确认时，请把确认条件和拒绝后的去向写进业务要求。候选发布批准、宿主运行授权，以及故障注入和跨进程恢复实测，仍由指定的宿主或验收者执行。Author 保留这些要求供复审参考，计划覆盖只标注对应节点实际负责的业务要求。
 
-如果起草中服务意外退出，用原数据目录重启。在 Codex 说「继续这份草稿」。草稿如显示需要对账，Codex 可调用 `flowkit_recover_workflow`，取回已持久保存的结果，或在核实旧 Author 执行权已失效且无外部效果后继续原草稿。存在未确认的外部写入时，需要 Host 先对账。一个数据目录同时只由一个本机 MCP 服务使用。添加、设计与重新布局的持久请求身份使用 namespace、稳定主体、workspace、collectionId 和操作类型/requestId；刷新连接不改变该身份。原单集合历史记录按原作用域与原回执核对，不迁移成另一条操作。原持久集合仍是本机默认。可信嵌入 Host 可按 [Host 接入](/guide/host-integration#author-host) 绑定追加逻辑集合、明确授权默认值及经过批准的集合计划；普通 CLI JSON 不自动创建或切换其他集合。多集合同时可使用 MCP 发现及同一获授权工作区的内置 native 投影。不同集合的已批准资产使用独立逻辑 ID 链接；重启时撤销的集合链接先撤下，历史 generation 不删除。恢复授权只恢复当前批准快照，重新核验实际发现；已存在的链接也校验完整 generation，发现修改时保留原文件、撤下已核验归属的链接并拒绝本次 Native 启动；重命名后的新投影由下一次批准发布生成，不按相同 Skill 名称猜测来源。
+如果起草中服务意外退出，用原数据目录重启。在 Codex 说「继续这份草稿」。草稿如显示需要对账，Codex 可调用 `flowkit_recover_workflow`，取回已持久保存的结果，或在核实旧 Author 执行权已失效且无外部效果后继续原草稿。存在未确认的外部写入时，需要 Host 先对账。一个数据目录同时只由一个本机 MCP 服务使用。添加、设计与重新布局的持久请求身份使用 namespace、稳定主体、workspace、collectionId 和操作类型/requestId；刷新连接不改变该身份。原单集合历史记录按原作用域与原回执核对，不迁移成另一条操作。原持久集合仍是本机默认。可信嵌入 Host 可按 [Host 接入](/guide/host-integration#author-host) 绑定追加逻辑集合、明确授权默认值及经过批准的集合计划；普通 CLI JSON 不自动创建或切换其他集合。多集合同时可使用 MCP 发现及同一获授权工作区的内置 native 投影。不同集合的已批准资产使用独立逻辑 ID 链接；重启时撤销的集合链接先撤下，历史 generation 不删除。恢复授权只恢复当前批准快照，重新核验实际发现；已存在的链接也校验完整 generation，发现修改时保留原文件、撤下已核验归属的链接并拒绝本次 Native 启动；集合重命名本身即可凭已批准的 rename plan 生成新的 Native generation/mapping，不需要额外发布 Workflow；它有独立的 collection-rename 投影回执，不伪造 publication。旧 Artifact、Run pin 和 Workflow publication 身份保持不变。
 
 ### 已有文件的备用导入
 

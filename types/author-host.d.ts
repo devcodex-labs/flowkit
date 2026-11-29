@@ -149,6 +149,8 @@ export interface AuthorHostOptions {
 }
 export interface AuthorDiscoveryMapping {
   generationId: string; discoveryRoot: string; snapshotHash: string; manifestHash: string; operationId: string;
+  /** A collection rename projection is approved by its collection plan, not a Workflow publication. */
+  operationKind?: 'collection-rename'; projectionId?: string;
   [key: string]: unknown;
 }
 export interface AuthorTargetRef { collectionId: string; skillId: string; baseArtifactHash: string; baseVersion: string }

@@ -10,7 +10,8 @@ import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalS
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
 import { during } from '../src/runtime/tasks.mjs';
-import { planNewCollection } from '../src/author/collections.mjs';
+import { planNewCollection, verifiedCollectionPlan } from '../src/author/collections.mjs';
+import { planCollectionGeneration } from '../src/author/generation.mjs';
 import { stageCollectionForDiscovery } from '../src/author/collection-layout.mjs';
 import { validateSkillName } from '../src/author/skill-document.mjs';
 import { authorIdentity, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from '../src/author/host-target.mjs';
@@ -344,7 +345,24 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
     const knownNativeIds = [...new Set([...(priorNative?.collectionIds ?? []), ...collectionIds])];
     const nativeRoot = path.join(dataDir, 'codex-skill-generations');
-    function nativePublication(id, receipt) {
+    function nativeProjectionOperation(id, receipt) {
+      if (receipt?.operationKind !== undefined && receipt.operationKind !== 'collection-rename') return null;
+      if (receipt?.operationKind === 'collection-rename') {
+        const op = get('native-rename-projection:' + receipt.operationId);
+        if (!op || !['applied', 'pending', 'active'].includes(op.status) || op.collectionId !== id ||
+            op.namespace !== namespace || typeof op.approvalRef !== 'string' || !op.approvalRef.trim() ||
+            op.operationId !== receipt.operationId || op.projectionId !== receipt.projectionId ||
+            op.snapshotHash !== receipt.snapshotHash || op.generation?.generationId !== receipt.generationId ||
+            op.generation?.discoveryRoot !== receipt.discoveryRoot || op.generation?.manifestHash !== receipt.manifestHash ||
+            op.plannedGeneration?.operationKind !== 'collection-rename' || op.plannedGeneration?.projectionId !== op.projectionId ||
+            op.plannedGeneration?.complete !== receipt.discoveryRoot || op.plannedGeneration?.snapshotHash !== receipt.snapshotHash) return null;
+        try {
+          const verified = verifiedCollectionPlan(op.plan);
+          if (verified.planHash !== op.planHash || verified.plan.operation !== 'rename' ||
+              verified.plan.destination.id !== id || verified.plan.expectedSnapshotHash !== op.previousSnapshotHash) return null;
+        } catch { return null; }
+        return op;
+      }
       const op = binding?.store.authorTransaction(state => state.findPublication(receipt?.operationId));
       if (!op || op.collectionId !== id || op.namespace !== namespace || op.generationRemoved ||
           op.generation?.generationId !== receipt.generationId || op.snapshotHash !== receipt.snapshotHash ||
@@ -353,13 +371,16 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return op;
     }
     const allowNativeProjection = (id, receipt) => nativeEnabled && granted(id) &&
-      !!nativePublication(id, receipt) &&
+      !!nativeProjectionOperation(id, receipt) &&
       authorIdentity(binding.store.readCollectionMetadata(id, { limit: 10001 })) === receipt.snapshotHash;
     const nativeAdapter = nativeWorkspace === undefined ? undefined : await createLocalCodexSkills({
       workspace: nativeWorkspace, root: nativeRoot, collection: collectionPlan.destination,
       collectionIds: nativeEnabled ? collectionIds : [], knownCollectionIds: knownNativeIds,
       resolveCollection: id => binding?.store.readCollectionMetadata(id, { limit: 1 })?.collection,
-      resolveProjection: (id, receipt) => nativePublication(id, receipt)?.collectionSnapshot.collection,
+      resolveProjection: (id, receipt) => {
+        const op = nativeProjectionOperation(id, receipt);
+        return op?.collectionSnapshot?.collection ?? op?.plan?.destination ?? null;
+      },
       allowProjection: allowNativeProjection, get, put, readCatalog: dependencies.readNativeSkillCatalog
     });
     if (nativeAdapter) put('codex-native-binding', { workspace: nativeWorkspace, collectionIds: knownNativeIds });
@@ -367,8 +388,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const reconcileNative = ids => nativeAdapter?.reconcile({
       ...(ids ? { ids } : {}),
       restore: async (id, receipt, signal) => {
-        const op = nativePublication(id, receipt);
-        if (!op || !allowNativeProjection(id, receipt)) throw new Error('Original native publication is no longer current');
+        const op = nativeProjectionOperation(id, receipt);
+        if (!op || !allowNativeProjection(id, receipt)) throw new Error('Original native projection is no longer current');
         // Reuse the original durable plan and exact approved snapshot; the
         // existing generation materializer verifies every owned byte.
         await stageCollectionForDiscovery(binding.store, id, nativeRoot, {
@@ -377,6 +398,77 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
     });
     if (!dependencies.modelBinding && provider === 'codex') modelWorkspace = await mkdtemp(path.join(tmpdir(), 'flowkit-local-model-'));
+    async function saveNativeRename(intent) {
+      put('native-rename-intent:' + intent.collectionId, intent);
+      put('native-rename-projection:' + intent.operationId, intent);
+    }
+    async function projectNativeRename(intent, requestContext = context, signal) {
+      const id = intent.collectionId;
+      assertGranted(id, requestContext);
+      const metadata = binding.store.readCollectionMetadata(id, { limit: 10001 });
+      if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
+        intent.status = 'superseded';
+        await saveNativeRename(intent);
+        return;
+      }
+      const snapshot = binding.store.readCollection(id);
+      const generated = await stageCollectionForDiscovery(binding.store, id, nativeRoot,
+        { snapshot, plan: intent.plannedGeneration, signal });
+      intent = { ...intent, status: 'pending', generation: generated };
+      await saveNativeRename(intent);
+      await reconcileNative([id]);
+      const scope = { namespace, collectionId: id, requestContext, signal };
+      let mapping = await nativeAdapter.discovery.readMapping(scope);
+      const next = { operationKind: 'collection-rename', projectionId: intent.projectionId,
+        generationId: generated.generationId, discoveryRoot: generated.discoveryRoot,
+        snapshotHash: intent.snapshotHash, manifestHash: generated.manifestHash, operationId: intent.operationId };
+      const matches = value => value?.operationKind === next.operationKind && value?.projectionId === next.projectionId &&
+        value?.generationId === next.generationId && value?.discoveryRoot === next.discoveryRoot &&
+        value?.snapshotHash === next.snapshotHash && value?.manifestHash === next.manifestHash &&
+        value?.operationId === next.operationId;
+      if (!matches(mapping)) {
+        if (mapping) throw new Error('Native mapping changed after the approved collection rename');
+        const withdrawn = intent.mappingReceipt ?? intent.previousMapping;
+        if (withdrawn && await nativeAdapter.discovery.confirmWithdrawnMapping({ ...scope, expected: withdrawn }) !== true) {
+          throw new Error('The previous Native mapping has no exact authorized withdrawal receipt');
+        }
+        await binding.authorize({ action: 'discovery-switch', collectionId: id, requestContext, signal }, requestContext);
+        await nativeAdapter.discovery.compareAndSetMapping({ ...scope, expected: null, next, operationId: intent.operationId });
+        mapping = await nativeAdapter.discovery.readMapping(scope);
+      }
+      if (!matches(mapping)) throw new Error('Native collection rename mapping CAS/readback did not confirm');
+      if (nativeAdapter.discovery.observeMapping && await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
+        files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) !== true) {
+        throw Object.assign(new Error('Codex has not observed the renamed collection generation'), { code: 'FKA_DISCOVERY_PENDING' });
+      }
+      intent = { ...intent, status: 'active', generation: generated, mappingReceipt: mapping };
+      await saveNativeRename(intent);
+      return intent;
+    }
+    async function resumeNativeRenameProjections() {
+      if (!nativeEnabled || !nativeAdapter) return;
+      for (const id of knownNativeIds) {
+        const intent = get('native-rename-intent:' + id);
+        if (!intent || !['authorized', 'applied', 'pending', 'active'].includes(intent.status) || !granted(id)) continue;
+        const current = binding.store.readCollectionMetadata(id, { limit: 10001 });
+        const currentHash = current && authorIdentity(current);
+        if (intent.status === 'authorized' && currentHash === intent.previousSnapshotHash) {
+          intent.status = 'not-applied';
+          await saveNativeRename(intent);
+          continue;
+        }
+        if (currentHash !== intent.snapshotHash) {
+          intent.status = 'superseded';
+          await saveNativeRename(intent);
+          continue;
+        }
+        if (intent.status === 'authorized') {
+          intent.status = 'applied';
+          await saveNativeRename(intent);
+        }
+        await projectNativeRename(intent, context);
+      }
+    }
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
       model: process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'], apiKey: process.env.OPENAI_API_KEY, workspace: modelWorkspace });
     if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs);
@@ -928,7 +1020,31 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           if (action === 'collection-plan') {
             if (target === collectionId && approvalRef === bootstrap && authorIdentity(plan) === authorIdentity(collectionPlan)) return true;
             if (!plan || plan.sourceId && !granted(plan.sourceId, requestContext)) return false;
-            return await dependencies.authorizeCollectionPlan?.({ plan, planHash, approvalRef, collectionId: target, requestContext, signal }) === true;
+            const approved = await dependencies.authorizeCollectionPlan?.({ plan, planHash, approvalRef, collectionId: target, requestContext, signal }) === true;
+            if (!approved) return false;
+            if (plan.operation === 'rename' && nativeEnabled && nativeAdapter) {
+              const verified = verifiedCollectionPlan(plan);
+              const previous = binding.store.readCollectionMetadata(target, { limit: 10001 });
+              if (!previous || authorIdentity(previous) !== verified.plan.expectedSnapshotHash) return false;
+              const existing = get('native-rename-intent:' + target);
+              if (existing?.planHash === verified.planHash && existing.approvalRef === approvalRef &&
+                  existing.previousSnapshotHash === verified.plan.expectedSnapshotHash &&
+                  ['authorized', 'applied', 'pending', 'active'].includes(existing.status)) return true;
+              const previousMapping = await nativeAdapter.discovery.readMapping({ namespace, collectionId: target, requestContext, signal });
+              const currentSnapshot = binding.store.readCollection(target);
+              if (!currentSnapshot) return false;
+              const projectedSnapshot = { ...currentSnapshot, collection: verified.plan.destination };
+              const snapshotHash = authorIdentity({ ...previous, collection: verified.plan.destination });
+              const projectionId = 'rename-' + artifactDigest(JSON.stringify([namespace, target, verified.planHash, approvalRef])).slice(7, 39);
+              const operationId = randomUUID();
+              const plannedGeneration = planCollectionGeneration(projectedSnapshot, nativeRoot, { namespace,
+                operationKind: 'collection-rename', projectionId, operationId, generationId: randomUUID(), snapshotHash });
+              await saveNativeRename({ schemaVersion: 1, status: 'authorized', collectionId: target, namespace,
+                plan: verified.plan, planHash: verified.planHash, approvalRef,
+                previousSnapshotHash: verified.plan.expectedSnapshotHash, snapshotHash, previousMapping: previousMapping ?? null,
+                projectionId, operationId, plannedGeneration });
+            }
+            return true;
           }
           if (action === 'flowkit_apply_collection_plan' || action === 'skills/list') return true;
           if (!registeredCollection(target)) return false;
@@ -976,14 +1092,37 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     // Withdraw only our exact owned links before admitting any HTTP caller.
     // No approved version or immutable generation is deleted.
     await reconcileNative();
+    await resumeNativeRenameProjections();
     if (nativeSkills && dependencies.resolveCollectionPlan) {
       const apply = binding.applyCollectionPlan;
       binding = { ...binding, async applyCollectionPlan(plan, approvalRef, requestContext, signal) {
+        const verified = verifiedCollectionPlan(plan);
+        if (verified.plan.operation === 'rename') {
+          const prior = get('native-rename-intent:' + verified.plan.destination.id);
+          const current = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
+          if (prior?.planHash === verified.planHash && prior.approvalRef === approvalRef &&
+              current && authorIdentity(current) === prior.snapshotHash && ['applied', 'pending', 'active'].includes(prior.status)) {
+            await projectNativeRename(prior, requestContext ?? context, signal);
+            return current.collection;
+          }
+        }
         const saved = await apply(plan, approvalRef, requestContext, signal);
-        if (plan.operation === 'rename') {
-          try { await reconcileNative([plan.destination.id]); }
-          catch (error) {
-            throw Object.assign(new Error('Collection rename is saved; native mapping requires reconciliation', { cause: error }),
+        if (verified.plan.operation === 'rename' && nativeEnabled) {
+          try {
+            const intent = get('native-rename-intent:' + verified.plan.destination.id);
+            if (!intent || intent.planHash !== verified.planHash || intent.approvalRef !== approvalRef) {
+              throw new Error('The approved Native rename intent is unavailable');
+            }
+            const metadata = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
+            if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
+              throw new Error('The approved collection rename result differs from its prepared snapshot');
+            }
+            intent.status = 'applied';
+            await saveNativeRename(intent);
+            await reconcileNative([verified.plan.destination.id]);
+            await projectNativeRename(intent, requestContext ?? context, signal);
+          } catch (error) {
+            throw Object.assign(new Error('Collection rename is saved; Native projection requires reconciliation', { cause: error }),
               { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
           }
         }
