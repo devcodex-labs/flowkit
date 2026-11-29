@@ -5,7 +5,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
 import { createWorkflowAuthorHost } from '../dist/host.mjs';
 import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalSearchResults, professionalSelection, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
@@ -35,7 +34,7 @@ const sourcePanel = [
   '<!doctype html><meta charset="UTF-8"><title>FlowKit MCP</title><h1>FlowKit MCP</h1>',
   '<p>操作员已连接。请从 Codex 打开候选预览。</p><h2>添加已有工作流</h2>',
   '<form><label>选择导出的三个文件，或可信候选 JSON<input type="file" multiple accept=".js,.mmd,.html,.json" id="files"></label>',
-  '<label>Codex 插件标识（可选）<input id="codex"></label><button>生成来源引用</button></form><p aria-live="polite" id="result"></p>',
+  '<button>生成来源引用</button></form><p aria-live="polite" id="result"></p>',
   '<script>document.querySelector("form").addEventListener("submit", async event => {',
   'event.preventDefault(); const result = document.querySelector("#result");',
   'try { const files = [...document.querySelector("#files").files]; const source = Object.create(null);',
@@ -43,7 +42,7 @@ const sourcePanel = [
   'let payload = source;',
   'if (files.length === 1 && files[0].name.endsWith(".json")) payload = JSON.parse(await files[0].text());',
   'else for (const file of files) { if (!["workflow.js","workflow.mmd","workflow.html"].includes(file.name) || Object.hasOwn(source,file.name)) throw Error("文件名不受支持或重复"); source[file.name] = await file.text(); }',
-  'const response = await fetch("/sources", {method:"POST",body:new URLSearchParams({source:JSON.stringify(payload),codex:document.querySelector("#codex").value.trim()})});',
+  'const response = await fetch("/sources", {method:"POST",body:new URLSearchParams({source:JSON.stringify(payload)})});',
   'const data = await response.json(); if (!response.ok) throw Error(data.error); result.textContent = "来源引用 " + data.sourceRef + "，可交给 Codex 添加。";',
   '} catch(error) {result.textContent = error.message;}});</script>'
 ].join('\n');
@@ -67,15 +66,6 @@ async function readBody(req, limit) {
     data.push(bytes);
   }
   return Buffer.concat(data).toString('utf8');
-}
-
-function canInstall(selector) {
-  if (!/^[a-z0-9][a-z0-9-]*@[a-z0-9][a-z0-9-]*$/.test(selector ?? '')) return false;
-  const result = spawnSync('codex', ['plugin', 'list', '--marketplace', selector.split('@')[1], '--available', '--json'],
-    { encoding: 'utf8', timeout: 8000, windowsHide: true });
-  if (result.status !== 0) return false;
-  const listing = JSON.parse(result.stdout);
-  return [...listing.installed, ...listing.available].some(plugin => plugin.pluginId === selector);
 }
 
 function acquireServiceLease(dataDir) {
@@ -991,7 +981,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const discovery = discoveryBinding ?
         (receipt?.discovery === 'not-required' ? 'pending' : receipt?.discovery ?? 'not-checked') : 'not-required';
       return resultFor(original ? (discovery === 'pending' ? 'saved_pending_discovery' : 'added') : 'already_added', candidate, {
-        requestId, destination: 'flowkit', discovery,
+        requestId, discovery,
         ...(receipt ? { publicationId: receipt.publicationId, draftId: receipt.draftId, previousHash: receipt.previousHash } : {})
       });
     }
@@ -1023,39 +1013,27 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
 
     async function add(input, _context, signal) {
-      const { requestId, sourceRef, candidateHash, destination } = input;
+      const { requestId, sourceRef, candidateHash } = input;
       const uploaded = get('upload:' + sourceRef);
       const firstParty = uploaded?.provenance ?? (!uploaded && candidateHash ? { draftId: sourceRef, candidateHash } : null);
       if (uploaded?.changed || (uploaded?.provenance && candidateHash && uploaded.provenance.candidateHash !== candidateHash) ||
           (uploaded?.portable && candidateHash && uploaded.candidate.hash !== candidateHash)) {
         return { requestId, status: 'conflict', reason: '导出文件与 FlowKit 来源记录不符。' };
       }
-      const selector = uploaded?.codexSelector;
       const untrusted = uploaded?.untrusted || uploaded?.portable && !trustedExports.has(uploaded.exporterKey);
       const external = !firstParty && !untrusted && uploaded?.candidate;
-      async function withOptions() {
-        return [
-          { destination: 'flowkit', label: '加入 FlowKit', available: compatible(external) },
-          { destination: 'codex', label: '直接安装', available: await (dependencies.canInstall ?? canInstall)(selector) }
-        ];
-      }
-      if (!firstParty && !uploaded?.portable && !destination) return { requestId, status: 'choice_required', options: await withOptions(),
-        ...(untrusted ? { reason: untrustedReason } : {}),
-        ...(uploaded ? {} : { sourceUrl: origin + '/' }) };
-      if (destination === 'codex') {
-        return (await withOptions())[1].available ?
-          { requestId, status: 'install_required', destination, selector, command: ['codex','plugin','add',selector] } :
-          { requestId, status: 'rejected', reason: '缺少当前 Codex 可安装的外部插件包。' };
-      }
+      // Preserve the identity of previously admitted FlowKit add operations.
+      // The literal describes the persisted operation, not a selectable route.
       const material = authorIdentity({ sourceRef, candidateHash: candidateHash ?? null, destination: 'flowkit', collectionId });
       const operationKey = 'add:' + requestId;
       const prior = get(operationKey);
       if (prior && prior.material !== material) return { requestId, status: 'conflict', reason: '该请求 ID 已关联其他来源或版本。' };
       if (completedAdd(prior)) return prior.result;
       if (!prior?.draftId && !firstParty && !compatible(external)) return { requestId, status: 'rejected', reason: untrusted ?
-        untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。' };
+        untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。第三方独立插件由宿主自行安装。',
+        ...(!uploaded ? { sourceUrl: origin + '/' } : {}) };
       const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(requestId).slice(7),
-        input: { ...input, destination: 'flowkit' } });
+        input: { collectionId, requestId, sourceRef, ...(candidateHash === undefined ? {} : { candidateHash }) } });
 
       let draft;
       if (operation.draftId) draft = await readDraft(operation.draftId, operation.candidateHash, signal);
@@ -1315,6 +1293,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       if (route === 'sources' && req.method === 'POST' && operator(req) && req.headers.origin === origin) {
         const form = new URLSearchParams(await readBody(req, 16 * 1024 * 1024));
+        if ([...form.keys()].some(key => key !== 'source') || form.getAll('source').length !== 1) {
+          return json(res, 400, { error: '仅接受一个工作流来源字段 source。独立插件安装由宿主负责。' });
+        }
         const source = JSON.parse(form.get('source'));
         if (!source || typeof source !== 'object' || Array.isArray(source)) throw new Error('来源必须是工作流文件对象或可信候选。');
         const hashes = Object.fromEntries(deliveryNames.filter(name => typeof source[name] === 'string')
@@ -1326,7 +1307,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const sourceRef = randomUUID();
         insert('upload:' + sourceRef, { candidate: portable.candidate ?? (compatible(source) ? source : null), provenance,
           changed: changed || portable.invalid === true, portable: !!portable.candidate, untrusted: portable.untrusted === true,
-          exporterKey: portable.publicKey ?? null, codexSelector: form.get('codex') });
+          exporterKey: portable.publicKey ?? null });
         return json(res, 200, { sourceRef });
       }
       if (route === 'exports' && req.method === 'GET' && deliveryNames.includes(action)) {

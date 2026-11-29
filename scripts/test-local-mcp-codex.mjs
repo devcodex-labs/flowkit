@@ -217,7 +217,7 @@ async function testReferenceDelivery(tool) {
   assert.equal(upload.status, 200);
   const { sourceRef } = await upload.json();
   const requestId = 'v45-cli-add';
-  const waiting = await tool('flowkit_add_workflow', { requestId, sourceRef, candidateHash: candidate.hash, destination: 'flowkit' });
+  const waiting = await tool('flowkit_add_workflow', { requestId, sourceRef, candidateHash: candidate.hash });
   assert.ok(waiting.confirmationUrl, JSON.stringify(waiting));
   // The default fetch headers timeout can expire before the configured live layout deadline.
   const page = await new Promise((resolve, reject) => {

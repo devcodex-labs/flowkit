@@ -264,9 +264,8 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       { collectionId: id, draftId: id, candidateHash: hash, exportReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         ...(workflowUi.relayout ? { layoutRevision: hash.optional() } : {}) },
       (input, ctx) => workflowUi.export(input, requestContext, ctx.signal));
-    tool('flowkit_add_workflow', 'Add a verified candidate, inspect supported destinations, or retry discovery using the exact original add request.',
-      { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional(),
-        destination: z.enum(['flowkit','codex']).optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
+    tool('flowkit_add_workflow', 'Add a verified workflow candidate to the authorized collection, or retry discovery using the exact original add request. Independent plugin installation belongs to the Host.',
+      { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
   }
 
   // Use the SDK's existing Skills/Resources extension. Native workspace

@@ -851,7 +851,7 @@ test('the local Author drafts only after catalog lookup, publishes the approved 
   assert.equal(uploaded.status, 200);
   const { sourceRef } = await uploaded.json();
   const added = await receiverClient.callTool({ name: 'flowkit_add_workflow', arguments: { requestId: 'receive-bound', sourceRef,
-    candidateHash: portable.candidate.hash, destination: 'flowkit' } });
+    candidateHash: portable.candidate.hash } });
   assert.equal(added.isError === true, false, JSON.stringify(added));
   const waiting = JSON.parse(added.content[0].text);
   const missingHtml = await (await fetch(waiting.confirmationUrl, { headers: { cookie: receiverCookie } })).text();
@@ -1871,7 +1871,7 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
       routes: [] });
     return { text, provider: 'fixture', model: 'fixture' };
   };
-  const options = { credential, canInstall: selector => selector === 'fixture@market', modelBinding };
+  const options = { credential, modelBinding };
   service = await startLocalMcp(config, options);
   const connect = async () => {
     client = new Client({ name: 'flowkit-local-integration', version: '1.0.0' });
@@ -1891,7 +1891,9 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   assert.equal(unauthorized.headers.get('connection'), 'close');
   const availableTools = (await client.listTools()).tools;
   assert.equal(Object.hasOwn(availableTools.find(item => item.name === 'flowkit_start_workflow').inputSchema.properties, 'includeSource'), false);
-  assert.equal(Object.hasOwn(availableTools.find(item => item.name === 'flowkit_add_workflow').inputSchema.properties, 'approvalRef'), false);
+  const addProperties = availableTools.find(item => item.name === 'flowkit_add_workflow').inputSchema.properties;
+  assert.equal(Object.hasOwn(addProperties, 'approvalRef'), false);
+  assert.equal(Object.hasOwn(addProperties, 'destination'), false);
   async function assertUnsupported(name, args, field) {
     let result;
     try { result = await client.callTool({ name, arguments: args }); }
@@ -1958,6 +1960,8 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   }
   const addRequest = { requestId: 'add-monthly', sourceRef: draft.id, candidateHash: args.candidateHash };
   await assertUnsupported('flowkit_add_workflow', { ...addRequest, approvalRef: 'caller-supplied-approval' }, 'approvalRef');
+  await assertUnsupported('flowkit_add_workflow', { ...addRequest, destination: 'codex' }, 'destination');
+  await assertUnsupported('flowkit_add_workflow', { ...addRequest, destination: 'flowkit' }, 'destination');
   assert.equal((await approvedResources(client)).length, 0);
   const readyToAdd = await tool('flowkit_add_workflow', addRequest);
   assert.equal(readyToAdd.status, 'rejected');
@@ -1974,7 +1978,11 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   try {
     const key = 'add:' + addRequest.requestId;
     const { result: _result, ...pending } = JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
-    journal.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify(pending), key);
+    // A previously admitted add stored the sole FlowKit destination in the
+    // input. Its original journal identity must remain recoverable.
+    journal.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify({
+      ...pending, input: { ...pending.input, destination: 'flowkit' }
+    }), key);
     journal.prepare('DELETE FROM local_mcp WHERE key LIKE ?').run('export-source:%');
   } finally { journal.close(); }
   service = await startLocalMcp(config, options);
@@ -1991,34 +1999,58 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   const newCookie = await browserIdentity(service);
   const returned = Object.fromEntries(await Promise.all(exported.files.map(async file =>
     [file.name, await readFile(path.join(exported.directory, file.name), 'utf8')])));
-  const upload = source => fetch(restoredOrigin + '/sources', {
+  const sourcePage = await (await fetch(restoredOrigin + '/', { headers: { cookie: newCookie } })).text();
+  assert.doesNotMatch(sourcePage, /id="codex"|Codex 插件标识/);
+  const uploadResponse = form => fetch(restoredOrigin + '/sources', {
     method: 'POST', headers: { origin: restoredOrigin, cookie: newCookie },
-    body: new URLSearchParams({ source: JSON.stringify(source), codex: 'fixture@market' })
-  }).then(response => response.json());
+    body: new URLSearchParams(form)
+  });
+  const upload = async source => {
+    const response = await uploadResponse({ source: JSON.stringify(source) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const invalidSource = await uploadResponse({ source: '{}', codex: 'fixture@market' });
+  assert.equal(invalidSource.status, 400);
+  assert.match((await invalidSource.json()).error, /宿主/);
+  assert.equal((await uploadResponse([['source', '{}'], ['source', '{}']])).status, 400);
   const same = await upload(returned);
   assert.equal((await tool('flowkit_add_workflow', { requestId: 'same-files', ...same })).status, 'already_added');
   const changed = await upload({ ...returned, 'workflow.mmd': returned['workflow.mmd'] + '\nchanged' });
   assert.equal((await tool('flowkit_add_workflow', { requestId: 'changed-files', ...changed })).status, 'conflict');
-  const external = await upload({});
-  const choice = await tool('flowkit_add_workflow', { requestId: 'external-probe', ...external });
-  assert.equal(choice.status, 'choice_required');
-  assert.deepEqual(choice.options.map(option => option.available), [false, true]);
-  const install = await tool('flowkit_add_workflow', { requestId: 'external-choice', destination: 'codex', ...external });
-  assert.equal(install.status, 'install_required');
-  const { candidate: externalCandidate } = await prepareStandardSkill({
+  const external = await upload({ name: 'third-party-plugin', pluginId: 'fixture@market' });
+  const refused = await tool('flowkit_add_workflow', { requestId: 'external-probe', ...external });
+  assert.equal(refused.status, 'rejected');
+  assert.match(refused.reason, /宿主自行安装/);
+  assert.equal(refused.options, undefined);
+  assert.equal(refused.command, undefined);
+  assert.equal(refused.confirmationUrl, undefined);
+  await assertUnsupported('flowkit_add_workflow', { requestId: 'external-choice', destination: 'codex', ...external }, 'destination');
+  assert.equal((await approvedResources(client)).length, 1);
+  const externalOptions = {
     file: path.resolve('examples/docs/conditional-routing/sample.workflow.js'),
     collectionId: 'other-collection', skillId: 'external-routing', name: 'external-routing',
     description: 'External routing workflow', version: '1.0.0', buildId: 'test-build',
     safetyPolicies: [],
     hostProfile: { id: 'flowkit-local-authoring', digest: artifactDigest('flowkit-local-authoring-v1') },
     compilerOptions: { skillCheck: false }
-  });
+  };
+  const { candidate: externalCandidate } = await prepareStandardSkill(externalOptions);
   assert.ok(externalCandidate);
+  const { candidate: incompatibleCandidate } = await prepareStandardSkill({ ...externalOptions,
+    hostProfile: { id: 'another-host', digest: artifactDigest('incompatible-host') } });
+  assert.ok(incompatibleCandidate);
+  const incompatible = await tool('flowkit_add_workflow', { requestId: 'incompatible', ...await upload(incompatibleCandidate) });
+  assert.equal(incompatible.status, 'rejected');
+  assert.equal(incompatible.confirmationUrl, undefined);
+  assert.equal((await approvedResources(client)).length, 1);
   const source = await upload(externalCandidate);
-  const optionsForCandidate = await tool('flowkit_add_workflow', { requestId: 'compatible-choice', ...source });
-  assert.deepEqual(optionsForCandidate.options.map(option => option.available), [true, true]);
-  const externalRequest = { requestId: 'add-external', destination: 'flowkit', ...source };
+  const externalRequest = { requestId: 'add-external', ...source };
   const confirmExternal = await tool('flowkit_add_workflow', externalRequest);
+  assert.equal(confirmExternal.status, 'rejected');
+  assert.ok(confirmExternal.confirmationUrl, 'A compatible candidate requires explicit receiver approval');
+  assert.equal(confirmExternal.options, undefined);
+  assert.equal((await approvedResources(client)).length, 1);
   const fallback = readWorkflowPageData(await (await fetch(confirmExternal.confirmationUrl, { headers: { cookie: newCookie } })).text());
   assert.equal(layoutRequests, 4);
   assert.ok(fallback.layout.edges.every(edge => !edge.route));
@@ -2076,10 +2108,12 @@ test('local MCP imports an intact three-file export only from a trusted origin a
   receiver = await startLocalMcp(receiverConfig, options);
   targetClient = await connect(receiver);
   const unknown = await upload(files, await browserIdentity(receiver));
-  const choice = await call(targetClient, 'flowkit_add_workflow', { requestId: 'unknown', ...unknown });
-  assert.equal(choice.status, 'choice_required');
-  assert.equal(choice.options[0].available, false);
-  assert.match(choice.reason, /尚未信任/);
+  const refusal = await call(targetClient, 'flowkit_add_workflow', { requestId: 'unknown', ...unknown });
+  assert.equal(refusal.status, 'rejected');
+  assert.equal(refusal.options, undefined);
+  assert.equal(refusal.confirmationUrl, undefined);
+  assert.match(refusal.reason, /尚未信任/);
+  assert.equal((await approvedResources(targetClient)).length, 0);
   const receiverKey = receiver.exportPublicKey;
   await targetClient.close(); targetClient = null;
   await receiver.close(); receiver = null;
