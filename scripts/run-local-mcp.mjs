@@ -1254,8 +1254,13 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const resolveRunBinding = async runId => {
       if (typeof runId !== 'string' || !runId || runId.length>256) return null;
       const view = await dependencies.resolveRunViewer?.({ runId, requestContext: context });
-      return view?.ref?.runId===runId && (view.ref.collectionId ? granted(view.ref.collectionId) :
-        !get('multi-collection-admitted')) ? view : null;
+      if (view?.ref?.runId !== runId) return null;
+      const id = view.ref.collectionId;
+      if (!id) return get('multi-collection-admitted') ? null : view;
+      // Local approval-store scopes must respect current local grants.
+      // Externally owned, explicitly scoped Runs retain the trusted Host's
+      // independent Viewer authority and exact candidate/approval checks.
+      return ownedCollection(id) && !granted(id) ? null : view;
     };
     const runWorkflow = typeof dependencies.runWorkflow === 'function' && (async scope => {
       const candidate = binding.store.readVersion(scope.collectionId, scope.skillId, scope.candidateHash);
