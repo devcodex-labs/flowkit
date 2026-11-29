@@ -119,6 +119,8 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
     const active = db.prepare(`SELECT payload FROM fk_author_active JOIN fk_author_versions USING (collection_id, skill_id, candidate_hash)
       WHERE collection_id = ? AND skill_id = ?`);
     const insert = db.prepare('INSERT INTO fk_author_versions VALUES (?, ?, ?, ?, ?)');
+    const latestProfessional = db.prepare(`SELECT payload FROM fk_author_versions WHERE collection_id=? AND skill_id=?
+      AND json_extract(payload,'$.manifest.kind')='professional' ORDER BY rowid DESC LIMIT 1`);
     const update = db.prepare(`INSERT INTO fk_author_active VALUES (?, ?, ?, ?)
       ON CONFLICT (collection_id, skill_id) DO UPDATE SET name = excluded.name, candidate_hash = excluded.candidate_hash`);
 
@@ -185,13 +187,17 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
                   WHERE operations.key=? ORDER BY CASE json_extract(operations.value,'$.status') WHEN 'no-effect' THEN 1 WHEN 'not-sent' THEN 1 ELSE 0 END LIMIT 1`).get(key);
                 return row ? { draftId: row.draft_id, turnId: row.turn_id, ...JSON.parse(row.operation) } : null;
               },
-              nextPublicationSequence: collectionId => db.prepare(`SELECT coalesce(max(json_extract(operations.value,'$.sequence')),0)+1 AS sequence
-                FROM fk_author_drafts AS drafts,json_each(json_extract(drafts.payload,'$.publications')) AS operations
-                WHERE json_extract(drafts.payload,'$.collectionId')=?`).get(collectionId).sequence,
+              nextPublicationSequence: collectionId => db.prepare(`SELECT coalesce(max(json_extract(payload,'$.sequence')),0)+1 AS sequence FROM (
+                SELECT operations.value AS payload FROM fk_author_drafts AS drafts,json_each(json_extract(drafts.payload,'$.publications')) AS operations
+                  WHERE json_extract(drafts.payload,'$.collectionId')=?
+                UNION ALL SELECT payload FROM fk_author_professional_publications WHERE json_extract(payload,'$.collectionId')=?
+                )`).get(collectionId, collectionId).sequence,
               findPublication: operationId => {
                 if (!operationId) return null;
-                const row = db.prepare(`SELECT operations.value AS operation FROM fk_author_drafts AS drafts,
-                  json_each(json_extract(drafts.payload,'$.publications')) AS operations WHERE json_extract(operations.value,'$.operationId')=? LIMIT 1`).get(operationId);
+                const row = db.prepare(`SELECT payload AS operation FROM fk_author_professional_publications WHERE json_extract(payload,'$.operationId')=?
+                  UNION ALL SELECT operations.value AS operation FROM fk_author_drafts AS drafts,
+                  json_each(json_extract(drafts.payload,'$.publications')) AS operations WHERE json_extract(operations.value,'$.operationId')=? LIMIT 1`)
+                  .get(operationId, operationId);
                 return row ? JSON.parse(row.operation) : null;
               },
               readProfessionalPublication(operationKey) {
@@ -199,7 +205,8 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
                 return row ? JSON.parse(row.payload) : null;
               },
               writeProfessionalPublication(operationKey, receipt) {
-                db.prepare('INSERT INTO fk_author_professional_publications VALUES (?, ?)').run(operationKey, JSON.stringify(receipt));
+                db.prepare(`INSERT INTO fk_author_professional_publications VALUES (?, ?)
+                  ON CONFLICT(operation_key) DO UPDATE SET payload=excluded.payload`).run(operationKey, JSON.stringify(receipt));
               },
               usage: () => ({ ...db.prepare(`SELECT count(*) AS drafts,
                 coalesce(sum(CASE WHEN status!='expired' THEN length(CAST(payload AS BLOB)) ELSE 0 END),0) AS draftBytes,
@@ -247,6 +254,7 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
         return {collection:JSON.parse(collection.payload),skills};
       },
       readActive(collectionId, skillId) { return readCandidate(active.get(collectionId, skillId)); },
+      readLatestProfessionalVersion(collectionId, skillId) { return readCandidate(latestProfessional.get(collectionId, skillId)); },
       readVersion(collectionId, skillId, hash) { return readCandidate(read.get(collectionId, skillId, hash)); },
       readProfessionalVersion(collectionId, skillId, version) {
         const row = db.prepare(`SELECT payload FROM fk_author_versions WHERE collection_id=? AND skill_id=? AND version=? AND
@@ -298,13 +306,29 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
           const currentHash = current.get(collectionId, skillId)?.candidate_hash ?? null;
           if (hash !== currentHash) {
             if (registered.get(collectionId)?.name === name) throw new Error('The collection entry name is reserved');
-            if (currentHash !== previousHash) throw new Error('Active workflow changed after review');
-            const previous = currentHash && readCandidate(read.get(collectionId, skillId, currentHash));
+            const previous = currentHash ? readCandidate(read.get(collectionId, skillId, currentHash)) :
+              readCandidate(latestProfessional.get(collectionId, skillId));
+            if ((previous?.hash ?? null) !== previousHash) throw new Error('Active workflow changed after review');
             if (previous && previous.manifest.kind !== candidate.manifest.kind) throw new Error('Cannot replace a Skill with a different kind');
             insert.run(collectionId, skillId, hash, version, payload);
             update.run(collectionId, skillId, name, hash);
           }
           return hash;
+        });
+      },
+      retireProfessionalAtomically({ collectionId, skillId, candidateHash, reviewRef, approvalRef }) {
+        return writeTransaction(() => {
+          const candidate = readCandidate(active.get(collectionId, skillId));
+          if (candidate?.hash !== candidateHash || candidate.manifest.kind !== 'professional' || candidate.manifest.format !== undefined) {
+            throw new Error('Active Professional Skill changed after review');
+          }
+          const { name, version } = candidate.manifest;
+          if (authorizePublication(Object.freeze({ collectionId, skillId, name, version, candidateHash,
+            previousHash: candidateHash, reviewRef, approvalRef, operation: 'retire' })) !== true) {
+            throw new Error('Host denied retirement for this candidate');
+          }
+          db.prepare('DELETE FROM fk_author_active WHERE collection_id=? AND skill_id=? AND candidate_hash=?')
+            .run(collectionId, skillId, candidateHash);
         });
       },
       close() { db.close(); }

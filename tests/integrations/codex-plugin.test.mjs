@@ -25,7 +25,7 @@ import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
 import { planCollectionRename, planNewCollection } from '../../src/author/collections.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
-import { openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
+import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 
 const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
@@ -2691,6 +2691,163 @@ test('one local MCP service registers approved additional collections and preser
   await stop();
 });
 
+
+test('independent Professional changes recover native discovery and retain exact authorized versions after retirement', async t => {
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'data');
+  await mkdir(workspace);
+  const native = path.join(workspace, '.agents', 'skills');
+  const config = { listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports'), codexSkillsWorkspace: workspace };
+  const credential = 'fixture-independent-professional-native';
+  const references = new Map(), dispatched = [];
+  let service, client, suppressSkill = false, historyGranted = true, staleCatalogPath;
+  async function stop() {
+    await client?.close(); client = undefined;
+    if (service) assert.equal((await service.close()).closed, true);
+    service = undefined;
+  }
+  t.after(stop);
+  const dependencies = {
+    credential, modelBinding: monthlyTimesheetModel(),
+    resolveProfessionalPublication({ operation, publicationRef }) {
+      const record = references.get(publicationRef);
+      return record?.operation === operation ? record.input : null;
+    },
+    verifyProfessionalPublication({ operation, publicationId, collectionId, candidateHash, previousHash, reviewRef, approvalRef }) {
+      const record = references.get(publicationId);
+      const target = record?.input;
+      return record?.operation === operation && collectionId === (target.candidate?.manifest.collectionId ?? target.collectionId) &&
+        candidateHash === (target.candidate?.hash ?? target.candidateHash) &&
+        previousHash === (operation === 'retire' ? target.candidateHash : target.previousHash) &&
+        reviewRef === target.reviewRef && approvalRef === target.approvalRef;
+    },
+    async readNativeSkillCatalog() {
+      const skills = [];
+      for (const entry of await readdir(native)) {
+        const directory = path.join(native, entry, 'skills');
+        for (const name of await readdir(directory)) {
+          if (!suppressSkill || name !== 'record-review') skills.push({ name, description: name,
+            path: path.join(directory, name, 'SKILL.md'), scope: 'repo', enabled: true });
+        }
+      }
+      if (staleCatalogPath) skills.push({ name: 'record-review', description: 'Previous entry', path: staleCatalogPath, scope: 'repo', enabled: true });
+      return { skills };
+    },
+    async runWorkflow(scope, { candidate, store, resolveProfessionalSkill }) {
+      const skillDirectory = path.join(root, 'runtime', scope.skillId);
+      await mkdir(skillDirectory, { recursive: true });
+      await writeFile(path.join(skillDirectory, 'workflow.js'), candidate.files['workflow.js']);
+      return runApprovedCollectionWorkflow(store, { ...scope, skillDirectory }, {
+        hostProfile: candidate.manifest.hostProfile, authorizeExecution: binding => binding.executionRef === 'exact-run',
+        resolveApplicableSafetyPolicies: () => [], resolveRunProfessionalSkill: (pin, execution) =>
+          historyGranted ? resolveProfessionalSkill(pin, execution) : null,
+        runtime: { taskPolicy: { projectRoot: root, hostProfile: { schemaVersion: 1, hostId: 'professional-native', hostVersion: '1.0.0',
+          adapterId: 'local', adapterVersion: '1.0.0', executionModes: ['standard'], capabilities: { skillResourceLoading: 'supported' } } },
+          isControlSignal: () => false, validateResult: () => [], async runAgentTask(prepared) {
+            const [skill] = prepared.skills;
+            assert.equal(skill.resolvedVersion, '1.0.0');
+            assert.match(skill.files['SKILL.md'], /Original exact rule/);
+            assert.equal(skill.files['references/policy.md'], 'Original evidence');
+            dispatched.push(scope.skillId);
+            return { status: 'succeeded', result: {}, events: [] };
+          } }
+      }, {});
+    }
+  };
+  async function connect() {
+    service = await startLocalMcp(config, dependencies);
+    client = new Client({ name: 'native-professional-lifecycle', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function tool(name, args) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  await connect();
+  const collectionId = service.collectionId;
+  const collection = { id: collectionId, name: 'flowkit-workflows', directory: 'flowkit-workflows' };
+  const skillId = 'record-review';
+  const link = path.join(native, 'flowkit-' + artifactDigest(collectionId).slice(7, 27));
+  const projected = path.join(link, 'skills', skillId, 'SKILL.md');
+  const v1 = prepareProfessionalSkill(collection, { id: skillId, name: skillId, version: '1.0.0',
+    description: 'Review a record', body: 'Original exact rule', resources: { 'references/policy.md': 'Original evidence' } });
+  const v2 = prepareProfessionalSkill(collection, { id: skillId, name: skillId, version: '2.0.0',
+    description: 'Review a record', body: 'Updated exact rule' });
+  const approval = publicationId => ({ publicationId, reviewRef: 'review-' + publicationId, approvalRef: 'approved-' + publicationId });
+  references.set('v1', { operation: 'publish', input: { ...approval('v1'), candidate: v1, previousHash: null } });
+  references.set('v2', { operation: 'publish', input: { ...approval('v2'), candidate: v2, previousHash: v1.hash } });
+  references.set('retire', { operation: 'retire', input: { ...approval('retire'), collectionId, skillId, candidateHash: v2.hash } });
+  const publish = publicationRef => tool('flowkit_publish_professional_skill', { publicationRef });
+  const retire = () => tool('flowkit_retire_professional_skill', { publicationRef: 'retire' });
+  assert.equal((await publish('v1')).discovery, 'active');
+  assert.equal(await readFile(projected, 'utf8'), v1.files['SKILL.md']);
+  const olderUri = (await approvedResources(client)).find(item => item.skillId === skillId).uri;
+  const file = path.join(root, 'review.workflow.js');
+  await writeFile(file, `import { defineWorkflow, node, terminal } from '@devcodex-labs/flowkit/dsl';
+export default defineWorkflow({ id: 'review', name: 'Review', version: '1.0.0', nodes: [
+  node('review', { name: 'Review', description: 'Review the record', requiredSkills: [{ id: '${skillId}', version: '1.0.0' }],
+    output: { type: 'object' }, next: 'done' }), terminal('done', { name: 'Done', status: 'succeeded' })
+] });`);
+  const store = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => true, undefined, { namespace: 'flowkit-local' });
+  const runs = [];
+  try {
+    for (const name of ['review-first', 'review-second']) {
+      const { candidate, diagnostics } = await prepareStandardSkill({ file, collectionId, skillId: name, name, version: '1.0.0',
+        description: 'Review a record', buildId: 'fixture', hostProfile: { id: 'fixture', digest: artifactDigest('fixture') },
+        professionalSkills: [{ nodeId: 'review', id: skillId, version: '1.0.0', digest: v1.manifest.digest, source: 'collection:' + collectionId }],
+        resolveApplicableSafetyPolicies: () => [] });
+      assert.ok(candidate, JSON.stringify(diagnostics));
+      store.publishAtomically({ candidate, previousHash: null, reviewRef: 'fixture-review', approvalRef: 'fixture-approved' });
+      runs.push({ collectionId, skillId: name, candidateHash: candidate.hash, executionRef: 'exact-run' });
+    }
+  } finally { store.close(); }
+
+  suppressSkill = true;
+  const pending = await publish('v2');
+  assert.equal(pending.discovery, 'pending');
+  assert.equal(pending.currentActive, v2.hash);
+  await stop(); suppressSkill = false; await connect();
+  const upgraded = await publish('v2');
+  assert.equal(upgraded.discovery, 'active');
+  assert.equal(upgraded.savedAt, pending.savedAt);
+  assert.equal(await readFile(projected, 'utf8'), v2.files['SKILL.md']);
+  staleCatalogPath = projected;
+  const retiring = await retire();
+  assert.equal(retiring.status, 'retired');
+  assert.equal(retiring.discovery, 'pending');
+  staleCatalogPath = undefined;
+  const retired = await retire();
+  assert.equal(retired.status, 'retired');
+  assert.equal(retired.discovery, 'active');
+  assert.equal(retired.currentActive, null);
+  await assert.rejects(readFile(projected), { code: 'ENOENT' });
+  assert.ok(!(await approvedResources(client)).some(item => item.skillId === skillId));
+  const historicalSkill = (await client.readResource({ uri: olderUri })).contents[0].text;
+  const historicalPolicy = (await client.readResource({ uri: olderUri.replace(/SKILL\.md$/, 'references/policy.md') })).contents[0].text;
+  assert.equal(historicalSkill, v1.files['SKILL.md']);
+  assert.deepEqual(await retire(), retired);
+  assert.equal((await publish('v1')).discovery, 'superseded');
+  for (const request of runs) assert.equal((await tool('flowkit_run_workflow', request)).status, 'succeeded');
+  const independent = createIndependentAgentAdapter({ scope: 'resource-consumer', authorize: () => historyGranted,
+    select: async ({ artifactHash, runId, nodeId }) => ({ artifactHash, runId, nodeId, subjectId: 'independent-host',
+      sessionId: 'independent-run', workspaceRef: 'test-workspace', permissionRef: 'historical-grant',
+      async runAgentTask({ skills: [skill] }) {
+        assert.deepEqual(skill.files, v1.files);
+        return { status: 'succeeded', result: { matched: skill.digest }, events: [] };
+      } }) });
+  const independentTask = { task: { workflow: { artifactHash: 'test-standalone' }, run: { runId: 'standalone-run' },
+    node: { id: 'review' }, execution: {} }, skills: [{ digest: v1.manifest.digest,
+    files: { 'SKILL.md': historicalSkill, 'references/policy.md': historicalPolicy } }] };
+  assert.deepEqual((await independent.runAgentTask(independentTask)).result, { matched: v1.manifest.digest });
+  historyGranted = false;
+  const denied = await client.callTool({ name: 'flowkit_run_workflow', arguments: runs[0] });
+  assert.equal(denied.isError, true);
+  assert.equal(JSON.parse(denied.content[0].text).error.code, 'FKA_DEPENDENCY_UNAVAILABLE');
+  assert.equal((await independent.runAgentTask(independentTask)).status, 'failed');
+  assert.deepEqual(dispatched, ['review-first', 'review-second']);
+});
 
 test('one native workspace projects two approved collections by identity and withdraws only revoked mappings', async t => {
   let service, client;

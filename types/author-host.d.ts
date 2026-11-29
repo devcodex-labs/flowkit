@@ -79,7 +79,7 @@ export interface AuthorHostOptions {
     compareAndSetMapping(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
       expected: AuthorDiscoveryMapping | null; next: AuthorDiscoveryMapping | null; operationId: string }): Promise<unknown>;
     observeMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
-      mapping: AuthorDiscoveryMapping; files: string[] }): Promise<boolean>;
+      mapping: AuthorDiscoveryMapping; files: string[]; withdrawn?: { name: string; previousMapping?: AuthorDiscoveryMapping | null } }): Promise<boolean>;
     /** Only a trusted, exact withdrawal receipt may explain an empty mapping during a later CAS. */
     confirmWithdrawnMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
       expected: AuthorDiscoveryMapping }): Promise<boolean>;
@@ -173,12 +173,18 @@ export interface AuthorPublicationInput extends AuthorApprovalInput { publicatio
 export interface AuthorProfessionalPublicationInput {
   candidate: AuthorProfessionalSkill; previousHash: string | null; publicationId: string; reviewRef: string; approvalRef: string;
 }
+export interface AuthorProfessionalRetirementInput {
+  collectionId: string; skillId: string; candidateHash: string; publicationId: string; reviewRef: string; approvalRef: string;
+}
 export interface AuthorProfessionalPublicationBinding extends Omit<AuthorProfessionalPublicationInput, 'candidate'> {
+  operation: 'publish' | 'retire';
   namespace: string; storeId: string; collectionId: string; collectionHash: string; skillId: string;
   candidateHash: string; name: string; version: string; digest: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
 }
 export interface AuthorProfessionalPublicationReceipt {
-  status: 'saved'; collectionId: string; skillId: string; version: string; publicationId: string; savedAt: string;
+  status: 'saved' | 'retired'; discovery: 'not-required' | 'pending' | 'active' | 'superseded';
+  discoveryError?: { code: string; message: string };
+  collectionId: string; skillId: string; version: string; publicationId: string; savedAt: string;
   candidateHash: string; previousHash: string | null; currentActive: string | null; isCurrent: boolean;
 }
 export interface WorkflowAuthorHost {
@@ -195,9 +201,12 @@ export interface WorkflowAuthorHost {
   }>;
   recordApproval(input: AuthorApprovalInput, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   publish(input: AuthorPublicationInput, context: AuthorRequestContext, signal?: AbortSignal): Promise<{ status: string; currentActive: string | null; [key: string]: unknown }>;
-  /** Independent Professional publication for a Host without native projection. Exact replay requires current scope access. */
+  /** Independent Professional publication. Exact replay requires current scope access. */
   publishProfessionalSkill(input: AuthorProfessionalPublicationInput, context: AuthorRequestContext,
-    signal?: AbortSignal): Promise<AuthorProfessionalPublicationReceipt>;
+    signal?: AbortSignal): Promise<AuthorProfessionalPublicationReceipt & { status: 'saved' }>;
+  /** End current discovery while retaining approved historical identities. */
+  retireProfessionalSkill(input: AuthorProfessionalRetirementInput, context: AuthorRequestContext,
+    signal?: AbortSignal): Promise<AuthorProfessionalPublicationReceipt & { status: 'retired' }>;
   settleTurn(input: { draftId: string; expectedStateVersion: number; turnId: string; evidenceRef: string; decision: 'confirm-result' | 'confirm-no-effect' | 'abandon' }, context: AuthorRequestContext, signal?: AbortSignal): Promise<{ retryRef: string | null; stateVersion: number; budget: unknown; result?: AuthorDraftView }>;
   discard(input: { draftId: string; expectedStateVersion: number; candidateHash: string | null; purgeBody?: boolean; retentionPolicyRef?: string; generationId?: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   cancelTurn(input: { draftId: string; expectedStateVersion: number; turnId: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;

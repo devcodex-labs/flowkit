@@ -315,7 +315,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
         return mapping?.receipt ?? null;
       }),
       observeMapping: scope => withMapping(async () => {
-        const { mapping, files, signal } = scope;
+        const { mapping, files, signal, withdrawn } = scope;
         const id = scopeId(scope);
         const physical = await mapped(id);
         if (!physical || JSON.stringify(physical.receipt) !== JSON.stringify(mapping)) return false;
@@ -332,9 +332,13 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           if (file === physical.target || inside(physical.target, file)) return false;
         }
         const observed = new Set();
+        const previous = withdrawn?.previousMapping && await projectionTarget(id, withdrawn.previousMapping).catch(() => null);
+        const withdrawnPaths = withdrawn ? [active, previous].filter(Boolean).map(directory =>
+          path.join(directory, 'skills', withdrawn.name, 'SKILL.md')) : [];
         for (const entry of page.skills) {
           if (!allowedEntry(entry) || entry.enabled === false) continue;
           const file = await realpath(entry.path).catch(() => null);
+          if (withdrawnPaths.includes(path.resolve(entry.path)) || file && withdrawnPaths.includes(file)) return false;
           if (file && inside(physical.target, file)) observed.add(file);
         }
         return files.every(file => observed.has(path.join(mapping.discoveryRoot, file)));

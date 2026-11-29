@@ -108,7 +108,8 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     if (name === 'flowkit_publish_candidate' && result?.publicationId === input.publicationId && result.status === 'saved') {
       recovery = { draftId: input.draftId, publicationId: input.publicationId };
       sideEffectStatus = 'known';
-    } else if (name === 'flowkit_publish_professional_skill' && result?.status === 'saved') {
+    } else if (name === 'flowkit_publish_professional_skill' && result?.status === 'saved' ||
+      name === 'flowkit_retire_professional_skill' && result?.status === 'retired') {
       recovery = { publicationRef: input.publicationRef };
       sideEffectStatus = 'known';
     } else if (name === 'flowkit_run_workflow') {
@@ -238,9 +239,18 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     tool('flowkit_publish_professional_skill', 'Publish an exact Professional Skill version from a reviewed and approved Host reference. Retry the same reference to recover its receipt.',
       { collectionId: id, publicationRef: id }, async ({ collectionId, publicationRef }, ctx) => {
         const host = author();
-        const publication = await resolveProfessionalPublication({ namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
+        const publication = await resolveProfessionalPublication({ operation: 'publish', namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
         if (publication?.candidate?.manifest?.collectionId !== collectionId) throw new Error('Professional Skill publication is unavailable for this collection');
         return host.publishProfessionalSkill(publication, requestContext, ctx.signal);
+      });
+  }
+  if (typeof resolveProfessionalPublication === 'function' && typeof authorHost?.retireProfessionalSkill === 'function') {
+    tool('flowkit_retire_professional_skill', 'Remove an approved Professional Skill from current discovery using an exact reviewed Host reference. Retry the same reference to recover its receipt.',
+      { collectionId: id, publicationRef: id }, async ({ collectionId, publicationRef }, ctx) => {
+        const host = author();
+        const publication = await resolveProfessionalPublication({ operation: 'retire', namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
+        if (publication?.collectionId !== collectionId) throw new Error('Professional Skill retirement is unavailable for this collection');
+        return host.retireProfessionalSkill(publication, requestContext, ctx.signal);
       });
   }
   if (!workflowUi || typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function') {

@@ -913,7 +913,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           if (!snapshot) return { complete: false, matches: [] };
           inventoryComplete = snapshot.skills.length < 10001;
           occupied = snapshot.collection.name === id || snapshot.skills.some(({ manifest }) =>
-            manifest.skillId === id || manifest.name === id);
+            manifest.skillId === id || manifest.name === id) || !!binding.store.readLatestProfessionalVersion(collectionId, id);
           entries = snapshot.skills.filter(({ manifest }) => manifest.kind === 'professional').map(toEntry);
         }
         return matchProfessionalCandidates({ id, description }, entries, { ...scope, inventoryComplete, occupied,
@@ -1015,6 +1015,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       authorization: {
         resolveApplicableSafetyPolicies: () => [],
         observeReview: model.observeReview,
+        verifyProfessionalPublication: dependencies.verifyProfessionalPublication,
         async authorize({ action, collectionId: target, requestContext, approvalRef, publicationId, draftId, signal, plan, planHash }) {
           if (!granted(target, requestContext) || authorIdentity(requestContext) !== authorIdentity(context)) return false;
           if (action === 'collection-plan') {
@@ -1081,7 +1082,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
     });
     binding = authorHost.createMcpOptions(context, { defaultCollectionId: hostDefaultCollectionId ?? collectionId,
-      resolveAuthoringInput: dependencies.resolveAuthoringInput, resolveCollectionPlan: dependencies.resolveCollectionPlan });
+      resolveAuthoringInput: dependencies.resolveAuthoringInput, resolveCollectionPlan: dependencies.resolveCollectionPlan,
+      resolveProfessionalPublication: dependencies.resolveProfessionalPublication });
     if (!binding.store.readCollectionMetadata(collectionId)) {
       try { await binding.applyCollectionPlan(collectionPlan, bootstrap, context); }
       catch (error) { if (!binding.store.readCollectionMetadata(collectionId)) throw error; }
