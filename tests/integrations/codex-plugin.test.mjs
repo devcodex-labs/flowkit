@@ -225,11 +225,11 @@ test('a portable signature covers fixed public FlowKit design evidence and exclu
     revision: artifactDigest('fixed-provider-revision'), contentHash: artifactDigest('authorized guide bytes'), source: document.source };
   const key = newExportKey();
   const trust = exportTrust([key.publicKey]);
-  const prepare = async source => {
+  const prepare = async (source, references) => {
     const { candidate, diagnostics } = await prepareStandardSkill({ file: path.resolve('examples/docs/conditional-routing/sample.workflow.js'),
       collectionId: 'doc-evidence', skillId: 'portable', name: 'portable', description: 'Verify design evidence', version: '1.0.0',
       hostProfile: { id: 'fixed', digest: artifactDigest('fixed host') }, buildId: 'portable-references', safetyPolicies: [],
-      documents: [{ ...evidence, source }], compilerOptions: { skillCheck: false } });
+      documents: [{ ...evidence, source }], references, compilerOptions: { skillCheck: false } });
     assert.ok(candidate, JSON.stringify(diagnostics));
     return candidate;
   };
@@ -240,7 +240,12 @@ test('a portable signature covers fixed public FlowKit design evidence and exclu
   assert.deepEqual(imported.manifest.documents, [evidence]);
   for (const source of [{ type: 'file', path: 'private.md' }, { type: 'url', url: 'https://private.example/guide.mdx' },
     { type: 'url', url: evidence.source.url + '?credential=fixture' }]) {
-    assert.deepEqual(readPortableExport(publicDelivery(await prepare(source), key), trust), {});
+    const restricted = publicDelivery(await prepare(source, { 'references/nonpublic.md': 'PRIVATE RESOURCE FIXTURE' }), key);
+    assert.deepEqual(readPortableExport(restricted, trust), {});
+    for (const bytes of Object.values(restricted)) {
+      assert.ok(!bytes.includes(source.path ?? source.url));
+      assert.ok(!bytes.includes('PRIVATE RESOURCE FIXTURE'));
+    }
   }
 });
 
@@ -913,6 +918,10 @@ test('the local Author drafts only after catalog lookup, publishes the approved 
   assert.equal(draftCount, 2);
 
   const exported = await tool('flowkit_export_workflow', { draftId: first.id, candidateHash: first.candidate.candidateHash });
+  assert.equal(exported.delivery.signature, 'signed');
+  assert.equal(exported.delivery.import, 'trusted-signer-and-approval-required');
+  assert.equal(exported.delivery.execution, 'authorized-host-required');
+  assert.equal(exported.delivery.runtimeRequirements.professionalSkills, 1);
   const files = Object.fromEntries(await Promise.all(['workflow.js', 'workflow.mmd', 'workflow.html'].map(async name =>
     [name, await readFile(path.join(exported.directory, name), 'utf8')])));
   const trust = exportTrust([service.exportPublicKey]);
@@ -993,6 +1002,15 @@ test('the local Author drafts only after catalog lookup, publishes the approved 
         skillId: original.manifest.skillId, candidateHash: original.hash }, signerPrivateKey: signer,
       recipientPublicKey: recipient.publicKey, resolveProfessionalSkill: resolution };
       await assert.rejects(sealOfflineWorkflowDependencies({ ...bundleOptions, authorize: () => false }), /denied/);
+      await assert.rejects(sealOfflineWorkflowDependencies({ ...bundleOptions, authorize: () => true,
+        resolveProfessionalSkill: () => null }), /exact Professional Skill is unavailable/);
+      let recipientGranted = true;
+      await assert.rejects(sealOfflineWorkflowDependencies({ ...bundleOptions, authorize: () => recipientGranted,
+        resolveProfessionalSkill: async requested => {
+          const material = await resolution(requested);
+          recipientGranted = false;
+          return material;
+        } }), /denied/);
       encoded = await sealOfflineWorkflowDependencies({ ...bundleOptions, authorize: scope => scope.action === 'export' });
     } finally { origin.close(); }
     assert.doesNotMatch(encoded, /Use the confirmed input/);
@@ -1762,6 +1780,7 @@ test('relayout is versioned and idempotent and preserves old signed downloads on
   try {
     const key = 'export:' + old.exportReceipt;
     const record = JSON.parse(database.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
+    delete record.signed;
     database.prepare('UPDATE local_mcp SET value=? WHERE key=?')
       .run(JSON.stringify({ ...record, viewerHash: artifactDigest('retired renderer') }), key);
   } finally { database.close(); }
@@ -1775,6 +1794,7 @@ test('relayout is versioned and idempotent and preserves old signed downloads on
   const renewed = await tool('flowkit_export_workflow', { ...args, exportReceipt: old.exportReceipt });
   assert.equal(renewed.directory, old.directory);
   assert.equal(renewed.exportReceipt, old.exportReceipt);
+  assert.deepEqual(renewed.delivery, old.delivery);
   assert.deepEqual(renewed.files.map(file => file.sha256), old.files.map(file => file.sha256));
   for (const file of renewed.files) {
     const response = await fetch(file.url);

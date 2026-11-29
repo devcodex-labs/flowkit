@@ -297,7 +297,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         await exactDraft(input.collectionId, input.draftId, ctx.signal);
         return workflowUi.relayout(input, requestContext, ctx.signal);
       });
-    tool('flowkit_export_workflow', 'Export the three public files for an exact confirmed candidate, or renew download links using its export receipt.',
+    tool('flowkit_export_workflow', 'Export the three public files and report signing, import conditions and Host runtime requirements. Use its receipt to renew links for the same bytes.',
       { collectionId: id, draftId: id, candidateHash: hash, exportReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         ...(workflowUi.relayout ? { layoutRevision: hash.optional() } : {}) },
       async (input, ctx) => {

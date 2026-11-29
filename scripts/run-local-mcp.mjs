@@ -1219,12 +1219,33 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const draft = await readDraft(draftId, candidateHash, signal, requestContext, collectionId);
       if (!draft.savedReceipt) await reauthorizeDraftSources(draftId, requestContext, signal, collectionId);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
-      function issue(receipt, record) {
+      async function issue(receipt, record) {
         const { directory, hashes, layoutRevision } = record;
+        let signed = record.signed;
+        if (signed === undefined) {
+          // Older receipts predate delivery metadata. Use the original bytes,
+          // since eligibility under today's rules cannot attest an old export.
+          const files = Object.fromEntries(await Promise.all(deliveryNames.map(async name =>
+            [name, await readFile(path.join(directory, name), 'utf8')])));
+          if (deliveryNames.some(name => artifactDigest(files[name]) !== hashes[name])) {
+            throw Object.assign(new Error('Export files are unavailable'), { code: 'FKA_EXPORT_FILES_UNAVAILABLE' });
+          }
+          const observed = readPortableExport(files, exportTrust());
+          signed = observed.untrusted === true;
+        }
+        const { manifest } = draft.candidate;
+        const delivery = { format: 'three-files', signature: signed ? 'signed' : 'unsigned',
+          import: signed ? 'trusted-signer-and-approval-required' : 'unavailable',
+          execution: 'authorized-host-required',
+          runtimeRequirements: {
+            professionalSkills: manifest.professionalSkills.length,
+            referencedFiles: Object.keys(draft.candidate.files).filter(name => name.startsWith('references/')).length,
+            executionContracts: manifest.nodeExecutionContracts?.length ?? 0, safetyPolicies: manifest.safetyPolicies?.length ?? 0
+          }, reviewDocuments: manifest.documents?.length ?? 0 };
         put('export-source:' + authorIdentity(hashes), { draftId, candidateHash });
         for (const name of deliveryNames) insert('export-member:' + name + ':' + hashes[name], receipt);
         const ref = seal('export', receipt);
-        return { candidateHash, directory, exportReceipt: receipt, ...(layoutRevision ? { layoutRevision } : {}),
+        return { candidateHash, directory, exportReceipt: receipt, delivery, ...(layoutRevision ? { layoutRevision } : {}),
           files: deliveryNames.map(name => ({ name, url: origin + '/exports/' + ref + '/' + name, sha256: hashes[name] })) };
       }
       const receiptForDraft = id => {
@@ -1263,7 +1284,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const directory = path.join(exportDir, receiptId);
       const files = publicDelivery(draft.candidate, portable ? exportKey : undefined, layout);
       const hashes = Object.fromEntries(deliveryNames.map(name => [name, artifactDigest(files[name])]));
-      const record = insert('export:' + receiptId, { draftId, candidateHash, directory, hashes, viewerHash, layoutRevision: currentRevision });
+      const record = insert('export:' + receiptId, { draftId, candidateHash, directory, hashes, viewerHash, signed: portable,
+        layoutRevision: currentRevision });
       if (record.draftId !== draftId || record.candidateHash !== candidateHash || record.layoutRevision !== currentRevision ||
           record.viewerHash !== viewerHash || record.directory !== directory || authorIdentity(record.hashes) !== authorIdentity(hashes)) {
         throw new Error('Export receipt differs from the confirmed candidate and layout');
