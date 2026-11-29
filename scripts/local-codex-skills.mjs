@@ -320,7 +320,17 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
         const physical = await mapped(id);
         if (!physical || JSON.stringify(physical.receipt) !== JSON.stringify(mapping)) return false;
         const page = await readCatalog(cwd, signal);
-        if (page.errors?.length || !Array.isArray(page.skills)) return false;
+        if (!Array.isArray(page.skills)) return false;
+        // This receipt proves the exact projection was observed. Catalog errors
+        // outside it matter only when searching for the absence of a Skill.
+        const active = paths(id).active;
+        for (const { path: errorPath } of page.errors ?? []) {
+          if (typeof errorPath !== 'string' || !path.isAbsolute(errorPath)) return false;
+          const reported = path.resolve(errorPath);
+          if (reported === active || inside(active, reported)) return false;
+          const file = await realpath(reported).catch(() => reported);
+          if (file === physical.target || inside(physical.target, file)) return false;
+        }
         const observed = new Set();
         for (const entry of page.skills) {
           if (!allowedEntry(entry) || entry.enabled === false) continue;

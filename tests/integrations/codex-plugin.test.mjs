@@ -687,9 +687,10 @@ test('native discovery distinguishes an exact directory mapping from observation
   const files = ['team-workflows/skills/team-workflows/SKILL.md', 'team-workflows/skills/check/SKILL.md'];
   const receipts = new Map();
   const skills = [];
+  const errors = [];
   const create = () => createLocalCodexSkills({ workspace, root: source, collection,
     get: key => receipts.get(key), put: (key, value) => receipts.set(key, value),
-    readCatalog: async () => ({ skills }) });
+    readCatalog: async () => ({ skills, errors }) });
   const first = await create();
   assert.equal(await first.discovery.compareAndSetMapping({ expected: null, next: mapping }), true);
   const restored = await create();
@@ -702,9 +703,15 @@ test('native discovery distinguishes an exact directory mapping from observation
   skills[1].enabled = false;
   assert.equal(await restored.discovery.observeMapping({ mapping, files }), false);
   skills[1].enabled = true;
+  errors.push({ path: path.join(workspace, '.agents', 'skills', 'unrelated', 'SKILL.md'), message: 'Invalid Skill' });
+  assert.equal(await restored.discovery.observeMapping({ mapping, files }), true,
+    'An unrelated invalid Skill does not block observation of both approved paths');
   const skipped = await restored.search({ id: 'check', description: 'Check the projection',
     verifyApplicability: () => assert.fail('Do not read FlowKit projection as an external native Skill') });
-  assert.deepEqual(skipped, { complete: true, occupied: false, matches: [] });
+  assert.deepEqual(skipped, { complete: false, occupied: false, matches: [] },
+    'The same catalog error still prevents proving that no reusable Skill exists');
+  errors.push({ path: path.join(child, 'SKILL.md'), message: 'Invalid approved Skill' });
+  assert.equal(await restored.discovery.observeMapping({ mapping, files }), false);
 });
 
 test('approved Professional Skills are reused from the owned store even when the native catalog is unavailable', async t => {
