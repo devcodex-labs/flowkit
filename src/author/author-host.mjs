@@ -1014,7 +1014,8 @@ export async function createWorkflowAuthorHost(supplied) {
           Array.isArray(requestContext.authorizedCollections) && requestContext.authorizedCollections.includes(id));
       return { namespace: options.namespace, collectionIds, defaultCollectionId: bindings.defaultCollectionId, authorHost: publicHost,
         requestContext, store, resolveAuthoringInput: bindings.resolveAuthoringInput ?? options.resolveAuthoringInput,
-        resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, limits: bindings.limits,
+        resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, resumeWorkflow: bindings.resumeWorkflow,
+        limits: bindings.limits,
         ...(typeof options.authorization.verifyProfessionalPublication === 'function' &&
           typeof bindings.resolveProfessionalPublication === 'function' ? { resolveProfessionalPublication: bindings.resolveProfessionalPublication } : {}),
         queueAuthoringTurn(input, context, admissionSignal) {

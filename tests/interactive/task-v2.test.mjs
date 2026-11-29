@@ -6,6 +6,9 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {generateKeyPairSync,sign} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {Client, StreamableHTTPClientTransport} from '@modelcontextprotocol/client';
 import {compileInteractive,createInteractiveCoordinator,createSqliteCheckpointStore,
   createSqliteInteractivePersistence,createInteractiveHostContext,createTrustedInteractiveHost,
   createAgentReceiptStatement,encodeAgentReceiptStatement,start,resume,complete} from '../../src/interactive/index.mjs';
@@ -15,6 +18,7 @@ import {createIndependentAgentAdapter,createApiAgentAdapter} from '../../src/hos
 import {openLocalSkillStore} from '../../src/author/local-skill-store.mjs';
 import {prepareProfessionalSkill,publishProfessionalSkill} from '../../src/author/professional-skills.mjs';
 import {exportTrust,newExportKey,publicDelivery,readPortableExport} from '../../scripts/local-mcp-artifacts.mjs';
+import {createFlowkitHttpHandler} from '../../src/mcp.mjs';
 
 const source=`import {defineWorkflow,node,terminal} from '@devcodex-labs/flowkit/dsl';
 export default defineWorkflow({id:'recover-task',name:'Recover task',version:'1.0.0',nodes:[
@@ -352,6 +356,8 @@ try {
   ]);
   const reopened = openLocalSkillStore(catalogFile, () => true);
   const persistence = interactive.createSqliteInteractivePersistence(runFile, { namespace: 'tasks' });
+  const clients = [];
+  let server;
   try {
     let executionAllowed = true, skillAllowed = true;
     const host = approvedP2Host(persistence, interactive.createInteractiveHostContext, profile, taskPolicy, () => executionAllowed,
@@ -359,8 +365,43 @@ try {
     const bound = await bindApprovedInteractiveWorkflow(reopened, target, host);
     const submission = { kind: 'agent', runId: waiting.runId, requestId: pending.requestId, outcome: 'succeeded', result: { answer: 'pinned' } };
     assert.deepEqual(await interactive.resume(waiting.runId, bound.runtime, bound.options), waiting);
+    let resumeCalls = 0;
+    server = createServer(createFlowkitHttpHandler(request => {
+      const subject = request.headers.authorization;
+      if (!['operator', 'other-operator', 'no-run-binding'].includes(subject)) return null;
+      return { namespace: 'tasks', collectionIds: [collectionId],
+        requestContext: { namespace: 'tasks', principalId: subject, workspaceId: 'controlled-project',
+          sessionId: subject, authorizationSnapshotRef: 'current-grants', authorizedCollections: [collectionId] },
+        authorize: () => subject !== 'other-operator',
+        ...(subject === 'no-run-binding' ? {} : { async resumeWorkflow(scope) {
+          assert.equal(scope.requestContext.principalId, 'operator');
+          if (scope.runId !== waiting.runId || scope.candidateHash !== candidate.hash ||
+              scope.skillId !== skillId || scope.executionRef !== target.executionRef) throw new Error('Mismatched approved Run');
+          resumeCalls++;
+          return interactive.resume(scope.runId, bound.runtime, { ...bound.options, signal: scope.signal });
+        } }) };
+    }));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    for (const subject of ['operator', 'other-operator', 'no-run-binding']) {
+      const client = new Client({ name: subject, version: '1' });
+      clients.push(client);
+      await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + server.address().port + '/mcp'), {
+        requestInit: { headers: { authorization: subject } }
+      }));
+    }
+    const runInput = { collectionId, skillId, candidateHash: candidate.hash, runId: waiting.runId, executionRef: target.executionRef };
+    const resumeTool = (client, input = runInput) => client.callTool({ name: 'flowkit_resume_workflow_run', arguments: input });
+    assert.ok(!(await clients[2].listTools()).tools.some(tool => tool.name === 'flowkit_resume_workflow_run'));
+    assert.equal((await resumeTool(clients[1])).isError, true);
+    assert.equal((await resumeTool(clients[0], { ...runInput, candidateHash: artifactDigest('other-version') })).isError, true);
+    assert.equal(resumeCalls, 0);
+    const waitingReply = await resumeTool(clients[0]);
+    assert.equal(waitingReply.isError, undefined, JSON.stringify(waitingReply));
+    assert.deepEqual(JSON.parse(waitingReply.content[0].text), waiting);
     executionAllowed = false;
     await assert.rejects(interactive.resume(waiting.runId, bound.runtime, bound.options), { code: 'FK_I_HOST_DENIED' });
+    assert.equal((await resumeTool(clients[0])).isError, true);
     executionAllowed = true;
     skillAllowed = false;
     await assert.rejects(interactive.resume(waiting.runId, bound.runtime, bound.options), { code: 'FK_I_HOST_DENIED' });
@@ -371,8 +412,18 @@ try {
     skillAllowed = true;
     const final = await interactive.complete(submission, bound.runtime, bound.options);
     assert.equal(final.status, 'succeeded');
+    const finalizedReply = await resumeTool(clients[0]);
+    assert.equal(finalizedReply.isError, undefined, JSON.stringify(finalizedReply));
+    const finalized = JSON.parse(finalizedReply.content[0].text);
+    assert.equal(finalized.status, 'succeeded');
+    assert.equal(finalized.runId, waiting.runId);
+    assert.equal(finalized.revision, final.revision);
     assert.equal((await interactive.complete(submission, bound.runtime, bound.options)).acknowledgement.repeated, true);
-  } finally { persistence.close(); reopened.close(); }
+  } finally {
+    for (const client of clients) await client.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    persistence.close(); reopened.close();
+  }
 });
 
 test('Trusted Host signs Task V2 receipts and rechecks authorization before model disclosure',async t=>{

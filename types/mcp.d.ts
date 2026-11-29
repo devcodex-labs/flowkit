@@ -35,6 +35,9 @@ export interface FlowkitMcpOptions {
     requestContext: AuthorRequestContext; signal: AbortSignal }): AuthorProfessionalPublicationInput | AuthorProfessionalRetirementInput | null |
     Promise<AuthorProfessionalPublicationInput | AuthorProfessionalRetirementInput | null>;
   runWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<unknown>;
+  /** Authorize the current subject and continue the persisted Run on its original approved Program and Host policy. */
+  resumeWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; runId: string;
+    executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<{ runId: string }>;
   queueAuthoringTurn?(input: AuthorTurnInput, context: AuthorRequestContext, admissionSignal?: AbortSignal): Promise<AuthorDraftView>;
   workflowUi?: {
     present(draft: AuthorDraftView, context?: AuthorRequestContext): unknown;

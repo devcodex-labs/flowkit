@@ -1483,11 +1483,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       // independent Viewer authority and exact candidate/approval checks.
       return ownedCollection(id) && !granted(id) ? null : view;
     };
-    const runWorkflow = typeof dependencies.runWorkflow === 'function' && (async scope => {
+    const bindWorkflowExecution = (execute, interactiveOnly = false) => typeof execute === 'function' && (async scope => {
       const candidate = binding.store.readVersion(scope.collectionId, scope.skillId, scope.candidateHash);
       if (!candidate) throw new Error('No approved Workflow Skill at the requested identity');
       const graph=checkCandidate(candidate);
-      const result=await dependencies.runWorkflow(scope, { candidate, store: binding.store,
+      if (interactiveOnly && graph.mode === 'standard') throw new Error('An approved Interactive Workflow Skill is required');
+      const result=await execute(scope, { candidate, store: binding.store,
         resolveProfessionalSkill: (pin, executionScope) => resolveApprovedSkill(pin, { ...executionScope,
           collectionId: scope.collectionId, requestContext: scope.requestContext }) });
       if (graph.mode==='standard' || !result?.runId || !dependencies.resolveRunViewer) return result;
@@ -1504,8 +1505,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         return result;
       }
     });
+    const runWorkflow = bindWorkflowExecution(dependencies.runWorkflow);
+    const resumeWorkflow = bindWorkflowExecution(dependencies.resumeWorkflow, true);
     const mcp = createFlowkitHttpHandler(req => exact(req.headers.authorization, 'Bearer ' + credential) ?
-      { ...binding, ...(runWorkflow ? { runWorkflow } : {}),
+      { ...binding, ...(runWorkflow ? { runWorkflow } : {}), ...(resumeWorkflow ? { resumeWorkflow } : {}),
         workflowUi: { review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
         ...(localGraph ? { matchCapability: ({ goal }, _context, signal) => {

@@ -210,7 +210,7 @@ export interface WorkflowAuthorHost {
   settleTurn(input: { draftId: string; expectedStateVersion: number; turnId: string; evidenceRef: string; decision: 'confirm-result' | 'confirm-no-effect' | 'abandon' }, context: AuthorRequestContext, signal?: AbortSignal): Promise<{ retryRef: string | null; stateVersion: number; budget: unknown; result?: AuthorDraftView }>;
   discard(input: { draftId: string; expectedStateVersion: number; candidateHash: string | null; purgeBody?: boolean; retentionPolicyRef?: string; generationId?: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   cancelTurn(input: { draftId: string; expectedStateVersion: number; turnId: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
-  createMcpOptions(context?: AuthorRequestContext, bindings?: Pick<FlowkitMcpOptions, 'defaultCollectionId' | 'resolveAuthoringInput' | 'resolveCollectionPlan' | 'resolveProfessionalPublication' | 'runWorkflow' | 'limits'>): FlowkitMcpOptions;
+  createMcpOptions(context?: AuthorRequestContext, bindings?: Pick<FlowkitMcpOptions, 'defaultCollectionId' | 'resolveAuthoringInput' | 'resolveCollectionPlan' | 'resolveProfessionalPublication' | 'runWorkflow' | 'resumeWorkflow' | 'limits'>): FlowkitMcpOptions;
   /** Cancel/drain within an observation budget. waitFor resolves only after Host-owned store consumers settle; a rejected barrier blocks closure. */
   close(options?: { mode?: 'drain' | 'cancel'; timeoutMs?: number; waitFor?: PromiseLike<void> }): Promise<{
     closed: boolean; outstanding: number; hostDrains?: number; failedHostDrains?: number;

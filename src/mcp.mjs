@@ -15,7 +15,8 @@ const minimumErrorText = JSON.stringify({ error: { code: responseLimitCode } });
 
 /** Bind one MCP connection to one authenticated Host scope and the existing Author services. */
 export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollectionId, store, authorHost, requestContext, authorize,
-  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, resolveProfessionalPublication, runWorkflow, workflowUi, queueAuthoringTurn, limits = {} },
+  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, resolveProfessionalPublication, runWorkflow, resumeWorkflow,
+  workflowUi, queueAuthoringTurn, limits = {} },
   transportSignal = undefined, trackOperation = operation => operation) {
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
     !Array.isArray(collectionIds) || collectionIds.some(value => typeof value !== 'string' || !value) ||
@@ -114,6 +115,9 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
       sideEffectStatus = 'known';
     } else if (name === 'flowkit_run_workflow') {
       recovery = { executionRef: input.executionRef };
+      sideEffectStatus = 'unknown';
+    } else if (name === 'flowkit_resume_workflow_run') {
+      recovery = { runId: input.runId, executionRef: input.executionRef };
       sideEffectStatus = 'unknown';
     } else if (name === 'flowkit_apply_collection_plan') {
       recovery = { planRef: input.planRef };
@@ -268,6 +272,16 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
       { collectionId: id, skillId: id, candidateHash: hash, executionRef: id }, async (input, ctx) => {
         if (typeof runWorkflow !== 'function') throw new Error('Host execution binding is unavailable');
         return runWorkflow({ namespace, ...input, requestContext, signal: ctx.signal });
+      });
+  }
+  if (typeof resumeWorkflow === 'function') {
+    tool('flowkit_resume_workflow_run', 'Continue an existing approved Interactive Run through the authorized Host. Use the original Run and Host execution reference.',
+      { collectionId: id, skillId: id, candidateHash: hash, runId: id, executionRef: id }, async (input, ctx) => {
+        const result = await resumeWorkflow({ namespace, ...input, requestContext, signal: ctx.signal });
+        if (result?.runId !== input.runId) throw Object.assign(new Error('Host did not return the requested Run identity'), {
+          code: 'FKA_RUN_IDENTITY_MISMATCH', sideEffectStatus: 'unknown', retryable: false
+        });
+        return result;
       });
   }
 
