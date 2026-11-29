@@ -993,8 +993,22 @@ for (const scope of ['model', 'turn']) {
     t.after(async () => { try { await client?.close(); } finally { await service?.close(); } });
     const root = await ownedDirectory(t);
     const token = 'test-design-resume-timeout-credential';
+    // Exercise expiry after the second section has actually dispatched, not
+    // whether a busy Windows runner can persist and dispatch within 400 ms.
+    // This fixture controls only the selected deadline signal. Real SQLite,
+    // HTTP, provider body reads, recovery and all other timers remain intact.
+    const parentDuration = 46_000;
     const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports'),
-      authorProvider: 'openai', designTurnDurationMs: scope === 'turn' ? 400 : 4000 };
+      authorProvider: 'openai', designTurnDurationMs: parentDuration };
+    const nativeTimeout = AbortSignal.timeout;
+    let controlledDeadline;
+    t.mock.method(AbortSignal, 'timeout', duration => {
+      if (scope === 'model' ? duration === 60 : duration >= parentDuration / 2 && duration <= parentDuration) {
+        controlledDeadline = new AbortController();
+        return controlledDeadline.signal;
+      }
+      return nativeTimeout(duration);
+    });
     let block = true, deny = false;
     const calls = [];
     const model = localModel({
@@ -1004,8 +1018,11 @@ for (const scope of ['model', 'turn']) {
         const [part] = input.materials;
         calls.push(part.id);
         if (part.title === 'Second' && block) {
+          assert.ok(controlledDeadline && !controlledDeadline.signal.aborted, 'The selected deadline must be armed');
+          const expires = controlledDeadline;
           return new Response(new ReadableStream({start(controller) {
             options.signal.addEventListener('abort', () => controller.error(options.signal.reason), { once: true });
+            setImmediate(() => expires.abort(new DOMException('Controlled Design deadline', 'TimeoutError')));
           }}));
         }
         const proposal = { schemaVersion: 1, nodes: [{ id: part.id, name: part.title, description: 'Read source ' + part.title,
