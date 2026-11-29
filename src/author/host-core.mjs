@@ -360,8 +360,9 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           initialRequest: draft.goal };
       }
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
+      const intentContext = draftContext ? { currentDraft: draftContext, suppliedContext: context ?? null } : context;
       const request = { input,
-        context: draftContext ? { currentDraft: draftContext, suppliedContext: context ?? null } : context,
+        context: trustedContracts.length ? { suppliedContext: intentContext ?? null, hostExecutionContracts: trustedContracts } : intentContext,
         baseline, baselineId: baseline === undefined ? undefined : authorization.baselineId ?? authorIdentity(baseline),
         confirmedConstraintIds: authorization.confirmedConstraintIds, signal };
       for (let attempt = 0; attempt <= 1; attempt++) {

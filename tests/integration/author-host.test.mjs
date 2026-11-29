@@ -81,6 +81,9 @@ test('Author pins trusted callbacks, exports exact node notes and closes omitted
   const { candidate, status, diagnostics } = await f.host.advanceTurn({ draftId:draft.id, expectedStateVersion:draft.stateVersion,
     turnId:'compile-notes', input:'Inspect and return the typed report' }, context);
   assert.equal(status,'candidate-ready',JSON.stringify(diagnostics));
+  const intentRequest = f.calls.find(call => call.stage === 'intent').request;
+  assert.equal(intentRequest.input, 'Inspect and return the typed report');
+  assert.deepEqual(intentRequest.context, { suppliedContext: null, hostExecutionContracts: executionContracts(hostExecutionContracts) });
   assert.equal(candidate.manifest.workflowDefinition.contract.output.properties.report.items.additionalProperties,false);
   assert.equal(candidate.manifest.nodeExecutionContracts[0].id,'inspect');
   const review = f.calls.find(call=>call.prepared?.task.node.id==='semantic-review');
