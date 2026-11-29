@@ -26,7 +26,8 @@ test('Provider declares real public capabilities with stable graph IDs', () => {
   }
   const [define, compile, check, run, deliver, render] = flowkitProvider.capabilities;
   assert.equal(define.relations, undefined);
-  for (const capability of [compile, check, run]) assert.deepEqual(capability.relations.requires, ['define-workflow']);
+  for (const capability of [compile, check]) assert.deepEqual(capability.relations.requires, ['define-workflow']);
+  assert.equal(run.relations?.requires, undefined);
   assert.deepEqual(render.relations.requires, ['compile-workflow']);
   assert.equal(deliver.relations, undefined);
   assert.match(deliver.whenToUse, /export or install/);

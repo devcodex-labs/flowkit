@@ -16,7 +16,7 @@ function document(id, page) {
  * workflow runtime is created by FlowKit.
  */
 export const flowkitProvider = Object.freeze({
-  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.9',
+  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.10',
   description: 'Compile declarative JavaScript/TypeScript workflows and run them with an explicit host Runtime.',
   capabilities: [
     {
@@ -60,8 +60,7 @@ export const flowkitProvider = Object.freeze({
       id: 'run-workflow', name: 'Run or resume a workflow',
       description: 'Execute a verified workflow or resume a waiting Interactive Run with its original identity and checkpoint.',
       whenToUse: 'The Host authorizes execution, or the user wants to continue an existing Interactive Run after an answer or wait.',
-      usage: { instructions: 'The Host authorizes and executes. Use runArtifact for approved Standard workflow.js bytes, or run for DSL/AOT. Interactive start/resume preserves the original Run, prepared resources and budget. Host API tools and independent execution subjects remain Host-owned; Graph never dispatches them.' },
-      relations: { requires: ['define-workflow'] },
+      usage: { instructions: 'The Host authorizes and executes. Use runArtifact for approved Standard workflow.js bytes, or run for DSL/AOT. Interactive start/resume preserves the original Run, prepared resources and budget. An MCP Host can expose flowkit_resume_workflow_run when its authorized recovery binding is available. Host API tools and independent execution subjects remain Host-owned; Graph never dispatches them.' },
       documents: [
         document('flowkit-doc-runtime', 'reference/runtime'),
         document('flowkit-doc-host', 'guide/host-integration'),
