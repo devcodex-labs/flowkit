@@ -113,6 +113,25 @@ function checkedConfigObject(value, keys, label) {
 }
 const nonblank = value => typeof value === 'string' && !!value.trim() && !value.includes('\0');
 
+/** Durable local operation keys use stable authority, not a connection or display name. */
+export function localOperationKey(kind, context, collectionId, requestId) {
+  const scope = [context.namespace, context.principalId, context.workspaceId, collectionId];
+  if (!['add', 'design', 'relayout'].includes(kind) || scope.some(value => !nonblank(value)) ||
+      typeof requestId !== 'string' || !requestId.length) throw new TypeError('Invalid local operation identity');
+  return kind + '-v2:' + authorIdentity([...scope, requestId]).slice(7);
+}
+
+/** Old unscoped rows can only belong to the original single-collection owner.
+ * Keep the original key/receipt (including signed links); never copy or redispatch. */
+export function selectLocalJournalKey(kind, context, collectionId, requestId, originalContext, originalCollectionId, get) {
+  const scoped = localOperationKey(kind, context, collectionId, requestId);
+  if (scoped !== localOperationKey(kind, originalContext, originalCollectionId, requestId)) return scoped;
+  const legacy = kind === 'design' ? 'design:' + artifactDigest(requestId).slice(7) : kind + ':' + requestId;
+  if (get(legacy) === undefined) return scoped;
+  if (get(scoped) !== undefined) throw new Error('Ambiguous local operation history; reconcile the original receipt');
+  return legacy;
+}
+
 /** Validate the documented local service input, not the independent Host dependency ports. */
 function validateLocalConfig(config) {
   checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
@@ -191,18 +210,43 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   };
   const put = (key, value) => data.prepare('INSERT INTO local_mcp VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(key, JSON.stringify(value));
-  const key = insert('signing-key', token());
-  const identity = insert('service-identity', { namespace, workspaceId, collectionName });
-  if (authorIdentity(identity) !== authorIdentity({ namespace, workspaceId, collectionName })) {
+  let key, collectionPlan;
+  data.exec('BEGIN IMMEDIATE');
+  try {
+    const identity = get('service-identity');
+    const previousPlan = get('collection-plan');
+    if (identity !== undefined && (identity?.namespace !== namespace || identity?.workspaceId !== workspaceId) ||
+        previousPlan && !identity) throw new Error('Use a different data directory for a different namespace or workspace');
+    const previousName = previousPlan?.destination?.name ?? identity?.collectionName;
+    if (identity?.collectionName && previousPlan && identity.collectionName !== previousName) {
+      throw new Error('The original collection binding is inconsistent; reconcile before opening the service');
+    }
+    // This reference Host still admits its one persisted collection. Changing
+    // the config label is not an authorized collection create/switch operation.
+    if (previousName && config.defaultCollection !== undefined && collectionName !== previousName) {
+      throw new Error('The data directory has a different approved collection; explicit collection selection is required');
+    }
+    collectionName = previousName ?? collectionName;
+    key = insert('signing-key', token());
+    collectionPlan = previousPlan ?? insert('collection-plan', planNewCollection({ name: collectionName }, [], () => null));
+    // The persisted collection plan owns the default logical ID, separately
+    // from the namespace/workspace identity. Keep the original plan and key.
+    put('service-identity', { namespace, workspaceId });
+    data.exec('COMMIT');
+  } catch (error) {
+    data.exec('ROLLBACK');
     data.close();
-    throw new Error('Use a different data directory for a different namespace, workspace or collection');
+    throw error;
   }
-  const collectionPlan = get('collection-plan') ?? insert('collection-plan', planNewCollection({ name: collectionName }, [], () => null));
   const collectionId = collectionPlan.destination.id;
   const operatorCookie = 'flowkit_operator_' + artifactDigest(collectionId).slice(7, 31);
   const operatorCookiePattern = new RegExp('(?:^|;\\s*)' + operatorCookie + '=([^;]+)');
   const context = { namespace, workspaceId, principalId: 'flowkit-local-owner', sessionId: 'flowkit-local-workspace',
     authorizedCollections: [collectionId], authorizationSnapshotRef: 'flowkit-local-owner-v1' };
+  // This scope is the persisted original single-collection binding. Do not
+  // treat a future selected/default collection as the legacy journal owner.
+  const journalKey = (kind, requestContext, targetCollectionId, requestId) =>
+    selectLocalJournalKey(kind, requestContext, targetCollectionId, requestId, context, collectionPlan.destination.id, get);
   const hostProfile = { id: 'flowkit-local-authoring', digest: artifactDigest('flowkit-local-authoring-v1') };
   const bootstrap = token();
   let bootstrapUsed = false;
@@ -417,11 +461,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const designModelTimeout = { code: 'FKA_DESIGN_MODEL_TIMEOUT', message: 'Design model request timed out' };
     const designInterrupted = { code: 'FKA_DESIGN_INTERRUPTED', message: 'The local Host stopped the Design turn' };
 
-    async function createDesign({ requestId, title, materials, sources, resumeToken }, requestContext, signal) {
+    async function createDesign({ collectionId: targetCollectionId, requestId, title, materials, sources, resumeToken }, requestContext, signal) {
+      if (targetCollectionId !== collectionId) throw new Error('Design collection is unavailable in this Host binding');
       const selection = sources ?? materials.map(item => ({ kind: 'text', ...item }));
       materials = (await resolveSources(selection, requestContext, signal, false)).materials;
       const materialHash = artifactDigest(JSON.stringify([title, materials]));
-      const key = 'design:' + artifactDigest(requestId).slice(7);
+      const key = journalKey('design', requestContext, targetCollectionId, requestId);
       const owner = designOwner(requestContext);
       const identity = authorIdentity([provider, process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'] ?? null]);
       let record = resumeToken === undefined
@@ -862,10 +907,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       { draftId: draft.id, candidateHash: draft.candidate.hash, ...(operation ? { operation } : {}),
         ...(layoutRevision ? { layoutRevision } : {}) });
     const layoutConflict = () => Object.assign(new Error('布局版本已变更，请先打开当前预览。'), { code: 'FKA_LAYOUT_CONFLICT' });
-    async function relayoutCandidate({ draftId, candidateHash, expectedLayoutRevision, requestId }, _context, signal) {
+    async function relayoutCandidate({ collectionId: targetCollectionId, draftId, candidateHash, expectedLayoutRevision, requestId }, requestContext, signal) {
       let draft = await readDraft(draftId, candidateHash, signal);
+      if (draft.collectionId !== targetCollectionId) throw new Error('Relayout belongs to another collection');
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
-      const selectionKey = selectedLayoutKey(candidateHash), operationKey = 'relayout:' + requestId;
+      const selectionKey = selectedLayoutKey(candidateHash), operationKey = journalKey('relayout', requestContext, targetCollectionId, requestId);
       const target = { draftId, candidateHash, expectedLayoutRevision };
       const assertBinding = row => {
         if (row && authorIdentity(row.target) !== authorIdentity(target)) throw layoutConflict();
@@ -879,7 +925,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       operation = insert(operationKey, { target });
       assertBinding(operation);
       const graph = checkCandidate(draft.candidate);
-      const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' + artifactDigest(requestId);
+      const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' +
+        artifactDigest(operationKey.startsWith('relayout-v2:') ? operationKey : requestId);
       const planned = await layoutRequest(key, graph);
       draft = await readDraft(draftId, candidateHash, signal);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
@@ -1012,8 +1059,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       } catch { return false; }
     }
 
-    async function add(input, _context, signal) {
-      const { requestId, sourceRef, candidateHash } = input;
+    async function add(input, requestContext, signal) {
+      const { collectionId: targetCollectionId, requestId, sourceRef, candidateHash } = input;
+      if (targetCollectionId !== collectionId) throw new Error('Add collection is unavailable in this Host binding');
       const uploaded = get('upload:' + sourceRef);
       const firstParty = uploaded?.provenance ?? (!uploaded && candidateHash ? { draftId: sourceRef, candidateHash } : null);
       if (uploaded?.changed || (uploaded?.provenance && candidateHash && uploaded.provenance.candidateHash !== candidateHash) ||
@@ -1025,14 +1073,14 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       // Preserve the identity of previously admitted FlowKit add operations.
       // The literal describes the persisted operation, not a selectable route.
       const material = authorIdentity({ sourceRef, candidateHash: candidateHash ?? null, destination: 'flowkit', collectionId });
-      const operationKey = 'add:' + requestId;
+      const operationKey = journalKey('add', requestContext, targetCollectionId, requestId);
       const prior = get(operationKey);
       if (prior && prior.material !== material) return { requestId, status: 'conflict', reason: '该请求 ID 已关联其他来源或版本。' };
       if (completedAdd(prior)) return prior.result;
       if (!prior?.draftId && !firstParty && !compatible(external)) return { requestId, status: 'rejected', reason: untrusted ?
         untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。第三方独立插件由宿主自行安装。',
         ...(!uploaded ? { sourceUrl: origin + '/' } : {}) };
-      const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(requestId).slice(7),
+      const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(operationKey).slice(7),
         input: { collectionId, requestId, sourceRef, ...(candidateHash === undefined ? {} : { candidateHash }) } });
 
       let draft;
@@ -1411,7 +1459,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               challenge.layoutRevision !== layoutRevisionOf(draft.candidate.hash) || !draft.reviewReceipt?.qualified) {
             return json(res, 409, { error: '候选已变更或未通过复审，请刷新。' });
           }
-          const operation = preview.operation && get('add:' + preview.operation);
+          const operation = preview.operation && get(journalKey('add', context, draft.collectionId, preview.operation));
           if (preview.operation && (!operation || operation.draftId !== draft.id || operation.candidateHash !== draft.candidate.hash)) {
             return json(res, 409, { error: '添加请求已变更。' });
           }

@@ -168,10 +168,15 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
       z.object({ sourceRef: id, mode: z.enum(['new-collection', 'migration']) }).strict()]).optional(),
     executionMode: z.enum(workflowExecutionModes).optional(),
     ...(workflowUi ? {} : { includeSource: z.boolean().optional() })
-  }, async ({ collectionId, goal, requestId, operation, targetRef, executionMode, includeSource }, ctx) => draftView(await author().start({ collectionId,
-    goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: { collectionName: catalog(collectionId, 1).collection.name,
-      ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
-        includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal)));
+  }, async ({ collectionId, goal, requestId, operation, targetRef, executionMode, includeSource }, ctx) => {
+    // Require the registered collection, but do not include its mutable
+    // display name in the caller's durable request material.
+    catalog(collectionId, 1);
+    return draftView(await author().start({ collectionId,
+      goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: {
+        ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
+          includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal));
+  });
   const turn = z.object({
     draftId: id, turnId: id, expectedStateVersion: z.number().int().positive(), input: z.string().min(1).max(maxBytes),
     kind: z.enum(['authoring', 'review-only']).optional(), candidateHash: hash.optional(), confirmedPlanHash: hash.optional(),

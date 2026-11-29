@@ -272,11 +272,7 @@ export async function createWorkflowAuthorHost(supplied) {
       await authorize('start', input.collectionId, currentRequestContext, signal, { operation: input.operation ?? 'create', targetRef: input.targetRef, target: input.target });
       requiredId(input.requestId, 'requestId');
       const scope = operationScope(currentRequestContext, input.collectionId);
-      let fingerprint = hash({ ...input, operationScope: scope });
-      // An older receipt may only be replayed with its provably identical
-      // original connection-bound material. Never create another operation
-      // because a legacy receipt cannot be proven equivalent.
-      let legacyFingerprint = hash({ ...input, currentRequestContext });
+      let sourceIdentity = {};
       let imported;
       if (input.operation === 'import') {
         const source = await options.resolveImportSource?.(input.importSource, { requestContext: currentRequestContext, signal });
@@ -285,8 +281,20 @@ export async function createWorkflowAuthorHost(supplied) {
           skillId: input.importSource.mode === 'migration' ? source.candidate.manifest.skillId :
             input.targetRef?.skillId ?? input.target?.skillId ?? randomUUID(), sourceRef: source.sourceRef, issuer: source.issuer },
         { verifyImport: binding => options.authorization.verifyImport?.({ ...binding, requestContext: currentRequestContext, signal }) });
-        fingerprint = hash({ ...input, operationScope: scope, sourceHash: source.candidate.hash, issuer: source.issuer });
-        legacyFingerprint = hash({ ...input, currentRequestContext, sourceHash: source.candidate.hash, issuer: source.issuer });
+        sourceIdentity = { sourceHash: source.candidate.hash, issuer: source.issuer };
+      }
+      const stableFingerprint = material => hash({ ...material, operationScope: scope, ...sourceIdentity });
+      const legacyFingerprint = material => hash({ ...material, currentRequestContext, ...sourceIdentity });
+      const fingerprint = stableFingerprint(input);
+      function matchesStart(replay) {
+        const exact = material => matchesFingerprint(replay.startFingerprint, stableFingerprint(material), legacyFingerprint(material));
+        if (exact(input)) return true;
+        // Older MCP requests included the registered display name as a
+        // derived choice. Recover only a provable exact old fingerprint;
+        // never silently change the original draft or accept changed material.
+        const name = replay.choices?.collectionName;
+        if (typeof name !== 'string' || !input.choices || Object.hasOwn(input.choices, 'collectionName')) return false;
+        return exact({ ...input, choices: { ...input.choices, collectionName: name } });
       }
       // Authorization/import can suspend while close freezes admission.
       assertAdmission('start', signal);
@@ -295,7 +303,7 @@ export async function createWorkflowAuthorHost(supplied) {
         const replay = state.findStartRequest(scope, input.requestId);
         if (replay) {
           if (replay.bodyPurged) throw authorError('author-expired', 'Start requestId is expired; it cannot create a new operation');
-          if (!matchesFingerprint(replay.startFingerprint, fingerprint, legacyFingerprint)) throw authorError('author-conflict', 'Start requestId has different material or an unverified legacy connection identity');
+          if (!matchesStart(replay)) throw authorError('author-conflict', 'Start requestId has different material or an unverified legacy connection identity');
           replayId = replay.id;
           return null;
         }

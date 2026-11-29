@@ -30,7 +30,7 @@ Author 审查候选时，宿主的 `authorization.resolveApplicableSafetyPolicie
 
 每个业务调用独立传 `AuthorRequestContext={namespace,principalId,sessionId,workspaceId,authorizedCollections,authorizationSnapshotRef}`，由当前 Host 认证生成，不从模型参数补造或缓存上次 HTTP 身份。完整类型见[Host 类型](/reference/types#author-types)。
 
-Author 新建操作的幂等作用域是 namespace、principalId、workspaceId、collectionId 和 requestId；同一作用域内原材料重发返回原草稿，材料改变则冲突。回合绑定原 draftId、turnId、稳定调用主体和实际请求材料；重新连接或刷新授权不自动创建新草稿或回合。每次重放仍核验当前操作及读取权限，历史版本和已发生效果不变。旧开发库的连接绑定指纹只能在原材料和身份可以精确核验时重放，否则明确冲突，不重新派发或删除历史。绑定请求的 MCP 集合列表仅使用当前认证上下文与服务配置的交集；授权回调仍是每次操作的门禁。Host 可在 `createMcpOptions(context, bindings)` 中指定已经授权的逻辑 `defaultCollectionId`，普通工具可省略集合 ID；未配置默认且只有一个授权集合时也可自动选择。多个集合无明确默认、或配置的默认已不在授权范围时，必须明确传入获授权的 `collectionId`，不自动切换项目。集合变更计划始终指定目标集合；候选导出同样核对草稿归属，能力匹配回调接收准确集合 ID。
+Author 新建操作的幂等作用域是 namespace、principalId、workspaceId、collectionId 和 requestId；同一作用域内原材料重发返回原草稿，材料改变则冲突。回合绑定原 draftId、turnId、稳定调用主体和实际请求材料；重新连接或刷新授权不自动创建新草稿或回合。每次重放仍核验当前操作及读取权限，历史版本和已发生效果不变。旧开发库的连接绑定指纹只能在原材料和身份可以精确核验时重放，否则明确冲突，不重新派发或删除历史。绑定请求的 MCP 集合列表仅使用当前认证上下文与服务配置的交集；授权回调仍是每次操作的门禁。Host 可在 `createMcpOptions(context, bindings)` 中指定已经授权的逻辑 `defaultCollectionId`，普通工具可省略集合 ID；未配置默认且只有一个授权集合时也可自动选择。多个集合无明确默认、或配置的默认已不在授权范围时，必须明确传入获授权的 `collectionId`，不自动切换项目。集合变更计划始终指定目标集合；候选导出同样核对草稿归属，能力匹配回调接收准确集合 ID。MCP 起草请求按稳定集合 ID 识别，显示名称从当前批准集合取得，不再写入请求指纹；重命名后原草稿和批准版本保持原身份，新草稿使用新名称。旧请求仅在历史名称和其它材料能够精确还原原指纹时重放，不能证明则拒绝，不生成重复操作。
 
 ### 编写与批准
 

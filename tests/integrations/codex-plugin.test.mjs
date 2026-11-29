@@ -12,7 +12,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { buildCodexMarketplace } from '../../scripts/build-codex-plugin.mjs';
 import { exportTrust, newExportKey, publicDelivery, readPortableExport } from '../../scripts/local-mcp-artifacts.mjs';
 import { createLocalCodexSkills } from '../../scripts/local-codex-skills.mjs';
-import { runModelInSlot, startLocalMcp } from '../../scripts/run-local-mcp.mjs';
+import { localOperationKey, selectLocalJournalKey, runModelInSlot, startLocalMcp } from '../../scripts/run-local-mcp.mjs';
 import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { defaultLayout, readWorkflowPageData } from '../../scripts/workflow-viewer.mjs';
 import { generateLayout } from '../../scripts/workflow-viewer/auto-layout.mjs';
@@ -25,6 +25,8 @@ import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
+
+const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
 
 // Acceptance observes approved versions through the existing standard resource
 // inventory, not a FlowKit-specific directory query tool.
@@ -1075,10 +1077,12 @@ for (const scope of ['model', 'turn']) {
       // A killed service may leave the original deadline without a terminal write.
       const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
       try {
-        const key = 'design:' + artifactDigest(input.requestId).slice(7);
+        const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
         const record = JSON.parse(db.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
         record.attempt = { id: record.attempt.id, status: 'running', deadlineMs: Date.now() - 1 };
-        db.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify(record), key);
+        // Simulate the original unscoped journal row left by an older single-collection service.
+        db.prepare('UPDATE local_mcp SET key=?,value=? WHERE key=?')
+          .run('design:' + artifactDigest(input.requestId).slice(7), JSON.stringify(record), key);
       } finally { db.close(); }
     }
     await connect();
@@ -1805,7 +1809,7 @@ test('local add recovers the original saved publication after native observation
   // The exact durable Author receipt, not the add cache, must win on restart.
   const journal = new DatabaseSync(path.join(dataDir, 'local-mcp.sqlite'));
   try {
-    const key = 'add:' + first.args.requestId;
+    const key = localOperationKey('add', localOwnerScope, first.result.collectionId, first.args.requestId);
     const operation = JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
     const { discovery: _discovery, ...oldResult } = first.result;
     journal.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify({
@@ -1976,11 +1980,11 @@ test('local MCP pins a validated model layout, confirms the candidate and replay
   await service.close(); service = null;
   const journal = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
   try {
-    const key = 'add:' + addRequest.requestId;
+    const key = localOperationKey('add', localOwnerScope, oldId, addRequest.requestId);
     const { result: _result, ...pending } = JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
-    // A previously admitted add stored the sole FlowKit destination in the
-    // input. Its original journal identity must remain recoverable.
-    journal.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify({
+    // Keep the exact publication ID while simulating a previously admitted
+    // unscoped row and its historical input shape.
+    journal.prepare('UPDATE local_mcp SET key=?,value=? WHERE key=?').run('add:' + addRequest.requestId, JSON.stringify({
       ...pending, input: { ...pending.input, destination: 'flowkit' }
     }), key);
     journal.prepare('DELETE FROM local_mcp WHERE key LIKE ?').run('export-source:%');
@@ -2351,3 +2355,84 @@ for (const interruptedEffect of ['read', 'write']) {
   test('local MCP recovers a stopped process only with verifiable effects: ' + interruptedEffect, { timeout: 30000 },
     t => verifyLocalRecovery(t, interruptedEffect));
 }
+
+
+test('local journal keys isolate stable owners and collections and preserve only the original unscoped receipt', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE local_mcp (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
+    const get = key => db.prepare('SELECT value FROM local_mcp WHERE key=?').get(key)?.value;
+    const put = (key, value) => db.prepare('INSERT INTO local_mcp VALUES (?,?)').run(key, value);
+    const owner = { ...localOwnerScope, sessionId: 'first', authorizationSnapshotRef: 'v1' };
+    const refreshed = { ...owner, sessionId: 'next', authorizationSnapshotRef: 'v2' };
+    const original = 'original-id', other = 'other-id', id = 'same-request';
+    const keys = new Set();
+    for (const kind of ['add', 'design', 'relayout']) {
+      const scoped = localOperationKey(kind, owner, original, id);
+      const legacy = kind === 'design' ? 'design:' + artifactDigest(id).slice(7) : kind + ':' + id;
+      const select = (context, collectionId) => selectLocalJournalKey(kind, context, collectionId, id, owner, original, get);
+      assert.equal(select(owner, original), scoped);
+      assert.equal(select(refreshed, original), scoped);
+      assert.match(scoped, /^[a-z]+-v2:[a-f0-9]{64}$/);
+      assert.equal(scoped.replace(':','-').includes(':'), false);
+      put(legacy, 'original receipt');
+      assert.equal(select(refreshed, original), legacy);
+      for (const [scope, collectionId] of [[owner, other], [{ ...owner, principalId: 'peer' }, original],
+        [{ ...owner, workspaceId: 'other-workspace' }, original], [{ ...owner, namespace: 'other-namespace' }, original]]) {
+        const selected = select(scope, collectionId);
+        assert.notEqual(selected, scoped);
+        assert.notEqual(selected, legacy);
+        assert.equal(get(selected), undefined);
+        keys.add(selected);
+      }
+      keys.add(scoped);
+      assert.equal(get(legacy), 'original receipt');
+      put(scoped, 'competing receipt');
+      assert.throws(() => select(owner, original), /Ambiguous local operation history/);
+      assert.equal(get(legacy), 'original receipt');
+      assert.equal(get(scoped), 'competing receipt');
+    }
+    assert.equal(keys.size, 15);
+  } finally { db.close(); }
+});
+
+test('local service separates stable data ownership from its persisted default collection', async t => {
+  const root = await ownedDirectory(t);
+  const config = { dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports'), listen: { port: 0 } };
+  const dependencies = { credential: 'local-stable-collection-identity-fixture', modelBinding: monthlyTimesheetModel() };
+  let service;
+  async function stop() { if (service) { assert.equal((await service.close()).closed, true); service = null; } }
+  t.after(stop);
+  service = await startLocalMcp({ ...config, defaultCollection: 'original-flows' }, dependencies);
+  const id = service.collectionId, key = service.exportPublicKey;
+  await stop();
+  const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+  let plan;
+  try {
+    const read = name => JSON.parse(db.prepare('SELECT value FROM local_mcp WHERE key=?').get(name).value);
+    plan = read('collection-plan');
+    assert.deepEqual(read('service-identity'), { namespace: 'flowkit-local', workspaceId: 'flowkit-local' });
+    assert.equal(plan.destination.id, id);
+    // Model an old service-identity row, not a second collection or a new database.
+    db.prepare('UPDATE local_mcp SET value=? WHERE key=?').run(JSON.stringify({
+      namespace: 'flowkit-local', workspaceId: 'flowkit-local', collectionName: 'original-flows'
+    }), 'service-identity');
+  } finally { db.close(); }
+  service = await startLocalMcp(config, dependencies);
+  assert.equal(service.collectionId, id);
+  assert.equal(service.exportPublicKey, key);
+  await stop();
+  await assert.rejects(startLocalMcp({ ...config, defaultCollection: 'unapproved-flows' }, dependencies), /explicit collection selection/);
+  await assert.rejects(startLocalMcp({ ...config, namespace: 'other' }, dependencies), /different namespace or workspace/);
+  await assert.rejects(startLocalMcp({ ...config, workspaceId: 'other' }, dependencies), /different namespace or workspace/);
+  const reopened = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+  try {
+    const read = name => JSON.parse(reopened.prepare('SELECT value FROM local_mcp WHERE key=?').get(name).value);
+    assert.deepEqual(read('service-identity'), { namespace: 'flowkit-local', workspaceId: 'flowkit-local' });
+    assert.deepEqual(read('collection-plan'), plan);
+  } finally { reopened.close(); }
+  service = await startLocalMcp(config, dependencies);
+  assert.equal(service.collectionId, id);
+  assert.equal(service.exportPublicKey, key);
+  await stop();
+});

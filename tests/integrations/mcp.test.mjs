@@ -12,6 +12,8 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { createFlowkitHttpHandler, createFlowkitMcpServer } from '../../src/mcp.mjs';
 import { fixtureOptions } from './mcp-fixture.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
+import { authorIdentity } from '../../src/author/host-target.mjs';
+import { planCollectionRename } from '../../src/author/collections.mjs';
 
 async function directory(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'flowkit-mcp-'));
@@ -609,4 +611,31 @@ test('one HTTP MCP service selects authorized collections and isolates same-name
   assert.equal(exports, 1);
   await call(clients.Ui, 'flowkit_match_capability', { collectionId: second, goal: 'Inspect' });
   assert.deepEqual(matched, { collectionId: second, goal: 'Inspect' });
+
+  // The former MCP adapter supplied collectionName as a derived choice.
+  // Persist that exact old request before renaming the real collection.
+  const oldStart = { ...start, requestId: 'old-name-request' };
+  const oldDraft = await fixture.authorHost.start({ collectionId: first, requestId: oldStart.requestId,
+    operation: oldStart.operation, goal: oldStart.goal,
+    choices: { collectionName: 'fixture-flows', executionMode: oldStart.executionMode } }, fixture.requestContext);
+  const snapshot = fixture.options.store.readCollectionMetadata(first, { limit: 10001 });
+  const rename = planCollectionRename({ id: first, name: 'renamed-flows' },
+    [snapshot.collection, fixture.options.store.readCollectionMetadata(second, { limit: 1 }).collection], {
+      directoryOwner: () => null,
+      previewMigration: () => ({ expectedSnapshotHash: authorIdentity(snapshot), hostMapping: null,
+        workflowReferences: [], mcpResources: [] })
+    });
+  await fixture.authorHost.createMcpOptions(fixture.requestContext).applyCollectionPlan(rename, 'reviewed-rename', fixture.requestContext);
+  const replay = await call(a, 'flowkit_start_workflow', start);
+  assert.equal(replay.id, draftA.id);
+  assert.equal(replay.status, 'saved');
+  assert.equal(replay.candidate.hash, readyA.candidate.hash);
+  assert.equal((await call(a, 'flowkit_start_workflow', oldStart)).id, oldDraft.id);
+  await denied(a, 'flowkit_start_workflow', { ...oldStart, goal: 'Changed goal' });
+  const afterRename = await call(a, 'flowkit_start_workflow', { ...start, requestId: 'after-rename' });
+  assert.equal(afterRename.collectionId, first);
+  assert.equal(afterRename.choices.collectionName, 'renamed-flows');
+  assert.equal(fixture.options.store.readVersion(first, readyA.target.skillId, readyA.candidate.hash).hash, readyA.candidate.hash);
+  assert.equal(fixture.options.store.readCollectionMetadata(second, { limit: 1 }).collection.name, 'other-flows');
+  assert.ok((await a.listResources()).resources.some(item => item.name === 'renamed-flows'));
 });

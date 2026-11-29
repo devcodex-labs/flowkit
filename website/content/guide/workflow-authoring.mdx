@@ -53,7 +53,7 @@ bearer_token_env_var = "FLOWKIT_MCP_TOKEN"
 | 配置 | 默认值及用途 |
 |---|---|
 | `listen.host`、`listen.port`、`listen.mcpPath` | `127.0.0.1`、`8765`、`/mcp`。连接地址只允许本机回环。端口值 `0` 用于隔离测试的随机端口 |
-| `namespace`、`workspaceId`、`defaultCollection` | `flowkit-local`、当前 `namespace`、`flowkit-workflows`。数据目录与这组身份绑定 |
+| `namespace`、`workspaceId`、`defaultCollection` | `flowkit-local`、当前 `namespace`、`flowkit-workflows`。数据目录绑定前两项稳定身份，默认集合以独立持久逻辑 ID 保留；省略已有集合名继续使用原集合，不通过改配置名自动创建或切换集合 |
 | `dataDir`、`exportDir` | `.flowkit/data`、`flowkit-exports`。分别存放隔离的候选状态与导出文件 |
 | `mcpTokenEnv` | `FLOWKIT_MCP_TOKEN`。指定服务读取 MCP 凭证的环境变量名，客户端用同一凭证 |
 | `authorProvider`、`authorModelEnv` | `codex`、`FLOWKIT_AUTHOR_MODEL`。Codex 采用 CLI 登录态，`openai` 采用配置的 Responses 模型和 `OPENAI_API_KEY` |
@@ -128,7 +128,7 @@ Standard 宿主可以通过同一解析器显示一次真实调用的 trace。�
 
 同一请求可以同时提供业务流程和验收要求。工作流应在执行业务操作前等待人工确认时，请把确认条件和拒绝后的去向写进业务要求。候选发布批准、宿主运行授权，以及故障注入和跨进程恢复实测，仍由指定的宿主或验收者执行。Author 保留这些要求供复审参考，计划覆盖只标注对应节点实际负责的业务要求。
 
-如果起草中服务意外退出，用原数据目录重启。在 Codex 说「继续这份草稿」。草稿如显示需要对账，Codex 可调用 `flowkit_recover_workflow`，取回已持久保存的结果，或在核实旧 Author 执行权已失效且无外部效果后继续原草稿。存在未确认的外部写入时，需要 Host 先对账。一个数据目录同时只由一个本机 MCP 服务使用。
+如果起草中服务意外退出，用原数据目录重启。在 Codex 说「继续这份草稿」。草稿如显示需要对账，Codex 可调用 `flowkit_recover_workflow`，取回已持久保存的结果，或在核实旧 Author 执行权已失效且无外部效果后继续原草稿。存在未确认的外部写入时，需要 Host 先对账。一个数据目录同时只由一个本机 MCP 服务使用。添加、设计与重新布局的持久请求身份使用 namespace、稳定主体、workspace、collectionId 和操作类型/requestId；刷新连接不改变该身份。原单集合历史记录按原作用域与原回执核对，不迁移成另一条操作。当前本机参考入口仍绑定已保存的单一集合，尚不提供同服务多集合切换。
 
 ### 已有文件的备用导入
 
