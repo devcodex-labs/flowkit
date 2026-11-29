@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtemp, rm, readFile, symlink, link, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { createWorkflowAuthorHost } from '../../dist/host.mjs';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { createWorkflowAuthorHost, prepareProfessionalSkill } from '../../dist/host.mjs';
+import { createFlowkitHttpHandler } from '../../dist/mcp.mjs';
 import { fixture, context, intent } from './author-host-fixture.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 
@@ -424,6 +427,79 @@ test('saved draft history and publication replay do not exhaust the active draft
   await f.host.discard({ draftId: first.id, expectedStateVersion: first.stateVersion, candidateHash: null }, context);
   assert.equal((await reopened.start({ requestId: 'active-third' })).status, 'draft');
   assert.equal((await latest(f, second)).status, 'draft');
+});
+
+test('a trusted Host publishes independent Professional versions and replays the original receipt without reactivating history', async t => {
+  const f = await setup(t);
+  const collection = await f.register();
+  const approved = new Map();
+  let granted = true;
+  let verifies = 0;
+  const options = { ...f.options, authorization: { ...f.options.authorization,
+    authorize: scope => scope.action !== 'professional-skill-publish' || granted,
+    verifyProfessionalPublication({ approvalRef, reviewRef, candidateHash, previousHash, skillId, collectionId, requestContext }) {
+      verifies++;
+      return collectionId === 'team' && skillId === 'review' && requestContext.principalId === context.principalId &&
+        approved.get(approvalRef) === JSON.stringify([reviewRef, candidateHash, previousHash]);
+    }
+  } };
+  const host = await createWorkflowAuthorHost(options);
+  f.hosts.push(host);
+  const proposal = (version, body, previousHash = null, suffix = version) => ({
+    candidate: prepareProfessionalSkill(collection, { id: 'review', name: 'review', version,
+      description: 'Review an approved record', body, resources: { 'references/policy.md': body } }),
+    previousHash, publicationId: 'publish-' + suffix, reviewRef: 'review-' + suffix, approvalRef: 'approval-' + suffix
+  });
+  const approve = input => approved.set(input.approvalRef, JSON.stringify([input.reviewRef, input.candidate.hash, input.previousHash]));
+  const v1 = proposal('1.0.0', 'First exact rule');
+  await assert.rejects(host.publishProfessionalSkill(v1, context), { code: 'FKA_APPROVAL_REQUIRED' });
+  approve(v1);
+  const server = createServer(createFlowkitHttpHandler(request => host.createMcpOptions(context,
+    request.headers.authorization === 'test-publisher' ? {
+      resolveProfessionalPublication: ({ publicationRef }) => publicationRef === 'first-approved' ? v1 : null
+    } : {})));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const client = new Client({ name: 'professional-publication', version: '1.0.0' });
+  t.after(async () => { await client.close(); await new Promise(resolve => server.close(resolve)); });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.address().port}/mcp`), {
+    requestInit: { headers: { authorization: 'test-publisher' } }
+  }));
+  const tool = args => client.callTool({ name: 'flowkit_publish_professional_skill', arguments: args });
+  assert.equal((await tool({ publicationRef: 'unknown' })).isError, true);
+  assert.equal((await tool({ publicationRef: 'first-approved', collectionId: 'outside' })).isError, true);
+  assert.equal((await tool({ publicationRef: 'first-approved', approvalRef: v1.approvalRef })).isError, true);
+  const published = await tool({ publicationRef: 'first-approved' });
+  assert.equal(published.isError, undefined, JSON.stringify(published));
+  const first = JSON.parse(published.content[0].text);
+  assert.equal(first.status, 'saved');
+  assert.equal(first.isCurrent, true);
+  const competing = await createWorkflowAuthorHost(options);
+  f.hosts.push(competing);
+  const alternatives = [proposal('2.0.0', 'Second rule', v1.candidate.hash), proposal('2.1.0', 'Parallel rule', v1.candidate.hash)];
+  alternatives.forEach(approve);
+  const results = await Promise.allSettled(alternatives.map((input, index) =>
+    (index === 0 ? host : competing).publishProfessionalSkill(input, context)));
+  const [saved] = results.filter(result => result.status === 'fulfilled');
+  const [conflict] = results.filter(result => result.status === 'rejected');
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(conflict.reason.code, 'FKA_CONFLICT');
+  const reopened = await createWorkflowAuthorHost(options);
+  f.hosts.push(reopened);
+  const store = reopened.createMcpOptions(context).store;
+  const refreshed = { ...context, sessionId: 'new-session', authorizationSnapshotRef: 'fresh-grants' };
+  const beforeReplay = verifies;
+  assert.deepEqual(await reopened.publishProfessionalSkill(v1, refreshed), {
+    ...first, currentActive: saved.value.candidateHash, isCurrent: false
+  });
+  assert.equal(verifies, beforeReplay);
+  await assert.rejects(reopened.publishProfessionalSkill({ ...v1, reviewRef: 'different-review' }, refreshed), { code: 'FKA_CONFLICT' });
+  granted = false;
+  await assert.rejects(reopened.publishProfessionalSkill(v1, refreshed), { code: 'FKA_SCOPE_DENIED' });
+  assert.equal(store.readActive('team', 'review').hash, saved.value.candidateHash);
+  assert.deepEqual(store.readProfessionalVersion('team', 'review', '1.0.0'), v1.candidate);
+  assert.equal(database(f.file, db => db.prepare('SELECT count(*) AS count FROM fk_author_versions').get().count), 2);
+  assert.equal(database(f.file, db => db.prepare('SELECT count(*) AS count FROM fk_author_drafts').get().count), 0);
 });
 
 test('an abandoned draft frees active admission but its real outstanding turn still blocks physical dispatch', async t => {

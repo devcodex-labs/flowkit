@@ -30,6 +30,7 @@ const AUTHOR_COLUMNS = {
   fk_author_versions: 'collection_id,skill_id,candidate_hash,version,payload',
   fk_author_active: 'collection_id,skill_id,name,candidate_hash'
 };
+const PROFESSIONAL_PUBLICATIONS = 'fk_author_professional_publications';
 
 function checkPublishedSkill(candidate) {
   if (candidate.manifest.kind === 'professional') checkProfessionalSkill(candidate);
@@ -57,6 +58,10 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
           if (meta?.namespace !== namespace || meta.schema_version !== 2) throw new Error('Author namespace or schema differs');
           for (const [table, columns] of Object.entries(AUTHOR_COLUMNS)) {
             if (probe.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name).join(',') !== columns) throw new Error('Author schema differs');
+          }
+          const professional = probe.prepare(`PRAGMA table_info(${PROFESSIONAL_PUBLICATIONS})`).all();
+          if (professional.length && professional.map(row => row.name).join(',') !== 'operation_key,payload') {
+            throw new Error('Professional publication schema differs');
           }
         } finally { probe.close(); }
       }
@@ -95,6 +100,9 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
           json_extract(payload,'$.startRequestId'));
           DROP INDEX IF EXISTS fk_author_start_request;`);
         db.exec(FORMAL_SCHEMA);
+        db.exec(`CREATE TABLE IF NOT EXISTS fk_author_professional_publications (
+          operation_key TEXT PRIMARY KEY, payload TEXT NOT NULL
+        ) STRICT`);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     }
@@ -186,12 +194,20 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
                   json_each(json_extract(drafts.payload,'$.publications')) AS operations WHERE json_extract(operations.value,'$.operationId')=? LIMIT 1`).get(operationId);
                 return row ? JSON.parse(row.operation) : null;
               },
+              readProfessionalPublication(operationKey) {
+                const row = db.prepare('SELECT payload FROM fk_author_professional_publications WHERE operation_key=?').get(operationKey);
+                return row ? JSON.parse(row.payload) : null;
+              },
+              writeProfessionalPublication(operationKey, receipt) {
+                db.prepare('INSERT INTO fk_author_professional_publications VALUES (?, ?)').run(operationKey, JSON.stringify(receipt));
+              },
               usage: () => ({ ...db.prepare(`SELECT count(*) AS drafts,
                 coalesce(sum(CASE WHEN status!='expired' THEN length(CAST(payload AS BLOB)) ELSE 0 END),0) AS draftBytes,
                 coalesce(sum(CASE WHEN status='expired' THEN length(CAST(payload AS BLOB)) ELSE 0 END),0) AS tombstoneBytes,
                 coalesce(sum(json_extract(payload,'$.activeExecution') IS NOT NULL),0) AS activeExecutionDrafts
                 FROM fk_author_drafts`).get(),
-                ...db.prepare(`SELECT count(*) AS turns,coalesce(sum(length(CAST(payload AS BLOB))),0) AS receiptBytes,
+                ...db.prepare(`SELECT count(*) AS turns,coalesce(sum(length(CAST(payload AS BLOB))),0) +
+                  (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM fk_author_professional_publications) AS receiptBytes,
                   coalesce(sum(coalesce(json_extract(payload,'$.settlementReserveBytes'),0) +
                     coalesce(json_extract(payload,'$.budget.receiptReserveBytes'),0)),0) AS settlementReserveBytes
                   FROM fk_author_turns`).get() }),

@@ -15,7 +15,7 @@ const minimumErrorText = JSON.stringify({ error: { code: responseLimitCode } });
 
 /** Bind one MCP connection to one authenticated Host scope and the existing Author services. */
 export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollectionId, store, authorHost, requestContext, authorize,
-  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, runWorkflow, workflowUi, queueAuthoringTurn, limits = {} },
+  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, resolveProfessionalPublication, runWorkflow, workflowUi, queueAuthoringTurn, limits = {} },
   transportSignal = undefined, trackOperation = operation => operation) {
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
     !Array.isArray(collectionIds) || collectionIds.some(value => typeof value !== 'string' || !value) ||
@@ -107,6 +107,9 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     let recovery, sideEffectStatus;
     if (name === 'flowkit_publish_candidate' && result?.publicationId === input.publicationId && result.status === 'saved') {
       recovery = { draftId: input.draftId, publicationId: input.publicationId };
+      sideEffectStatus = 'known';
+    } else if (name === 'flowkit_publish_professional_skill' && result?.status === 'saved') {
+      recovery = { publicationRef: input.publicationRef };
       sideEffectStatus = 'known';
     } else if (name === 'flowkit_run_workflow') {
       recovery = { executionRef: input.executionRef };
@@ -231,6 +234,15 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
       await exactDraft(collectionId, input.draftId, ctx.signal);
       return draftView(await author().discard(input, requestContext, ctx.signal));
     });
+  if (typeof resolveProfessionalPublication === 'function' && typeof authorHost?.publishProfessionalSkill === 'function') {
+    tool('flowkit_publish_professional_skill', 'Publish an exact Professional Skill version from a reviewed and approved Host reference. Retry the same reference to recover its receipt.',
+      { collectionId: id, publicationRef: id }, async ({ collectionId, publicationRef }, ctx) => {
+        const host = author();
+        const publication = await resolveProfessionalPublication({ namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
+        if (publication?.candidate?.manifest?.collectionId !== collectionId) throw new Error('Professional Skill publication is unavailable for this collection');
+        return host.publishProfessionalSkill(publication, requestContext, ctx.signal);
+      });
+  }
   if (!workflowUi || typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function') {
     tool('flowkit_apply_collection_plan', 'Apply a Host-selected reviewed collection creation or migration plan.',
       { collectionId: id, planRef: id, approvalRef: id }, async ({ collectionId, planRef, approvalRef }, ctx) => {

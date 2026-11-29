@@ -763,6 +763,66 @@ export async function createWorkflowAuthorHost(supplied) {
       const current = read(draft.id);
       return publicationView(current.publications[input.publicationId], store.readActive(draft.collectionId, draft.target.skillId)?.hash ?? null, current.stateVersion);
     },
+    async publishProfessionalSkill({ candidate, previousHash, publicationId, reviewRef, approvalRef }, context, signal) {
+      const collectionId = requiredId(candidate?.manifest?.collectionId, 'collectionId');
+      const action = 'professional-skill-publish';
+      const { skillId, version, name, digest } = candidate.manifest;
+      const scope = { skillId, publicationId: requiredId(publicationId, 'publicationId'), candidateHash: candidate.hash,
+        previousHash, reviewRef: requiredId(reviewRef, 'reviewRef'), approvalRef: requiredId(approvalRef, 'approvalRef') };
+      await authorize(action, collectionId, context, signal, scope);
+      if (typeof options.authorization.verifyProfessionalPublication !== 'function') {
+        throw authorError('author-executor', 'A Professional publication approval binding is required');
+      }
+      if (options.discovery) throw authorError('author-executor', 'This Host uses native discovery and requires a coordinated publication');
+      checkProfessionalSkill(candidate);
+      if (candidate.manifest.format !== undefined || previousHash !== null &&
+          (typeof previousHash !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(previousHash))) {
+        throw authorError('author-input', 'Publish an owned Professional Skill with the exact previous candidate hash or null');
+      }
+      const key = hash(['professional-publication', operationScope(context, collectionId), publicationId]);
+      const fingerprint = hash(scope);
+      function replay(state) {
+        const saved = state.readProfessionalPublication(key);
+        if (!saved) return null;
+        if (saved.fingerprint !== fingerprint) throw authorError('author-conflict', 'Publication ID has different material');
+        const { fingerprint: _fingerprint, ...receipt } = saved;
+        const currentActive = store.readActive(collectionId, skillId)?.hash ?? null;
+        return { ...receipt, currentActive, isCurrent: currentActive === candidate.hash };
+      }
+      const existing = store.authorTransaction(replay);
+      if (existing) return existing;
+      const collection = store.readCollectionMetadata(collectionId, { limit: 1 })?.collection;
+      if (!collection) throw authorError('author-conflict', 'Professional Skill collection is unavailable');
+      const collectionHash = hash(collection);
+      if (await options.authorization.verifyProfessionalPublication({ ...scope, namespace: options.namespace,
+        storeId: meta.store_id, collectionId, collectionHash, name, version, digest, requestContext: clone(context), signal }) !== true) {
+        throw authorError('author-approval', 'Current exact Professional Skill review and approval are required');
+      }
+      await authorize(action, collectionId, context, signal, scope);
+      assertAdmission(action, signal);
+      return store.authorTransaction(state => {
+        const committed = replay(state);
+        if (committed) return committed;
+        const snapshot = store.readCollectionMetadata(collectionId, { limit: 10001 });
+        if (!snapshot || collectionHash !== hash(snapshot.collection)) throw authorError('author-conflict', 'Collection changed after review');
+        const previous = store.readActive(collectionId, skillId);
+        if ((previous?.hash ?? null) !== previousHash || previous && (previous.manifest.kind !== 'professional' ||
+            !isNewerWorkflowVersion(version, previous.manifest.version))) {
+          throw authorError('author-conflict', 'A Professional Skill update requires the exact active candidate and a newer version');
+        }
+        if (snapshot.collection.name === name || snapshot.skills.some(item => item.manifest.skillId !== skillId && item.manifest.name === name)) {
+          throw authorError('author-conflict', 'Professional Skill name is already reserved in this collection');
+        }
+        if (snapshot.skills.length >= 10000 && !previous) throw authorError('author-capacity', 'Approved collection capacity reached');
+        publishing = { hashes: new Set([candidate.hash]), reviewRef, approvalRef };
+        try { store.publishAtomically({ candidate, previousHash, reviewRef, approvalRef }); } finally { publishing = null; }
+        const receipt = { status: 'saved', collectionId, skillId, version, publicationId, candidateHash: candidate.hash,
+          previousHash, savedAt: new Date().toISOString() };
+        state.writeProfessionalPublication(key, { ...receipt, fingerprint });
+        checkRetention(state.usage());
+        return { ...receipt, currentActive: candidate.hash, isCurrent: true };
+      });
+    },
     async cancelTurn(input, currentRequestContext, signal) {
       const draft = read(input.draftId); await authorize('cancel', draft.collectionId, currentRequestContext, signal, { draftId: draft.id });
       const result = mutate(draft.id, input.expectedStateVersion, (current, state) => {
@@ -899,6 +959,8 @@ export async function createWorkflowAuthorHost(supplied) {
       return { namespace: options.namespace, collectionIds, defaultCollectionId: bindings.defaultCollectionId, authorHost: publicHost,
         requestContext, store, resolveAuthoringInput: bindings.resolveAuthoringInput ?? options.resolveAuthoringInput,
         resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, limits: bindings.limits,
+        ...(typeof options.authorization.verifyProfessionalPublication === 'function' && !options.discovery &&
+          typeof bindings.resolveProfessionalPublication === 'function' ? { resolveProfessionalPublication: bindings.resolveProfessionalPublication } : {}),
         queueAuthoringTurn(input, context, admissionSignal) {
           return new Promise((resolve, reject) => {
             host.advanceTurn(authorInput(input, policy.maxBytes), authorInput(context, policy.maxBytes), undefined,

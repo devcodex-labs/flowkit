@@ -1,4 +1,4 @@
-import type { AuthorDraftView, AuthorProfessionalSkill, AuthorRequestContext, AuthorTurnInput, WorkflowAuthorHost } from './author-host.js';
+import type { AuthorDraftView, AuthorProfessionalPublicationInput, AuthorProfessionalSkill, AuthorRequestContext, AuthorTurnInput, WorkflowAuthorHost } from './author-host.js';
 /** A Host-owned approved artifact store. */
 interface CollectionEntry { id: string; name: string; rootSkill: string }
 interface Store {
@@ -30,6 +30,9 @@ export interface FlowkitMcpOptions {
   resolveCollectionPlan?(scope: { namespace: string; collectionId: string; planRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }):
     Promise<{ destination: { id: string } }>;
   applyCollectionPlan?(plan: { destination: { id: string } }, approvalRef: string, context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
+  /** Resolve an opaque Host-issued reference to an exact reviewed Professional publication. */
+  resolveProfessionalPublication?(scope: { namespace: string; collectionId: string; publicationRef: string;
+    requestContext: AuthorRequestContext; signal: AbortSignal }): AuthorProfessionalPublicationInput | null | Promise<AuthorProfessionalPublicationInput | null>;
   runWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<unknown>;
   queueAuthoringTurn?(input: AuthorTurnInput, context: AuthorRequestContext, admissionSignal?: AbortSignal): Promise<AuthorDraftView>;
   workflowUi?: {
