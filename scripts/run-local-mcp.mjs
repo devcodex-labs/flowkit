@@ -1511,10 +1511,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       { ...binding, ...(runWorkflow ? { runWorkflow } : {}), ...(resumeWorkflow ? { resumeWorkflow } : {}),
         workflowUi: { review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
-        ...(localGraph ? { matchCapability: async ({ goal }, requestContext, signal) => {
+        ...(localGraph ? { matchCapability: async ({ collectionId, goal }, requestContext, signal) => {
           const shared = signal ? AbortSignal.any([signal, layoutAbort.signal]) : layoutAbort.signal;
           const hostBindings = { runWorkflow: Boolean(runWorkflow), resumeWorkflow: Boolean(resumeWorkflow) };
-          const supplied = await during(shared, () => dependencies.resolveCapabilityGraphContext?.({ requestContext, signal: shared }));
+          const supplied = await during(shared, () => dependencies.resolveCapabilityGraphContext?.({ collectionId, requestContext, signal: shared }));
           const context = { ...supplied, facts: { ...supplied?.facts,
             flowkitRunBinding: hostBindings.runWorkflow, flowkitResumeBinding: hostBindings.resumeWorkflow } };
           const discovery = await localGraph.match(goal, { context, signal: shared, request: (body, { signal: selected }) =>

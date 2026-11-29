@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { closeSync, openSync, statSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { verifiedCollectionPlan } from './collections.mjs';
 import { authorIdentity } from './host-target.mjs';
 import { checkProfessionalSkill } from './professional-skills.mjs';
@@ -21,6 +22,10 @@ const FORMAL_SCHEMA = `
     collection_id TEXT NOT NULL, skill_id TEXT NOT NULL, name TEXT NOT NULL, candidate_hash TEXT NOT NULL,
     PRIMARY KEY(collection_id,skill_id), UNIQUE(collection_id,name),
     FOREIGN KEY(collection_id,skill_id,candidate_hash) REFERENCES fk_author_versions(collection_id,skill_id,candidate_hash)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS fk_author_collection_roots (
+    collection_id TEXT NOT NULL, root_hash TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(collection_id,root_hash,name), FOREIGN KEY(collection_id) REFERENCES fk_author_collections(collection_id)
   ) STRICT;`;
 const AUTHOR_COLUMNS = {
   fk_author_meta: 'singleton,namespace,schema_version,store_id',
@@ -62,6 +67,10 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
           const professional = probe.prepare(`PRAGMA table_info(${PROFESSIONAL_PUBLICATIONS})`).all();
           if (professional.length && professional.map(row => row.name).join(',') !== 'operation_key,payload') {
             throw new Error('Professional publication schema differs');
+          }
+          const roots = probe.prepare('PRAGMA table_info(fk_author_collection_roots)').all();
+          if (roots.length && roots.map(row => row.name).join(',') !== 'collection_id,root_hash,name,payload') {
+            throw new Error('Collection root history schema differs');
           }
         } finally { probe.close(); }
       }
@@ -127,6 +136,9 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
     const registered = db.prepare('SELECT name FROM fk_author_collections WHERE collection_id = ?');
     const register = db.prepare('INSERT INTO fk_author_collections VALUES (?, ?, ?)');
     const rename = db.prepare('UPDATE fk_author_collections SET name = ?, payload = ? WHERE collection_id = ?');
+    const archiveRoot = db.prepare(`INSERT INTO fk_author_collection_roots VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection_id,root_hash,name) DO NOTHING`);
+    const readRoot = db.prepare('SELECT payload FROM fk_author_collection_roots WHERE collection_id=? AND root_hash=? AND name=?');
     const snapshot = db.prepare(`SELECT collections.payload AS collection, versions.payload AS workflow
       FROM fk_author_collections AS collections
       LEFT JOIN fk_author_active AS current USING (collection_id)
@@ -256,6 +268,10 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
       readActive(collectionId, skillId) { return readCandidate(active.get(collectionId, skillId)); },
       readLatestProfessionalVersion(collectionId, skillId) { return readCandidate(latestProfessional.get(collectionId, skillId)); },
       readVersion(collectionId, skillId, hash) { return readCandidate(read.get(collectionId, skillId, hash)); },
+      readCollectionRootVersion(collectionId, rootHash, name) {
+        const row = readRoot.get(collectionId, rootHash, name);
+        return row ? JSON.parse(row.payload) : null;
+      },
       readProfessionalVersion(collectionId, skillId, version) {
         const row = db.prepare(`SELECT payload FROM fk_author_versions WHERE collection_id=? AND skill_id=? AND version=? AND
           json_extract(payload,'$.manifest.kind')='professional'`).get(collectionId, skillId, version);
@@ -290,6 +306,8 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
             }
             if (refreshing && snapshot.collection.rootSkill === plan.destination.rootSkill) return snapshot.collection;
             if (authorIdentity(snapshot) !== plan.expectedSnapshotHash) throw new Error('Collection snapshot changed after review');
+            const approved = snapshot.collection;
+            archiveRoot.run(id, artifactDigest(approved.rootSkill), approved.name, JSON.stringify(approved));
           }
           if (db.prepare('SELECT 1 FROM fk_author_active WHERE collection_id=? AND name=?').get(id, name)) {
             throw new Error('The collection entry name is reserved; an active Skill already uses it');

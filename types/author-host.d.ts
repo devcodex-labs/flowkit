@@ -121,7 +121,7 @@ export interface AuthorHostOptions {
       documents?: { text: string; evidence: { capabilityId: string; documentId: string; revision: string; contentHash: string;
         source: { type: 'url'; url: string } | { type: 'file'; path: string } } }[];
     } | undefined>;
-  resolveCapabilityGraphContext?(context: { requestContext: AuthorRequestContext; signal: AbortSignal }):
+  resolveCapabilityGraphContext?(context: { collectionId: string; requestContext: AuthorRequestContext; signal: AbortSignal }):
     { facts?: Record<string, string | number | boolean>; notes?: string } |
     Promise<{ facts?: Record<string, string | number | boolean>; notes?: string } | undefined> | undefined;
   initialCapabilityIds?: string[];

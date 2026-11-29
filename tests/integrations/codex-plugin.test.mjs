@@ -454,6 +454,7 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
   const execute = model.execution.request;
   let searches = 0, reads = 0, available = false, hasMatch = true;
   const observedCatalogs = [];
+  const second = planNewCollection({ name: 'graph-project-two' }, [], () => null);
   const authoringUrl = flowkitProvider.capabilities.find(item => item.id === 'define-workflow')
     .documents.find(item => item.id === 'flowkit-doc-authoring').source.url;
   model.execution.request = async input => {
@@ -473,9 +474,12 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
   service = await startLocalMcp({
     listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports'), capabilityGraph: true
   }, { credential: token, modelBinding: model,
-    resolveCapabilityGraphContext({ requestContext }) {
+    collectionIds: [second.destination.id],
+    resolveCollectionPlan: () => second,
+    authorizeCollectionPlan: ({ approvalRef }) => approvalRef === 'graph-project-approval',
+    resolveCapabilityGraphContext({ collectionId, requestContext }) {
       assert.equal(requestContext.principalId, 'flowkit-local-owner');
-      return { facts: { environment: 'controlled' } };
+      return { facts: { environment: 'controlled', collection: collectionId } };
     },
     async readDocumentUrl(url) {
       reads++;
@@ -506,6 +510,7 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
   available = true;
   const selected = await draft('required-graph-available', input, true);
   assert.equal(selected.status, 'candidate-ready', JSON.stringify(selected.diagnostics));
+  assert.equal(observedCatalogs.at(-1).facts.facts.collection, service.collectionId);
   assert.equal(searches, 2);
   assert.ok(reads > 0);
   const db = new DatabaseSync(path.join(root, 'state', 'author.sqlite'), { readOnly: true });
@@ -586,11 +591,21 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
     assert.deepEqual(approved.manifest.documents, [guide.evidence]);
   } finally { approvedStore.close(); }
 
-  const match = await tool('flowkit_match_capability', { goal: 'Resume the waiting review from its existing run.' });
+  const goal = 'Resume the waiting review from its existing run.';
+  const match = await tool('flowkit_match_capability', { goal });
   assert.equal(match.status, 'matched');
   assert.deepEqual(match.selection.ids, ['flowkit::run-workflow']);
   assert.deepEqual(match.hostBindings, { runWorkflow: false, resumeWorkflow: false });
-  assert.deepEqual(observedCatalogs.at(-1).facts.facts, { environment: 'controlled', flowkitRunBinding: false, flowkitResumeBinding: false });
+  assert.deepEqual(observedCatalogs.at(-1).facts.facts, { environment: 'controlled', collection: service.collectionId,
+    flowkitRunBinding: false, flowkitResumeBinding: false });
+  await tool('flowkit_apply_collection_plan', { collectionId: second.destination.id, planRef: 'graph-project-two',
+    approvalRef: 'graph-project-approval' });
+  const other = await tool('flowkit_match_capability', { collectionId: second.destination.id, goal });
+  assert.equal(other.status, 'matched');
+  assert.equal(observedCatalogs.at(-1).facts.facts.collection, second.destination.id);
+  const beforeDenied = searches;
+  assert.equal((await client.callTool({ name: 'flowkit_match_capability', arguments: { collectionId: 'ungranted-project', goal } })).isError, true);
+  assert.equal(searches, beforeDenied);
   assert.ok(!(await client.listTools()).tools.some(item => item.name === 'flowkit_resume_workflow_run'));
 
   await client.close(); await service.close();
@@ -2897,8 +2912,9 @@ test('approved guide refresh changes the same two collections and recovers a pen
     service = undefined;
   }
   t.after(stop);
-  async function connect() {
-    service = await startLocalMcp(config, { credential, modelBinding: monthlyTimesheetModel(), collectionIds: [branch.destination.id],
+  async function connect(native = true) {
+    service = await startLocalMcp({ ...config, codexSkillsWorkspace: native ? workspace : undefined }, {
+      credential, modelBinding: monthlyTimesheetModel(), collectionIds: [branch.destination.id],
       resolveCollectionPlan: ({ planRef }) => plans.get(planRef),
       authorizeCollectionPlan: ({ plan, approvalRef }) => approvalRef === 'approve-' + plan.destination.id,
       resolveProfessionalPublication: ({ publicationRef }) => publications.get(publicationRef),
@@ -2941,7 +2957,7 @@ test('approved guide refresh changes the same two collections and recovers a pen
     }
   } finally { database.close(); }
 
-  const oldRoots = [], skills = [];
+  const oldRoots = [], oldCollections = [], skills = [];
   const rootPath = ({ id, name }) => path.join(nativeDir, 'flowkit-' + artifactDigest(id).slice(7, 27), 'skills', name, 'SKILL.md');
   const store = openLocalSkillStore(statePath, () => false, undefined, { namespace: 'flowkit-local' });
   try {
@@ -2954,6 +2970,7 @@ test('approved guide refresh changes the same two collections and recovers a pen
       const oldRoot = await realpath(rootPath(collection));
       assert.match(await readFile(oldRoot, 'utf8'), /Prior guide fixture/);
       oldRoots.push(oldRoot); skills.push(candidate);
+      oldCollections.push(collection);
       plans.set(id, planCollectionRootRefresh(store.readCollectionMetadata(id, { limit: 10001 })));
     }
   } finally { store.close(); }
@@ -2974,6 +2991,15 @@ test('approved guide refresh changes the same two collections and recovers a pen
   }
   assert.deepEqual((await approvedResources(client)).filter(item => item.skillId === 'review').map(item => item.candidateHash).sort(),
     skills.map(skill => skill.hash).sort());
+  await stop(); await connect(false);
+  const currentResources = (await client.listResources()).resources;
+  for (const collection of oldCollections) {
+    const digest = artifactDigest(collection.rootSkill).slice(7);
+    const uri = `skill://flowkit-local/${encodeURIComponent(collection.id)}/${digest}/${collection.name}/SKILL.md`;
+    assert.ok(!currentResources.some(item => item.uri === uri));
+    assert.equal((await client.readResource({ uri })).contents[0].text, collection.rootSkill);
+    await assert.rejects(client.readResource({ uri: uri.replace(collection.name + '/SKILL.md', 'wrong-name/SKILL.md') }));
+  }
 });
 
 test('one native workspace projects two approved collections by identity and withdraws only revoked mappings', async t => {

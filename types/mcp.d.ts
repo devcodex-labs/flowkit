@@ -4,6 +4,8 @@ interface CollectionEntry { id: string; name: string; rootSkill: string }
 interface Store {
   readCollectionMetadata?(collectionId:string,options?:{limit:number}):{collection:CollectionEntry;skills:Array<Omit<Candidate,'files'>>}|null;
   readCollection(collectionId: string): { collection: CollectionEntry; skills: Candidate[] } | null;
+  /** Read a superseded approved root by its exact body hash and name. Listing still uses the current root. */
+  readCollectionRootVersion?(collectionId: string, rootHash: string, name: string): CollectionEntry | null;
   readVersion(collectionId: string, skillId: string, hash: string): Candidate | null;
   readProfessionalVersion?(collectionId: string, skillId: string, version: string): AuthorProfessionalSkill | null;
   applyCollectionPlan(plan: { destination: { id: string } }, approvalRef: string): unknown;

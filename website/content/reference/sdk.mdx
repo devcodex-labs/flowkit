@@ -119,7 +119,7 @@ isControlSignal(err: unknown): boolean
 
 ### flowkitProvider {#flowkitProvider}
 
-静态 Provider 声明包含 `schemaVersion: 1`、`providerId: 'flowkit'`、`name`、声明 `version`、`description` 和五项 `capabilities`。通过 `flowkit::…` 完整 ID 查询能力。`documents` 关联对应版本的文档，`usage.instructions` 提供操作提示，`requires` 说明能力前提。实际执行依赖宿主提供的动作绑定。Graph 实例由调用方关闭。字段及读取方式见[文档读取](/guide/capability-provider#document-reading)。
+静态 Provider 声明包含 `schemaVersion: 1`、`providerId: 'flowkit'`、`name`、声明 `version`、`description` 和 `capabilities`。当前声明包含起草、编译、检查、运行或恢复、交付批准的 Workflow Skill，以及渲染 Mermaid。通过 `flowkit::…` 完整 ID 查询能力。`documents` 关联对应版本的文档，`usage.instructions` 提供操作提示，`requires` 说明能力前提。实际执行依赖宿主提供的动作绑定。Graph 实例由调用方关闭。字段及读取方式见[文档读取](/guide/capability-provider#document-reading)。
 
 ### createCapabilityGraphActionAdapter {#createCapabilityGraphActionAdapter}
 

@@ -121,7 +121,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   let graphContext;
   function readGraphContext() {
     if (!graph || !options.resolveCapabilityGraphContext) return;
-    graphContext ??= ports.read({ graphContext: true }, () => options.resolveCapabilityGraphContext({ requestContext, signal }));
+    graphContext ??= ports.read({ graphContext: true }, () =>
+      options.resolveCapabilityGraphContext({ collectionId: draft.collectionId, requestContext, signal }));
     return graphContext;
   }
   let intentBaseline = draft.intentBaseline;

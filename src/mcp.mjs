@@ -382,6 +382,13 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     let entry;
     if (parts.length === 4 && parts[3] === 'SKILL.md' && /^[a-f0-9]{64}$/.test(parts[1])) {
       entry = rootEntry(collectionId, catalog(collectionId, 1).collection);
+      if (uri !== baseUri + entry.path + '/SKILL.md') {
+        let name;
+        try { name = decodeURIComponent(parts[2]); } catch { return undefined; }
+        const historical = store.readCollectionRootVersion?.(collectionId, `sha256:${parts[1]}`, name);
+        if (!historical) return undefined;
+        entry = rootEntry(collectionId, historical);
+      }
     } else if (parts.length >= 5 && /^[a-f0-9]{64}$/.test(parts[2])) {
       let skillId;
       try { skillId = decodeURIComponent(parts[1]); } catch { return undefined; }

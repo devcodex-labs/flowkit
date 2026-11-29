@@ -216,7 +216,7 @@ Host 可配置可信的 `hostExecutionContracts`，为 Action 和 Verification �
 
 如果 `flowkit_prepare_workflow` 返回 `running`，用原草稿 ID 调用 `flowkit_get_workflow_draft` 查看进度和结果。连接断开重开后可继续查询。Host 重启导致状态需要对账时，先执行恢复工具，再用同一版本的材料继续草稿。已完成且输入身份匹配的分段结果可以续用。当前候选通过全部复审并得到确认后，仍使用现有的三文件导出。
 
-本机服务嵌入应用时，宿主通过 `readAuthoringMaterial` 绑定其材料目录和读取许可，确认后用 `runWorkflow` 绑定实际 SDK 执行能力。调用 `flowkit_run_workflow` 时提供已批准候选摘要和由宿主批准的 `executionRef`。普通本机配置仍可用既有 SDK 在独立宿主运行。设计引用不代表运行授权。
+本机服务嵌入应用时，宿主通过 `readAuthoringMaterial` 绑定材料目录和读取许可，用 `runWorkflow` 绑定实际执行能力。调用 `flowkit_run_workflow` 时传已批准候选摘要和 Host 签发的 `executionRef`。提供 `resumeWorkflow` 后，`flowkit_resume_workflow_run` 还接收原 `runId`，并由 Host 使用原 Program、策略和 checkpoint 恢复。内置 `flowkit_match_capability` 按所选集合找能力，返回的 `hostBindings` 仅表示嵌入服务是否接了运行和恢复回调。实际操作仍要通过当前主体和精确引用的授权检查。待办、决定与取消接线见 [Host 接入](/guide/host-integration#mcp-approved-run)。
 
 在设计图输入节点名、登记标识或节点 ID，可以用方向键、回车或鼠标定位节点。节点描述支持 Markdown。点击「材料依据」查看来源，点击「证据范围」查看引用的具体字节片段。通过本机链接打开图时，需要已有操作员会话，服务重新核对所选材料的读取权限及源版本摘要。离线图默认仅保存引用。确有随图交付证据的需求时，宿主可提供 `authorizeDesignExcerptExport`，按 `sourceId`、材料摘要、`rangeId`、片段摘要和当前请求逐段批准。离线摘录随 HTML 流转，请按可分享范围选择。
 
