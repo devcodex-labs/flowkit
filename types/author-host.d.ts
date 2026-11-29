@@ -138,7 +138,7 @@ export interface AuthorHostOptions {
       /** True only when all relevant authorized candidates were checked. A verified positive match can exist even when false. */
       complete?: boolean; denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
   };
-  resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope): Promise<{
+  resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope & { collectionId: string }): Promise<{
     id: string; version: string; digest: string; source?: string; approved: boolean;
     reviewMaterial?: { text: string; contentHash: string };
   } | null>;

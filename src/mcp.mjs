@@ -59,10 +59,11 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     ctx?.signal?.throwIfAborted();
   }
 
-  function catalog(collectionId, limit = Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1)) {
+  function catalog(collectionId, limit = Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1), allowUnregistered = false) {
     if (!store) throw new Error('Host approved Skill store is unavailable');
     const snapshot = typeof store.readCollectionMetadata === 'function' ? store.readCollectionMetadata(collectionId,
       {limit}) : store.readCollection(collectionId);
+    if (snapshot === null && allowUnregistered) return null;
     if (!snapshot) throw new Error('Collection is unavailable');
     return snapshot;
   }
@@ -312,7 +313,12 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     await checkScope('skills/list', ctx);
     const entries = [];
     for (const collectionId of allowed) {
-      const { collection, skills } = catalog(collectionId);
+      // A Host may preauthorize a logical ID solely so an exact approved
+      // collection plan can register it. It has no approved resource yet.
+      const snapshot = catalog(collectionId, undefined,
+        typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function');
+      if (snapshot === null) continue;
+      const { collection, skills } = snapshot;
       if (entries.length + skills.length + 1 > maxMetadataEntries) throw new Error('Scope Skill discovery within the metadata entry budget');
       entries.push(rootEntry(collectionId, collection));
       for (const item of skills) {

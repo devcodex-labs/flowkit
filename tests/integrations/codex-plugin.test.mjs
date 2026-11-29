@@ -22,6 +22,7 @@ import { prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
 import { bindProfessionalNeeds } from '../../src/author/workflow-professional-bindings.mjs';
 import { prepareProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
+import { planNewCollection } from '../../src/author/collections.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
@@ -2443,4 +2444,167 @@ test('local service separates stable data ownership from its persisted default c
   assert.equal(service.collectionId, id);
   assert.equal(service.exportPublicKey, key);
   await stop();
+});
+
+
+test('one local MCP service registers approved additional collections and preserves scoped operations across default changes and revocation', async t => {
+  const root = await ownedDirectory(t);
+  const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
+  const credential = 'fixture-local-multiple-collection-owner';
+  const plan = planNewCollection({ name: 'project-b' }, [], () => null);
+  const secondId = plan.destination.id;
+  let service, client;
+  const modelBinding = monthlyTimesheetModel();
+  let designCalls = 0;
+  modelBinding.planDesign = async ({ materials }) => {
+    designCalls++;
+    return { status: 'completed', provider: 'fixture', model: 'fixture', requestId: 'scoped-design',
+      proposal: { schemaVersion: 1, nodes: [
+        { id: 'review', name: 'Review', description: 'Review the scoped material', sources: [materials[0].id] },
+        { id: 'confirm', name: 'Confirm', description: 'Confirm the scoped material', sources: [materials[0].id] }
+      ], edges: [{ from: 'review', to: 'confirm', description: 'Review complete', sources: [materials[0].id] }],
+      coverage: [{ source: materials[0].id, status: 'represented', reason: 'Both steps represented' }], unresolved: [] } };
+  };
+  const runs = [];
+  const dependencies = { credential, modelBinding, collectionIds: [secondId],
+    resolveCollectionPlan({ collectionId, planRef }) {
+      if (collectionId !== secondId || planRef !== 'reviewed-project-b') throw new Error('Unknown reviewed plan');
+      return plan;
+    },
+    authorizeCollectionPlan({ collectionId, approvalRef, plan: reviewed, planHash, requestContext }) {
+      return collectionId === secondId && reviewed.destination.id === secondId &&
+        reviewed.destination.name === 'project-b' && /^sha256:[a-f0-9]{64}$/.test(planHash) &&
+        approvalRef === 'operator-approved-project-b' && requestContext.authorizedCollections.includes(secondId);
+    },
+    async runWorkflow(scope, { candidate, store, resolveProfessionalSkill }) {
+      assert.equal(scope.collectionId, candidate.manifest.collectionId);
+      const skillDirectory = path.join(root, 'runtime', scope.collectionId);
+      await mkdir(skillDirectory, { recursive: true });
+      await writeFile(path.join(skillDirectory, 'workflow.js'), candidate.files['workflow.js']);
+      return runApprovedCollectionWorkflow(store, { ...scope, skillDirectory }, {
+        hostProfile: candidate.manifest.hostProfile, authorizeExecution: binding => binding.executionRef === 'approved-run',
+        resolveApplicableSafetyPolicies: () => [], resolveRunProfessionalSkill: resolveProfessionalSkill,
+        runtime: { isControlSignal: () => false, runVerification: () => true,
+          runAction: async () => { runs.push(scope.collectionId); } }
+      }, {});
+    }
+  };
+  async function stop() {
+    if (client) { await client.close(); client = null; }
+    if (service) { assert.equal((await service.close()).closed, true); service = null; }
+  }
+  t.after(stop);
+  async function connect(options = {}) {
+    service = await startLocalMcp(config, { ...dependencies, ...options });
+    client = new Client({ name: 'multi-collection-local', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function call(name, args) {
+    const response = await client.callTool({ name, arguments: args });
+    assert.ok(!response.isError, JSON.stringify(response));
+    return JSON.parse(response.content[0].text);
+  }
+  async function denied(name, args) {
+    let result;
+    try { result = await client.callTool({ name, arguments: args }); }
+    catch (error) { assert.ok(error instanceof Error); return; }
+    assert.equal(result.isError, true, JSON.stringify(result));
+  }
+  await assert.rejects(startLocalMcp({ ...config, codexSkillsWorkspace: root }, dependencies), /native projection scope/);
+  await connect();
+  const originalId = service.collectionId;
+  assert.notEqual(originalId, secondId);
+  assert.equal((await client.listResources()).resources.length, 1);
+  const start = { operation: 'create', requestId: 'shared-start', goal: '校验月度工时输入，写入副本并二次校验，失败结束。' };
+  await denied('flowkit_start_workflow', { ...start, collectionId: secondId });
+  const collectionPlan = { collectionId: secondId, planRef: 'reviewed-project-b', approvalRef: 'operator-approved-project-b' };
+  await denied('flowkit_apply_collection_plan', { ...collectionPlan, approvalRef: 'not-approved' });
+  assert.equal((await client.listResources()).resources.length, 1);
+  await call('flowkit_apply_collection_plan', collectionPlan);
+  assert.equal((await client.listResources()).resources.length, 2);
+  await denied('flowkit_start_workflow', { ...start, collectionId: 'not-granted' });
+
+  const a = await call('flowkit_start_workflow', start);
+  const b = await call('flowkit_start_workflow', { ...start, collectionId: secondId });
+  assert.equal(a.collectionId, originalId); assert.equal(b.collectionId, secondId); assert.notEqual(a.id, b.id);
+  const prepare = draft => ({ collectionId: draft.collectionId, turn: { draftId: draft.id,
+    turnId: 'shared-prepare', expectedStateVersion: draft.stateVersion, input: '首次准备月度工时',
+    target: { name: 'monthly-timesheet' } } });
+  await denied('flowkit_prepare_workflow', { ...prepare(b), collectionId: originalId });
+  const candidates = [await call('flowkit_prepare_workflow', prepare(a)), await call('flowkit_prepare_workflow', prepare(b))];
+  for (const candidate of candidates) assert.equal(candidate.status, 'candidate-ready', JSON.stringify(candidate));
+  const adds = candidates.map(candidate => ({ collectionId: candidate.collectionId, requestId: 'shared-add',
+    sourceRef: candidate.id, candidateHash: candidate.candidate.candidateHash }));
+  assert.notEqual(adds[0].candidateHash, adds[1].candidateHash);
+  await denied('flowkit_add_workflow', { ...adds[1], collectionId: originalId });
+  assert.equal((await approvedResources(client)).length, 0);
+  const cookie = await browserIdentity(service);
+  const saved = [], exports = [];
+  for (const add of adds) {
+    const pending = await call('flowkit_add_workflow', add);
+    assert.equal(pending.status, 'rejected'); assert.ok(pending.confirmationUrl);
+    const result = await (await confirmInTestBrowser(pending.confirmationUrl, cookie)).json();
+    assert.equal(result.status, 'added'); assert.equal(result.collectionId, add.collectionId);
+    saved.push(result);
+    const exported = await call('flowkit_export_workflow', { collectionId: add.collectionId,
+      draftId: add.sourceRef, candidateHash: add.candidateHash });
+    assert.equal(exported.files.length, 3);
+    exports.push(exported);
+    await call('flowkit_run_workflow', { collectionId: add.collectionId, skillId: result.workflowId,
+      candidateHash: result.candidateHash, executionRef: 'approved-run' });
+  }
+  assert.notEqual(saved[0].publicationId, saved[1].publicationId);
+  assert.deepEqual(runs, [originalId, secondId]);
+  const assets = await approvedResources(client);
+  assert.equal(assets.length, 2); assert.ok(assets.every(asset => asset.name === 'monthly-timesheet'));
+  const otherResource = assets.find(asset => asset.collectionId === secondId);
+  assert.ok(otherResource);
+  assert.deepEqual(await call('flowkit_add_workflow', adds[0]), saved[0]);
+  assert.deepEqual(await call('flowkit_add_workflow', adds[1]), saved[1]);
+  await denied('flowkit_export_workflow', { collectionId: originalId, draftId: adds[1].sourceRef, candidateHash: adds[1].candidateHash });
+
+  const designInput = { requestId: 'shared-design', title: 'Scoped Design',
+    materials: [{ id: 'source', title: 'Source', content: 'Review and confirm the workflow.' }] };
+  async function design(collectionId) {
+    const result = await finishedDesign(() => client.callTool({ name: 'flowkit_create_design_diagram',
+      arguments: { ...designInput, collectionId } }));
+    assert.ok(!result.isError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  const designs = [await design(originalId), await design(secondId)];
+  assert.notEqual(designs[0].directory, designs[1].directory);
+  assert.notEqual(designs[0].designRef, designs[1].designRef);
+  assert.equal(designCalls, 2);
+  assert.equal((await design(secondId)).directory, designs[1].directory);
+  assert.equal(designCalls, 2);
+  await stop();
+
+  // The default changes, but the original journal owner and all saved identities remain stable.
+  await connect({ defaultCollectionId: secondId });
+  assert.equal(service.collectionId, originalId);
+  assert.equal((await call('flowkit_start_workflow', start)).id, b.id);
+  assert.equal((await call('flowkit_start_workflow', { ...start, collectionId: originalId })).id, a.id);
+  const { collectionId: _other, ...implicitAdd } = adds[1];
+  assert.deepEqual(await call('flowkit_add_workflow', implicitAdd), saved[1]);
+  assert.deepEqual(await call('flowkit_add_workflow', adds[0]), saved[0]);
+  await stop();
+
+  // Revoking an additional collection does not delete its data. Old online
+  // links cannot bypass the new grant set or silently select the original.
+  await connect({ collectionIds: [], defaultCollectionId: secondId });
+  await denied('flowkit_start_workflow', start);
+  await denied('flowkit_add_workflow', adds[1]);
+  assert.deepEqual(await call('flowkit_add_workflow', adds[0]), saved[0]);
+  assert.deepEqual((await approvedResources(client)).map(asset => asset.collectionId), [originalId]);
+  await assert.rejects(client.readResource({ uri: otherResource.uri }));
+  const reopen = old => new URL(new URL(old).pathname, service.url);
+  assert.equal((await fetch(reopen(exports[1].files[0].url))).status, 403);
+  assert.equal((await fetch(reopen(designs[1].files[0].url))).status, 403);
+  assert.equal((await fetch(reopen(exports[0].files[0].url))).status, 200);
+  await stop();
+  await connect();
+  assert.deepEqual(await call('flowkit_add_workflow', adds[1]), saved[1]);
+  assert.equal((await approvedResources(client)).length, 2);
 });

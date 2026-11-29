@@ -173,7 +173,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     options: values.map(value => ({ value, label: String(value) })), recommended: values[0], customAllowed: true });
   const clarify = (message, questions, code = 'author-resource') => Object.assign(authorError(code, message), { outcome: 'needs-clarification', questions });
   async function readProfessionalSkill(pin) {
-    const skill = await ports.read({ professionalSkill: pin }, () => options.resolveProfessionalSkill?.(pin, { requestContext, signal }));
+    const skill = await ports.read({ professionalSkill: pin }, () => options.resolveProfessionalSkill?.(pin, { collectionId: draft.collectionId, requestContext, signal }));
     if (!skill || skill.approved !== true || skill.id !== pin.id || skill.version !== pin.version || skill.digest !== pin.digest ||
         pin.source !== undefined && skill.source !== pin.source) return null;
     const exact = { id: skill.id, version: skill.version, digest: skill.digest, approved: true,

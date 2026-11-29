@@ -32,6 +32,8 @@ Author 审查候选时，宿主的 `authorization.resolveApplicableSafetyPolicie
 
 Author 新建操作的幂等作用域是 namespace、principalId、workspaceId、collectionId 和 requestId；同一作用域内原材料重发返回原草稿，材料改变则冲突。回合绑定原 draftId、turnId、稳定调用主体和实际请求材料；重新连接或刷新授权不自动创建新草稿或回合。每次重放仍核验当前操作及读取权限，历史版本和已发生效果不变。旧开发库的连接绑定指纹只能在原材料和身份可以精确核验时重放，否则明确冲突，不重新派发或删除历史。绑定请求的 MCP 集合列表仅使用当前认证上下文与服务配置的交集；授权回调仍是每次操作的门禁。Host 可在 `createMcpOptions(context, bindings)` 中指定已经授权的逻辑 `defaultCollectionId`，普通工具可省略集合 ID；未配置默认且只有一个授权集合时也可自动选择。多个集合无明确默认、或配置的默认已不在授权范围时，必须明确传入获授权的 `collectionId`，不自动切换项目。集合变更计划始终指定目标集合；候选导出同样核对草稿归属，能力匹配回调接收准确集合 ID。MCP 起草请求按稳定集合 ID 识别，显示名称从当前批准集合取得，不再写入请求指纹；重命名后原草稿和批准版本保持原身份，新草稿使用新名称。旧请求仅在历史名称和其它材料能够精确还原原指纹时重放，不能证明则拒绝，不生成重复操作。
 
+本机嵌入 Host 多集合绑定：`startLocalMcp(config, dependencies)` 的可信程序化 `collectionIds` 可提供原持久集合之外的逻辑 ID；它不是本机 JSON 字段，也不允许 MCP 参数自行增加授权。未注册但获授权的 ID 只能经现有 `flowkit_apply_collection_plan` 和 `resolveCollectionPlan` / `authorizeCollectionPlan` 成对绑定注册；未注册集合不列出批准资源、不允许起草或执行。Host 可提供已授权的 `defaultCollectionId`，否则继续原持久集合；不可用的显式默认不自动改派其他集合。当前本机多集合使用标准 MCP 资源发现（内置 Codex 原生投影仍限原单集合，尚未开放多集合 native）。新增授权随 Host 绑定重启刷新；撤销追加 ID 不删除历史数据，也不允许再通过旧在线下载、Design、候选或资源引用读取该集合。所有集合共用同一服务、AuthorHost 和 SQLite 批准库。跨集合 Professional Skill 只在精确来源与当前授权都核验后使用；普通检索仍限定当前集合。
+
 ### 编写与批准
 
 start 只用一句 goal、幂等 requestId 和已知选择起草；未知模式提供 Standard 推荐。update 要准确 `TargetRef={collectionId,skillId,baseArtifactHash,baseVersion}` 和未占用新版本，不按名字覆盖。advanceTurn 使用 draftId、expectedStateVersion、turnId、本轮 input/实际上下文和基线，执行 Intent→目录/文档→Plan→最终 requires/资源→DSL→编译→复审。纯解释走 readDraft，review-only 只重审已有候选。
