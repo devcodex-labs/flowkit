@@ -1511,10 +1511,15 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       { ...binding, ...(runWorkflow ? { runWorkflow } : {}), ...(resumeWorkflow ? { resumeWorkflow } : {}),
         workflowUi: { review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
-        ...(localGraph ? { matchCapability: ({ goal }, _context, signal) => {
+        ...(localGraph ? { matchCapability: async ({ goal }, requestContext, signal) => {
           const shared = signal ? AbortSignal.any([signal, layoutAbort.signal]) : layoutAbort.signal;
-          return localGraph.match(goal, { signal: shared, request: (body, { signal: selected }) =>
+          const hostBindings = { runWorkflow: Boolean(runWorkflow), resumeWorkflow: Boolean(resumeWorkflow) };
+          const supplied = await during(shared, () => dependencies.resolveCapabilityGraphContext?.({ requestContext, signal: shared }));
+          const context = { ...supplied, facts: { ...supplied?.facts,
+            flowkitRunBinding: hostBindings.runWorkflow, flowkitResumeBinding: hostBindings.resumeWorkflow } };
+          const discovery = await localGraph.match(goal, { context, signal: shared, request: (body, { signal: selected }) =>
             runLocalModel(() => model.execution.request(body, { signal: selected }), selected) });
+          return { ...discovery, hostBindings };
         } } : {}),
         ...(model.planDesign ? { design: createDesign } : {}),
         ...(model.planLayout ? { relayout: relayoutCandidate } : {}) } } : null);

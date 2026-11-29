@@ -459,19 +459,24 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
   model.execution.request = async input => {
     if (!input.flowkitCapabilityMatch) return execute(input);
     searches++;
-    const { goal, catalog } = input.flowkitCapabilityMatch;
+    const { goal, catalog, facts } = input.flowkitCapabilityMatch;
     const inventory = JSON.stringify(catalog);
     assert.match(inventory, /flowkit::define-workflow/);
     assert.match(inventory, /flowkit::compile-workflow/);
-    observedCatalogs.push({ goal, inventory });
+    observedCatalogs.push({ goal, inventory, facts });
     if (!available) throw new Error('Graph selector is unavailable');
-    const selectedId = goal.includes('Compile a FlowKit workflow') ? 'flowkit::compile-workflow' : 'flowkit::define-workflow';
+    const selectedId = goal.includes('Resume the waiting review') ? 'flowkit::run-workflow' :
+      goal.includes('Compile a FlowKit workflow') ? 'flowkit::compile-workflow' : 'flowkit::define-workflow';
     return hasMatch ? { decision: 'selected', ids: [selectedId] } :
       { decision: 'none', ids: [], reason: 'No authorized capability matches' };
   };
   service = await startLocalMcp({
     listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports'), capabilityGraph: true
   }, { credential: token, modelBinding: model,
+    resolveCapabilityGraphContext({ requestContext }) {
+      assert.equal(requestContext.principalId, 'flowkit-local-owner');
+      return { facts: { environment: 'controlled' } };
+    },
     async readDocumentUrl(url) {
       reads++;
       assert.equal(url, authoringUrl);
@@ -580,6 +585,13 @@ test('local Graph search is opt-in per draft and an explicit search fails closed
     assert.equal(approved.manifest.planRef.planHash, stored.plan.planHash);
     assert.deepEqual(approved.manifest.documents, [guide.evidence]);
   } finally { approvedStore.close(); }
+
+  const match = await tool('flowkit_match_capability', { goal: 'Resume the waiting review from its existing run.' });
+  assert.equal(match.status, 'matched');
+  assert.deepEqual(match.selection.ids, ['flowkit::run-workflow']);
+  assert.deepEqual(match.hostBindings, { runWorkflow: false, resumeWorkflow: false });
+  assert.deepEqual(observedCatalogs.at(-1).facts.facts, { environment: 'controlled', flowkitRunBinding: false, flowkitResumeBinding: false });
+  assert.ok(!(await client.listTools()).tools.some(item => item.name === 'flowkit_resume_workflow_run'));
 
   await client.close(); await service.close();
   service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'empty-state'),
