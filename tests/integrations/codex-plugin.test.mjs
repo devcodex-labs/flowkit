@@ -2740,19 +2740,25 @@ test('one local MCP service registers approved additional collections and preser
 
 
 test('independent Professional changes recover native discovery and retain exact authorized versions after retirement', async t => {
+  let service, client, suppressSkill = false, historyGranted = true, staleCatalogPath;
+  async function stop() {
+    try {
+      await client?.close();
+      client = undefined;
+    } finally {
+      if (service) {
+        assert.equal((await service.close()).closed, true);
+        service = undefined;
+      }
+    }
+  }
+  t.after(stop);
   const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'data');
   await mkdir(workspace);
   const native = path.join(workspace, '.agents', 'skills');
   const config = { listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports'), codexSkillsWorkspace: workspace };
   const credential = 'fixture-independent-professional-native';
   const references = new Map(), dispatched = [];
-  let service, client, suppressSkill = false, historyGranted = true, staleCatalogPath;
-  async function stop() {
-    await client?.close(); client = undefined;
-    if (service) assert.equal((await service.close()).closed, true);
-    service = undefined;
-  }
-  t.after(stop);
   const dependencies = {
     credential, modelBinding: monthlyTimesheetModel(),
     resolveProfessionalPublication({ operation, publicationRef }) {
@@ -2897,6 +2903,19 @@ export default defineWorkflow({ id: 'review', name: 'Review', version: '1.0.0', 
 });
 
 test('approved guide refresh changes the same two collections and recovers a pending native observation', async t => {
+  let service, client, hiddenRoot;
+  async function stop() {
+    try {
+      await client?.close();
+      client = undefined;
+    } finally {
+      if (service) {
+        assert.equal((await service.close()).closed, true);
+        service = undefined;
+      }
+    }
+  }
+  t.after(stop);
   const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'data');
   await mkdir(workspace);
   const nativeDir = path.join(workspace, '.agents', 'skills');
@@ -2905,13 +2924,6 @@ test('approved guide refresh changes the same two collections and recovers a pen
   const branch = planNewCollection({ name: 'project-two' }, [], () => null);
   const plans = new Map([['register-second', branch]]);
   const publications = new Map();
-  let service, client, hiddenRoot;
-  async function stop() {
-    await client?.close(); client = undefined;
-    if (service) assert.equal((await service.close()).closed, true);
-    service = undefined;
-  }
-  t.after(stop);
   async function connect(native = true) {
     service = await startLocalMcp({ ...config, codexSkillsWorkspace: native ? workspace : undefined }, {
       credential, modelBinding: monthlyTimesheetModel(), collectionIds: [branch.destination.id],
