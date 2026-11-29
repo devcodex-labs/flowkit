@@ -2448,12 +2448,14 @@ test('local service separates stable data ownership from its persisted default c
 
 
 test('one local MCP service registers approved additional collections and preserves scoped operations across default changes and revocation', async t => {
+  let service, client;
+  // Register teardown before ownedDirectory's removal hook (Windows locks SQLite files).
+  t.after(stop);
   const root = await ownedDirectory(t);
   const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
   const credential = 'fixture-local-multiple-collection-owner';
   const plan = planNewCollection({ name: 'project-b' }, [], () => null);
   const secondId = plan.destination.id;
-  let service, client;
   const modelBinding = monthlyTimesheetModel();
   let designCalls = 0;
   modelBinding.planDesign = async ({ materials }) => {
@@ -2493,7 +2495,6 @@ test('one local MCP service registers approved additional collections and preser
     if (client) { await client.close(); client = null; }
     if (service) { assert.equal((await service.close()).closed, true); service = null; }
   }
-  t.after(stop);
   async function connect(options = {}) {
     service = await startLocalMcp(config, { ...dependencies, ...options });
     client = new Client({ name: 'multi-collection-local', version: '1' });
@@ -2607,4 +2608,5 @@ test('one local MCP service registers approved additional collections and preser
   await connect();
   assert.deepEqual(await call('flowkit_add_workflow', adds[1]), saved[1]);
   assert.equal((await approvedResources(client)).length, 2);
+  await stop();
 });
