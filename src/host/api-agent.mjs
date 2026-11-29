@@ -129,8 +129,11 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             if (httpRequests >= budget.maxRequests) fail('request-limit', 'API request budget exhausted', sideEffects);
             if (context.budget?.dispatchProvider) await during(signal, () => context.budget.dispatchProvider({
               operationId:`${task.execution.requestId}:provider:${httpRequests}`}));
-            httpRequests++;
-            response = await during(signal, () => request(body, { signal, idempotencyKey: `${scope}:${task.execution.requestId}:${round}` }));
+            response = await during(signal, () => {
+              check();
+              httpRequests++;
+              return request(body, { signal, idempotencyKey: `${scope}:${task.execution.requestId}:${round}` });
+            });
             events.push({ type: 'provider-response', request: httpRequests, status: response.status });
             if (![429, 500, 502, 503, 504].includes(response.status) || retry >= retryDelaysMs.length) break;
             await waitForCleanup(signal, () => response.body?.cancel());

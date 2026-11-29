@@ -183,6 +183,25 @@ test('a non-cooperating Provider times out and a cancelled task returns a classi
   assert.equal(cancelled.sideEffectStatus, 'none');
 });
 
+test('API rechecks the deadline after reserving a provider request', async t => {
+  const deadlineMs = Date.now() + 20000;
+  let now = deadlineMs - 20000;
+  t.mock.method(Date, 'now', () => now);
+  let reservations = 0;
+  let requests = 0;
+  const adapter = createApiAgentAdapter({ scope: 'team', model: 'controlled-fixture',
+    request: async () => { requests++; return Response.json(terminal()); } });
+  const result = await adapter.runAgentTask(prepared, { deadlineMs, budget: {
+    check() {},
+    async dispatchProvider() { reservations++; now = deadlineMs; }
+  } });
+
+  assert.equal(result.failure.code, 'deadline-exceeded');
+  assert.equal(reservations, 1);
+  assert.equal(requests, 0);
+  assert.equal(result.usage.providerRequests, 0);
+});
+
 test('API task deadline retains its classification when the parent cancels after the deadline', { timeout: 5000 }, async t => {
   const nativeTimeout = AbortSignal.timeout;
   const timer = new AbortController();
