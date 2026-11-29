@@ -359,7 +359,7 @@ test('the independent Author receives exact Host-resolved native Skill text as r
   const need = { id: 'release-preflight', description: 'Verify the approved artifact before release.' };
   const skillText = ['---', 'name: release-guard',
     'description: Verify the approved artifact before release.', '---', '# Release guard',
-    'Compare the artifact digest with the approved digest before release.'].join('\\n');
+    'Compare the artifact digest with the approved digest before release.'].join('\n');
   let delivered;
   const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture',
     async fetcher(_url, options) {
