@@ -345,22 +345,23 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
     const knownNativeIds = [...new Set([...(priorNative?.collectionIds ?? []), ...collectionIds])];
     const nativeRoot = path.join(dataDir, 'codex-skill-generations');
+    const projectionKind = operation => operation === 'rename' ? 'collection-rename' :
+      operation === 'refresh-root' ? 'collection-root-refresh' : undefined;
     function nativeProjectionOperation(id, receipt) {
-      if (receipt?.operationKind !== undefined && receipt.operationKind !== 'collection-rename') return null;
-      if (receipt?.operationKind === 'collection-rename') {
+      if (receipt?.operationKind !== undefined) {
         const op = get('native-rename-projection:' + receipt.operationId);
         if (!op || !['applied', 'pending', 'active'].includes(op.status) || op.collectionId !== id ||
             op.namespace !== namespace || typeof op.approvalRef !== 'string' || !op.approvalRef.trim() ||
             op.operationId !== receipt.operationId || op.projectionId !== receipt.projectionId ||
             op.snapshotHash !== receipt.snapshotHash || op.generation?.generationId !== receipt.generationId ||
             op.generation?.discoveryRoot !== receipt.discoveryRoot || op.generation?.manifestHash !== receipt.manifestHash ||
-            op.plannedGeneration?.operationKind !== 'collection-rename' || op.plannedGeneration?.projectionId !== op.projectionId ||
+            projectionKind(op.plan?.operation) !== receipt.operationKind ||
+            op.plannedGeneration?.operationKind !== receipt.operationKind || op.plannedGeneration?.projectionId !== op.projectionId ||
             op.plannedGeneration?.complete !== receipt.discoveryRoot || op.plannedGeneration?.snapshotHash !== receipt.snapshotHash) return null;
-        try {
-          const verified = verifiedCollectionPlan(op.plan);
-          if (verified.planHash !== op.planHash || verified.plan.operation !== 'rename' ||
-              verified.plan.destination.id !== id || verified.plan.expectedSnapshotHash !== op.previousSnapshotHash) return null;
-        } catch { return null; }
+        // Saved projections attest the approved bytes, including the template
+        // in use when the operator approved the collection plan.
+        if (artifactDigest(JSON.stringify(op.plan)) !== op.planHash || op.plan.destination?.id !== id ||
+            op.plan.expectedSnapshotHash !== op.previousSnapshotHash) return null;
         return op;
       }
       const op = binding?.store.authorTransaction(state => state.findPublication(receipt?.operationId));
@@ -419,7 +420,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       await reconcileNative([id]);
       const scope = { namespace, collectionId: id, requestContext, signal };
       let mapping = await nativeAdapter.discovery.readMapping(scope);
-      const next = { operationKind: 'collection-rename', projectionId: intent.projectionId,
+      const next = { operationKind: intent.plannedGeneration.operationKind, projectionId: intent.projectionId,
         generationId: generated.generationId, discoveryRoot: generated.discoveryRoot,
         snapshotHash: intent.snapshotHash, manifestHash: generated.manifestHash, operationId: intent.operationId };
       const matches = value => value?.operationKind === next.operationKind && value?.projectionId === next.projectionId &&
@@ -427,7 +428,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         value?.snapshotHash === next.snapshotHash && value?.manifestHash === next.manifestHash &&
         value?.operationId === next.operationId;
       if (!matches(mapping)) {
-        if (mapping) throw new Error('Native mapping changed after the approved collection rename');
+        if (mapping) throw new Error('Native mapping changed after the approved collection change');
         const withdrawn = intent.mappingReceipt ?? intent.previousMapping;
         if (withdrawn && await nativeAdapter.discovery.confirmWithdrawnMapping({ ...scope, expected: withdrawn }) !== true) {
           throw new Error('The previous Native mapping has no exact authorized withdrawal receipt');
@@ -436,10 +437,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         await nativeAdapter.discovery.compareAndSetMapping({ ...scope, expected: null, next, operationId: intent.operationId });
         mapping = await nativeAdapter.discovery.readMapping(scope);
       }
-      if (!matches(mapping)) throw new Error('Native collection rename mapping CAS/readback did not confirm');
+      if (!matches(mapping)) throw new Error('Native collection mapping CAS/readback did not confirm');
       if (nativeAdapter.discovery.observeMapping && await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
         files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) !== true) {
-        throw Object.assign(new Error('Codex has not observed the renamed collection generation'), { code: 'FKA_DISCOVERY_PENDING' });
+        throw Object.assign(new Error('Codex has not observed the updated collection generation'), { code: 'FKA_DISCOVERY_PENDING' });
       }
       intent = { ...intent, status: 'active', generation: generated, mappingReceipt: mapping };
       await saveNativeRename(intent);
@@ -1023,7 +1024,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             if (!plan || plan.sourceId && !granted(plan.sourceId, requestContext)) return false;
             const approved = await dependencies.authorizeCollectionPlan?.({ plan, planHash, approvalRef, collectionId: target, requestContext, signal }) === true;
             if (!approved) return false;
-            if (plan.operation === 'rename' && nativeEnabled && nativeAdapter) {
+            const operationKind = projectionKind(plan.operation);
+            if (operationKind && nativeEnabled && nativeAdapter) {
               const verified = verifiedCollectionPlan(plan);
               const previous = binding.store.readCollectionMetadata(target, { limit: 10001 });
               if (!previous || authorIdentity(previous) !== verified.plan.expectedSnapshotHash) return false;
@@ -1036,10 +1038,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               if (!currentSnapshot) return false;
               const projectedSnapshot = { ...currentSnapshot, collection: verified.plan.destination };
               const snapshotHash = authorIdentity({ ...previous, collection: verified.plan.destination });
-              const projectionId = 'rename-' + artifactDigest(JSON.stringify([namespace, target, verified.planHash, approvalRef])).slice(7, 39);
+              const prefix = plan.operation === 'rename' ? 'rename-' : 'root-';
+              const projectionId = prefix + artifactDigest(JSON.stringify([namespace, target, verified.planHash, approvalRef])).slice(7, 39);
               const operationId = randomUUID();
               const plannedGeneration = planCollectionGeneration(projectedSnapshot, nativeRoot, { namespace,
-                operationKind: 'collection-rename', projectionId, operationId, generationId: randomUUID(), snapshotHash });
+                operationKind, projectionId, operationId, generationId: randomUUID(), snapshotHash });
               await saveNativeRename({ schemaVersion: 1, status: 'authorized', collectionId: target, namespace,
                 plan: verified.plan, planHash: verified.planHash, approvalRef,
                 previousSnapshotHash: verified.plan.expectedSnapshotHash, snapshotHash, previousMapping: previousMapping ?? null,
@@ -1099,7 +1102,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const apply = binding.applyCollectionPlan;
       binding = { ...binding, async applyCollectionPlan(plan, approvalRef, requestContext, signal) {
         const verified = verifiedCollectionPlan(plan);
-        if (verified.plan.operation === 'rename') {
+        if (projectionKind(verified.plan.operation)) {
           const prior = get('native-rename-intent:' + verified.plan.destination.id);
           const current = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
           if (prior?.planHash === verified.planHash && prior.approvalRef === approvalRef &&
@@ -1109,22 +1112,22 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           }
         }
         const saved = await apply(plan, approvalRef, requestContext, signal);
-        if (verified.plan.operation === 'rename' && nativeEnabled) {
+        if (projectionKind(verified.plan.operation) && nativeEnabled) {
           try {
             const intent = get('native-rename-intent:' + verified.plan.destination.id);
             if (!intent || intent.planHash !== verified.planHash || intent.approvalRef !== approvalRef) {
-              throw new Error('The approved Native rename intent is unavailable');
+              throw new Error('The approved Native collection change is unavailable');
             }
             const metadata = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
             if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
-              throw new Error('The approved collection rename result differs from its prepared snapshot');
+              throw new Error('The approved collection change differs from its prepared snapshot');
             }
             intent.status = 'applied';
             await saveNativeRename(intent);
             await reconcileNative([verified.plan.destination.id]);
             await projectNativeRename(intent, requestContext ?? context, signal);
           } catch (error) {
-            throw Object.assign(new Error('Collection rename is saved; Native projection requires reconciliation', { cause: error }),
+            throw Object.assign(new Error('Collection change is saved; Native projection requires reconciliation', { cause: error }),
               { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
           }
         }

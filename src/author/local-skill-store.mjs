@@ -276,18 +276,25 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
         }
         return writeTransaction(() => {
           const previous = registered.get(id)?.name ?? null;
-          const expected = plan.operation === 'rename' ? plan.directory[0] : null;
+          const refreshing = plan.operation === 'refresh-root';
+          const changing = refreshing || plan.operation === 'rename';
+          const expected = refreshing ? name : changing ? plan.directory[0] : null;
           if (previous !== expected) throw new Error('Collection changed after review');
-          if (plan.operation === 'rename' && authorIdentity(this.readCollectionMetadata(id, { limit: 10001 })) !== plan.expectedSnapshotHash) {
-            throw new Error('Collection snapshot changed after review');
-          }
           if (authorizeCollectionChange({ plan, planHash, approvalRef, previous }) !== true) {
             throw new Error('Host denied the collection plan');
+          }
+          if (changing) {
+            const snapshot = this.readCollectionMetadata(id, { limit: 10001 });
+            if (refreshing && snapshot.collection.description !== plan.destination.description) {
+              throw new Error('Root refresh must only change the guide');
+            }
+            if (refreshing && snapshot.collection.rootSkill === plan.destination.rootSkill) return snapshot.collection;
+            if (authorIdentity(snapshot) !== plan.expectedSnapshotHash) throw new Error('Collection snapshot changed after review');
           }
           if (db.prepare('SELECT 1 FROM fk_author_active WHERE collection_id=? AND name=?').get(id, name)) {
             throw new Error('The collection entry name is reserved; an active Skill already uses it');
           }
-          if (plan.operation === 'rename') rename.run(name, payload, id);
+          if (changing) rename.run(name, payload, id);
           else register.run(id, name, payload);
           return plan.destination;
         });

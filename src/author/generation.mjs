@@ -26,7 +26,7 @@ export function collectionGenerationFiles(snapshot) {
   }
   return result;
 }
-const generationOperation = plan => plan.operationKind === 'collection-rename'
+const generationOperation = plan => plan.operationKind !== undefined
   ? { operationKind: plan.operationKind, projectionId: plan.projectionId }
   : { publicationId: plan.publicationId };
 const ownerRecord = plan => ({ schemaVersion: 1, namespace: plan.namespace, collectionId: plan.collectionId,
@@ -34,16 +34,17 @@ const ownerRecord = plan => ({ schemaVersion: 1, namespace: plan.namespace, coll
   manifestHash: plan.manifestHash, files: plan.files });
 const completeRecord = plan => ({ collectionId: plan.collectionId, files: plan.files, manifestHash: plan.manifestHash,
   ownerHash: plan.ownerHash, namespace: plan.namespace, ...generationOperation(plan),
-  ...(plan.operationKind === 'collection-rename' ? { operationId: plan.operationId } : {}),
+  ...(plan.operationKind !== undefined ? { operationId: plan.operationId } : {}),
   generationId: plan.generationId, snapshotHash: plan.snapshotHash });
 
 /** Prepare every identity/path/hash before filesystem mutation. The caller durably stores this plan. */
 export function planCollectionGeneration(snapshot, hostOwnedRoot, { namespace, publicationId, operationId, generationId, snapshotHash,
   operationKind, projectionId }) {
-  const renameProjection = operationKind === 'collection-rename';
+  const projectionPrefix = operationKind === 'collection-rename' ? 'rename-' : operationKind === 'collection-root-refresh' ? 'root-' : null;
   if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(generationId) || !namespace || !operationId || !snapshotHash ||
-      renameProjection && (typeof projectionId !== 'string' || !/^rename-[a-f0-9]{32}$/.test(projectionId) || publicationId !== undefined) ||
-      !renameProjection && (operationKind !== undefined || !publicationId || projectionId !== undefined)) {
+      projectionPrefix && (typeof projectionId !== 'string' || !projectionId.startsWith(projectionPrefix) ||
+        !/^[a-f0-9]{32}$/.test(projectionId.slice(projectionPrefix.length)) || publicationId !== undefined) ||
+      !projectionPrefix && (operationKind !== undefined || !publicationId || projectionId !== undefined)) {
     throw new Error('Generation needs exact Host-owned operation scope and identity');
   }
   const root = realpathSync.native(hostOwnedRoot), bodies = collectionGenerationFiles(snapshot);

@@ -254,7 +254,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
       });
   }
   if (!workflowUi || typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function') {
-    tool('flowkit_apply_collection_plan', 'Apply a Host-selected reviewed collection creation or migration plan.',
+    tool('flowkit_apply_collection_plan', 'Apply a Host-selected reviewed collection change, including an approved entry guide refresh.',
       { collectionId: id, planRef: id, approvalRef: id }, async ({ collectionId, planRef, approvalRef }, ctx) => {
         if (typeof resolveCollectionPlan !== 'function') throw new Error('Host collection binding is unavailable');
         const plan = await resolveCollectionPlan({ namespace, collectionId, planRef, requestContext, signal: ctx.signal });

@@ -6,6 +6,10 @@ export type { AuthorHostOptions, WorkflowAuthorHost, AuthorRequestContext, Autho
 /** Build the exact Professional candidate to review before a trusted Host publishes it. */
 export function prepareProfessionalSkill(collection: AuthorProfessionalCollection, input: { id: string; name: string;
   version: string; description: string; body: string; resources?: Record<string, string> }): AuthorProfessionalSkill;
+export function planCollectionRootRefresh(snapshot: {
+  collection: AuthorProfessionalCollection & { description: string; rootSkill: string }; skills: readonly unknown[];
+}): { operation: 'refresh-root'; sourceId: string; expectedSnapshotHash: string;
+  destination: AuthorProfessionalCollection & { description: string; rootSkill: string } };
 
 export interface ApprovedWorkflowTarget { collectionId: string; skillId: string; candidateHash: string; skillDirectory: string; executionRef: string }
 export interface ApprovedWorkflowScope {

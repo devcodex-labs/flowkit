@@ -22,7 +22,7 @@ import { prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
 import { bindProfessionalNeeds } from '../../src/author/workflow-professional-bindings.mjs';
 import { prepareProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
-import { planCollectionRename, planNewCollection } from '../../src/author/collections.mjs';
+import { planCollectionRename, planCollectionRootRefresh, planNewCollection } from '../../src/author/collections.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
@@ -2867,6 +2867,101 @@ export default defineWorkflow({ id: 'review', name: 'Review', version: '1.0.0', 
   assert.equal(JSON.parse(denied.content[0].text).error.code, 'FKA_DEPENDENCY_UNAVAILABLE');
   assert.equal((await independent.runAgentTask(independentTask)).status, 'failed');
   assert.deepEqual(dispatched, ['review-first', 'review-second']);
+});
+
+test('approved guide refresh changes the same two collections and recovers a pending native observation', async t => {
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'data');
+  await mkdir(workspace);
+  const nativeDir = path.join(workspace, '.agents', 'skills');
+  const config = { listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports'), codexSkillsWorkspace: workspace };
+  const credential = 'fixture-controlled-guide-refresh';
+  const branch = planNewCollection({ name: 'project-two' }, [], () => null);
+  const plans = new Map([['register-second', branch]]);
+  const publications = new Map();
+  let service, client, hiddenRoot;
+  async function stop() {
+    await client?.close(); client = undefined;
+    if (service) assert.equal((await service.close()).closed, true);
+    service = undefined;
+  }
+  t.after(stop);
+  async function connect() {
+    service = await startLocalMcp(config, { credential, modelBinding: monthlyTimesheetModel(), collectionIds: [branch.destination.id],
+      resolveCollectionPlan: ({ planRef }) => plans.get(planRef),
+      authorizeCollectionPlan: ({ plan, approvalRef }) => approvalRef === 'approve-' + plan.destination.id,
+      resolveProfessionalPublication: ({ publicationRef }) => publications.get(publicationRef),
+      verifyProfessionalPublication: ({ publicationId, candidateHash, approvalRef }) =>
+        publications.get(publicationId)?.candidate.hash === candidateHash && approvalRef === 'skill-approval',
+      async readNativeSkillCatalog() {
+        const skills = [];
+        for (const entry of await readdir(nativeDir)) {
+          const directory = path.join(nativeDir, entry, 'skills');
+          for (const name of await readdir(directory)) {
+            if (name !== hiddenRoot) skills.push({ name, description: name,
+              path: path.join(directory, name, 'SKILL.md'), scope: 'repo', enabled: true });
+          }
+        }
+        return { skills };
+      }
+    });
+    client = new Client({ name: 'approved-guide-refresh', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function call(name, args, rejected = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(Boolean(result.isError), rejected, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  const apply = (collectionId, planRef, approvalRef = 'approve-' + collectionId, rejected) =>
+    call('flowkit_apply_collection_plan', { collectionId, planRef, approvalRef }, rejected);
+  await connect();
+  const ids = [service.collectionId, branch.destination.id];
+  await apply(ids[1], 'register-second');
+  const statePath = path.join(dataDir, 'author.sqlite');
+  const database = new DatabaseSync(statePath);
+  try {
+    for (const id of ids) {
+      const collection = JSON.parse(database.prepare('SELECT payload FROM fk_author_collections WHERE collection_id=?').get(id).payload);
+      collection.rootSkill += '\nPrior guide fixture.\n';
+      database.prepare('UPDATE fk_author_collections SET payload=? WHERE collection_id=?').run(JSON.stringify(collection), id);
+    }
+  } finally { database.close(); }
+
+  const oldRoots = [], skills = [];
+  const rootPath = ({ id, name }) => path.join(nativeDir, 'flowkit-' + artifactDigest(id).slice(7, 27), 'skills', name, 'SKILL.md');
+  const store = openLocalSkillStore(statePath, () => false, undefined, { namespace: 'flowkit-local' });
+  try {
+    for (const id of ids) {
+      const { collection } = store.readCollectionMetadata(id);
+      const candidate = prepareProfessionalSkill(collection, { id: 'review', name: 'review', description: 'Review a record',
+        version: '1.0.0', body: 'Stable approved business bytes' });
+      publications.set(id, { publicationId: id, previousHash: null, reviewRef: 'skill-review', approvalRef: 'skill-approval', candidate });
+      assert.equal((await call('flowkit_publish_professional_skill', { collectionId: id, publicationRef: id })).discovery, 'active');
+      const oldRoot = await realpath(rootPath(collection));
+      assert.match(await readFile(oldRoot, 'utf8'), /Prior guide fixture/);
+      oldRoots.push(oldRoot); skills.push(candidate);
+      plans.set(id, planCollectionRootRefresh(store.readCollectionMetadata(id, { limit: 10001 })));
+    }
+  } finally { store.close(); }
+  await apply(ids[1], ids[1], 'wrong-approval', true);
+  assert.match(await readFile(rootPath(plans.get(ids[1]).destination), 'utf8'), /Prior guide fixture/);
+  hiddenRoot = plans.get(ids[0]).destination.name;
+  const pending = await apply(ids[0], ids[0], undefined, true);
+  assert.equal(pending.error.code, 'FKA_DISCOVERY_PENDING');
+  await stop(); hiddenRoot = undefined; await connect();
+  for (const id of ids) assert.deepEqual(await apply(id, id), plans.get(id).destination);
+  const resources = (await client.listResources()).resources;
+  for (const [index, id] of ids.entries()) {
+    const current = plans.get(id).destination;
+    assert.equal(await readFile(rootPath(current), 'utf8'), current.rootSkill);
+    assert.match(await readFile(oldRoots[index], 'utf8'), /Prior guide fixture/);
+    const rootResource = resources.find(item => item.name === current.name);
+    assert.equal((await client.readResource({ uri: rootResource.uri })).contents[0].text, current.rootSkill);
+  }
+  assert.deepEqual((await approvedResources(client)).filter(item => item.skillId === 'review').map(item => item.candidateHash).sort(),
+    skills.map(skill => skill.hash).sort());
 });
 
 test('one native workspace projects two approved collections by identity and withdraws only revoked mappings', async t => {
