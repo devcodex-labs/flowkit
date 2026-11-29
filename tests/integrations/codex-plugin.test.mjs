@@ -1080,9 +1080,17 @@ for (const scope of ['model', 'turn']) {
         const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
         const record = JSON.parse(db.prepare('SELECT value FROM local_mcp WHERE key=?').get(key).value);
         record.attempt = { id: record.attempt.id, status: 'running', deadlineMs: Date.now() - 1 };
-        // Simulate the original unscoped journal row left by an older single-collection service.
+        // Simulate a complete historical unscoped operation, including its
+        // already persisted section receipts. Moving only the parent row
+        // would manufacture a missing checkpoint and cause a duplicate call.
+        const legacy = 'design:' + artifactDigest(input.requestId).slice(7);
+        db.exec('BEGIN IMMEDIATE');
+        const moved = db.prepare('UPDATE local_mcp SET key=?||substr(key,?) WHERE substr(key,1,?)=?')
+          .run(legacy, key.length + 1, key.length + 1, key + ':');
+        assert.ok(moved.changes > 0, 'The completed section receipt must be retained');
         db.prepare('UPDATE local_mcp SET key=?,value=? WHERE key=?')
-          .run('design:' + artifactDigest(input.requestId).slice(7), JSON.stringify(record), key);
+          .run(legacy, JSON.stringify(record), key);
+        db.exec('COMMIT');
       } finally { db.close(); }
     }
     await connect();
