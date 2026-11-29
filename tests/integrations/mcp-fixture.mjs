@@ -12,14 +12,16 @@ import { runApprovedCollectionWorkflow } from '../../src/author/approved-run.mjs
 import { stageCollectionForDiscovery } from '../../src/author/collection-layout.mjs';
 import { isControlSignal } from '../../src/index.mjs';
 
-export async function fixtureOptions(file, collectionId = 'test-collection', namespace = 'test-project') {
+export async function fixtureOptions(file, collectionId = 'test-collection', namespace = 'test-project', additionalCollections = []) {
   let authorized = true;
   const approved = new Map(), calls = [], controls = { barrier: null, intentGap: null, reviewFindings: [], recordWrite: null, authorize: null };
-  const requestContext = { namespace, principalId: 'fixture-user', sessionId: 'fixture-session', workspaceId: path.dirname(file), authorizedCollections: [collectionId], authorizationSnapshotRef: 'fixture-permissions-v1' };
+  const collections = [{ id: collectionId, name: 'fixture-flows' }, ...additionalCollections];
+  const collectionIds = collections.map(item => item.id);
+  const requestContext = { namespace, principalId: 'fixture-user', sessionId: 'fixture-session', workspaceId: path.dirname(file), authorizedCollections: collectionIds, authorizationSnapshotRef: 'fixture-permissions-v1' };
   const hostProfile = { id:'fixture-host',digest:artifactDigest('fixture host profile') };
   const sourceText = `import {defineWorkflow,action,terminal} from '@devcodex-labs/flowkit/dsl';
 export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[action('work',{name:'Work',action:'inspect',next:'done'}),terminal('done',{name:'Done',status:'succeeded'})]});`;
-  const authorHost = await createWorkflowAuthorHost({ namespace, storageFile: file, collectionIds: [collectionId], hostProfile,
+  const authorHost = await createWorkflowAuthorHost({ namespace, storageFile: file, collectionIds, hostProfile,
     capacity: { maxPhysicalExecutions: 4, maxDrafts: 256, maxDraftBytes: 8388608, maxRetainedDraftBytes: 67108864, maxReceiptBytes: 67108864, maxTurnsPerDraft: 256 },
     execution: { tool: () => controls.recordWrite(), async request(input) {
       calls.push(input);
@@ -48,11 +50,13 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[acti
       async verifyApproval({ approvalRef, candidateHash }) { return { approved: approved.get(approvalRef) === candidateHash, subjectId: 'fixture-user', approvalId: approvalRef }; }
     } });
   const store = openLocalSkillStore(file, ({ approvalRef }) => approvalRef === 'fixture-approved', () => true);
-  if (!store.readCollection(collectionId)) {
-    const plan = planNewCollection({ name: 'fixture-flows', source: { id: collectionId }, preserveId: true }, [], () => null);
+  for (const { id, name } of collections) {
+    if (store.readCollection(id)) continue;
+    const plan = planNewCollection({ name, source: { id }, preserveId: true }, [], () => null);
     store.applyCollectionPlan(plan, 'fixture-approved');
     const candidate = prepareProfessionalSkill(plan.destination, { id: 'review', name: 'fixture-review', version: '1.0.0',
-      description: 'Review a synthetic workflow', body: '# Review test output', resources: { 'references/check.md': 'Inspect the terminal.' } });
+      description: 'Review a synthetic workflow', body: id === collectionId ? '# Review test output' : '# Review other collection output',
+      resources: { 'references/check.md': 'Inspect the terminal.' } });
     await publishProfessionalSkill(candidate, { reviewRef: 'fixture-review', approvalRef: 'fixture-approved', previousHash: null }, store);
   }
   const bindings = {

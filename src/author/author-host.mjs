@@ -888,7 +888,7 @@ export async function createWorkflowAuthorHost(supplied) {
       const collectionIds = requestContext === undefined ? [...options.collectionIds] :
         options.collectionIds.filter(id => requestContext?.namespace === options.namespace &&
           Array.isArray(requestContext.authorizedCollections) && requestContext.authorizedCollections.includes(id));
-      return { namespace: options.namespace, collectionIds, authorHost: publicHost,
+      return { namespace: options.namespace, collectionIds, defaultCollectionId: bindings.defaultCollectionId, authorHost: publicHost,
         requestContext, store, resolveAuthoringInput: bindings.resolveAuthoringInput ?? options.resolveAuthoringInput,
         resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, limits: bindings.limits,
         queueAuthoringTurn(input, context, admissionSignal) {

@@ -14,7 +14,7 @@ const responseLimitCode = 'FKA_RESPONSE_LIMIT';
 const minimumErrorText = JSON.stringify({ error: { code: responseLimitCode } });
 
 /** Bind one MCP connection to one authenticated Host scope and the existing Author services. */
-export function createFlowkitMcpServer({ namespace, collectionIds, store, authorHost, requestContext, authorize,
+export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollectionId, store, authorHost, requestContext, authorize,
   resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, runWorkflow, workflowUi, queueAuthoringTurn, limits = {} },
   transportSignal = undefined, trackOperation = operation => operation) {
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
@@ -33,6 +33,14 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
   }
   if (maxResponseBytes < Buffer.byteLength(minimumErrorText)) throw new TypeError('MCP response budget must fit an error code');
   const allowed = new Set(collectionIds);
+  if (defaultCollectionId !== undefined && (typeof defaultCollectionId !== 'string' || !defaultCollectionId.trim())) {
+    throw new TypeError('The Host default collection must be a logical collection ID');
+  }
+  // A revoked configured default must not silently redirect an operation to
+  // a different project. When no default is configured, a sole grant is unambiguous.
+  const implicitCollection = defaultCollectionId === undefined
+    ? (allowed.size === 1 ? allowed.values().next().value : undefined)
+    : (allowed.has(defaultCollectionId) ? defaultCollectionId : undefined);
   const server = new McpServer({ name: 'flowkit', version: '1.0.0' }, workflowUi ? {
     instructions: 'Use flowkit_start_workflow to create a draft, then flowkit_prepare_workflow with a turn to clarify or compile. ' +
       'When preparation returns a running draft, use flowkit_get_workflow_draft with its ID to get the result. ' +
@@ -115,12 +123,13 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
 
   const accessDenied = new Error('FlowKit access denied for this collection');
   function tool(name, description, schema, invoke, readOnlyHint = false, readAfterAuthorization) {
-    const inputSchema = z.object(workflowUi ? { ...schema, collectionId: id.optional() } : schema).strict();
+    const implicit = name === 'flowkit_apply_collection_plan' ? undefined : implicitCollection;
+    const inputSchema = z.object(implicit !== undefined ? { ...schema, collectionId: id.optional() } : schema).strict();
     server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint } },
       trackOperation(async (args, request) => {
         const requestSignal = request.mcpReq.signal;
         const ctx = { ...request, signal: transportSignal ? AbortSignal.any([requestSignal, transportSignal]) : requestSignal };
-        const input = workflowUi ? { ...args, collectionId: args.collectionId ?? workflowUi.defaultCollectionId } : args;
+        const input = { ...args, collectionId: args.collectionId ?? implicit };
         const allowed = () => access(name, input.collectionId, ctx).then(() => true, () => false);
         if (!await allowed()) return toolError(accessDenied);
         let outcome;
@@ -152,7 +161,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
 
   if (workflowUi?.matchCapability) tool('flowkit_match_capability', 'Find an authorized FlowKit capability for a goal. Discovery does not execute a workflow.',
     { collectionId: id, goal: z.string().trim().min(1).max(65536) },
-    ({ goal }, ctx) => workflowUi.matchCapability({ goal }, requestContext, ctx.signal), true);
+    ({ collectionId, goal }, ctx) => workflowUi.matchCapability({ collectionId, goal }, requestContext, ctx.signal), true);
   tool('flowkit_start_workflow', 'Start a workflow draft using known collection choices.', {
     collectionId: id, requestId: id, operation: z.enum(['create', 'update', 'import']), goal: z.string().min(1).max(maxBytes),
     targetRef: z.union([z.object({ collectionId: id, skillId: id, baseArtifactHash: hash, baseVersion: id }).strict(),
@@ -263,7 +272,10 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     tool('flowkit_export_workflow', 'Export the three public files for an exact confirmed candidate, or renew download links using its export receipt.',
       { collectionId: id, draftId: id, candidateHash: hash, exportReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         ...(workflowUi.relayout ? { layoutRevision: hash.optional() } : {}) },
-      (input, ctx) => workflowUi.export(input, requestContext, ctx.signal));
+      async (input, ctx) => {
+        await exactDraft(input.collectionId, input.draftId, ctx.signal);
+        return workflowUi.export(input, requestContext, ctx.signal);
+      });
     tool('flowkit_add_workflow', 'Add a verified workflow candidate to the authorized collection, or retry discovery using the exact original add request. Independent plugin installation belongs to the Host.',
       { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
   }

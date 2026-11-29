@@ -828,7 +828,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         }
       }
     });
-    const binding = authorHost.createMcpOptions(context, { resolveAuthoringInput: dependencies.resolveAuthoringInput });
+    const binding = authorHost.createMcpOptions(context, { defaultCollectionId: collectionId, resolveAuthoringInput: dependencies.resolveAuthoringInput });
     if (!binding.store.readCollectionMetadata(collectionId)) {
       try { await binding.applyCollectionPlan(collectionPlan, bootstrap, context); }
       catch (error) { if (!binding.store.readCollectionMetadata(collectionId)) throw error; }
@@ -1158,7 +1158,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     });
     const mcp = createFlowkitHttpHandler(req => exact(req.headers.authorization, 'Bearer ' + credential) ?
       { ...binding, ...(runWorkflow ? { runWorkflow } : {}),
-        workflowUi: { defaultCollectionId: collectionId, review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
+        workflowUi: { review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
         ...(localGraph ? { matchCapability: ({ goal }, _context, signal) => {
           const shared = signal ? AbortSignal.any([signal, layoutAbort.signal]) : layoutAbort.signal;
