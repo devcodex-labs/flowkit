@@ -26,6 +26,14 @@ const requiredId = (value, label) => {
   if (typeof value !== 'string' || !value.trim() || value.length > 256) throw new TypeError(`${label} is required`);
   return value;
 };
+// Idempotency follows the authenticated operation owner, not its connection or
+// the current authorization snapshot. Current authorization is still checked
+// for every action, including replay.
+const operationScope = (context, collectionId) => ({ namespace: context.namespace,
+  collectionId: requiredId(collectionId, 'collectionId'), principalId: requiredId(context.principalId, 'principalId'),
+  workspaceId: requiredId(context.workspaceId, 'workspaceId') });
+const matchesFingerprint = (stored, current, exactLegacy) => stored === current || stored === exactLegacy;
+
 // Multiple connections in this process share observed physical ownership, never a TTL takeover.
 const physicalExecutions = new Map();
 const NO_CHANGE = Symbol('no-change');
@@ -263,7 +271,12 @@ export async function createWorkflowAuthorHost(supplied) {
     async start(input, currentRequestContext, signal) {
       await authorize('start', input.collectionId, currentRequestContext, signal, { operation: input.operation ?? 'create', targetRef: input.targetRef, target: input.target });
       requiredId(input.requestId, 'requestId');
-      let fingerprint = hash({ ...input, currentRequestContext });
+      const scope = operationScope(currentRequestContext, input.collectionId);
+      let fingerprint = hash({ ...input, operationScope: scope });
+      // An older receipt may only be replayed with its provably identical
+      // original connection-bound material. Never create another operation
+      // because a legacy receipt cannot be proven equivalent.
+      let legacyFingerprint = hash({ ...input, currentRequestContext });
       let imported;
       if (input.operation === 'import') {
         const source = await options.resolveImportSource?.(input.importSource, { requestContext: currentRequestContext, signal });
@@ -272,16 +285,19 @@ export async function createWorkflowAuthorHost(supplied) {
           skillId: input.importSource.mode === 'migration' ? source.candidate.manifest.skillId :
             input.targetRef?.skillId ?? input.target?.skillId ?? randomUUID(), sourceRef: source.sourceRef, issuer: source.issuer },
         { verifyImport: binding => options.authorization.verifyImport?.({ ...binding, requestContext: currentRequestContext, signal }) });
-        fingerprint = hash({ ...input, currentRequestContext, sourceHash: source.candidate.hash, issuer: source.issuer });
+        fingerprint = hash({ ...input, operationScope: scope, sourceHash: source.candidate.hash, issuer: source.issuer });
+        legacyFingerprint = hash({ ...input, currentRequestContext, sourceHash: source.candidate.hash, issuer: source.issuer });
       }
       // Authorization/import can suspend while close freezes admission.
       assertAdmission('start', signal);
-      return store.authorTransaction(state => {
-        const replay = state.findStartRequest(input.requestId);
+      let replayId;
+      const created = store.authorTransaction(state => {
+        const replay = state.findStartRequest(scope, input.requestId);
         if (replay) {
           if (replay.bodyPurged) throw authorError('author-expired', 'Start requestId is expired; it cannot create a new operation');
-          if (replay.startFingerprint !== fingerprint) throw authorError('author-conflict', 'Start requestId has different material');
-          return view(replay, state);
+          if (!matchesFingerprint(replay.startFingerprint, fingerprint, legacyFingerprint)) throw authorError('author-conflict', 'Start requestId has different material or an unverified legacy connection identity');
+          replayId = replay.id;
+          return null;
         }
         if (state.activeDraftCount() >= capacity.maxDrafts) throw authorError('author-capacity', 'Active draft capacity reached; finish or discard an active draft');
         const collection = store.readCollectionMetadata(input.collectionId, { limit: 1 })?.collection;
@@ -325,6 +341,8 @@ export async function createWorkflowAuthorHost(supplied) {
         checkRetention(state.usage());
         return view(draft, state);
       });
+      if (replayId !== undefined) return host.readDraft({ draftId: replayId }, currentRequestContext, signal);
+      return created;
     },
     async readDraft(input, currentRequestContext, signal) {
       const draft = read(input.draftId);
@@ -364,8 +382,11 @@ export async function createWorkflowAuthorHost(supplied) {
         ...(input.confirmedConstraintIds ? { confirmedConstraintIds: input.confirmedConstraintIds } : {}),
         safetyPolicies: input.safetyPolicies ?? [] });
       const priorTurn = input.kind === 'retry' ? store.authorTransaction(state => state.readTurn(input.draftId, input.turnId)) : null;
-      const fingerprint = hash({ request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring', currentRequestContext,
-        operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity });
+      const turnMaterial = { request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring',
+        operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity };
+      const fingerprint = hash({ ...turnMaterial, operationScope: operationScope(currentRequestContext, initial.collectionId) });
+      const legacyFingerprint = hash({ ...turnMaterial, currentRequestContext });
+      const matchesTurn = stored => matchesFingerprint(stored, fingerprint, legacyFingerprint);
       let turn, replay, retryExpired;
       store.authorTransaction(state => {
         beforeAdmission?.throwIfAborted();
@@ -374,7 +395,7 @@ export async function createWorkflowAuthorHost(supplied) {
         turn = state.readTurn(draft.id, input.turnId);
         if (turn) {
           if (turn.status === 'expired') throw authorError('author-expired', 'Turn ID is expired and cannot be replayed as a new execution');
-          if (turn.fingerprint !== fingerprint) throw authorError('author-conflict', 'Turn ID has different bound material');
+          if (!matchesTurn(turn.fingerprint)) throw authorError('author-conflict', 'Turn ID has different bound material or an unverified legacy connection identity');
           if (input.kind !== 'retry' || turn.consumedRetryRefs && Object.hasOwn(turn.consumedRetryRefs, input.retryRef)) { replay = turn.result ?? view(draft, state); return; }
           assertUncommittedTurn(draft, turn);
           if (!input.retryRef || turn.retryRef !== input.retryRef || turn.retryStateVersion !== draft.stateVersion ||
@@ -418,13 +439,13 @@ export async function createWorkflowAuthorHost(supplied) {
           draft.pendingInputs ??= {};
           if (Object.keys(draft.pendingInputs).length >= 4 && !Object.hasOwn(draft.pendingInputs, input.turnId)) throw authorError('author-capacity', 'Pending input capacity reached');
           const old = Object.hasOwn(draft.pendingInputs, input.turnId) ? draft.pendingInputs[input.turnId] : null;
-          if (old && old.fingerprint !== fingerprint) throw authorError('author-conflict', 'Pending turn has different material');
+          if (old && !matchesTurn(old.fingerprint)) throw authorError('author-conflict', 'Pending turn has different material');
           Object.defineProperty(draft.pendingInputs, input.turnId, { value: { fingerprint, request, choices: input.choices ?? {}, target: input.target ?? null }, enumerable: true, writable: true, configurable: true });
           draft.pendingTurnIds = Object.keys(draft.pendingInputs);
           write(state, draft, draft.stateVersion);
           replay = { ...view(draft, state), outcome: 'blocked-by-inflight' }; return;
         }
-        if (draft.pendingInputs && Object.hasOwn(draft.pendingInputs, input.turnId) && draft.pendingInputs[input.turnId].fingerprint !== fingerprint) throw authorError('author-conflict', 'Pending input changed');
+        if (draft.pendingInputs && Object.hasOwn(draft.pendingInputs, input.turnId) && !matchesTurn(draft.pendingInputs[input.turnId].fingerprint)) throw authorError('author-conflict', 'Pending input changed');
         if (draft.pendingInputs) { delete draft.pendingInputs[input.turnId]; draft.pendingTurnIds = Object.keys(draft.pendingInputs); }
         if (state.pendingCandidateCount() >= capacity.maxPendingCandidates && !countsPendingCandidate(draft)) {
           throw authorError('author-capacity', 'Pending candidate capacity reached');
@@ -492,7 +513,10 @@ export async function createWorkflowAuthorHost(supplied) {
         write(state, draft, draft.stateVersion);
       });
       if (retryExpired) throw authorError('author-settlement', 'Retry requires its unconsumed, current no-effect settlement and remaining budget');
-      if (replay) return replay;
+      if (replay) {
+        await authorize('read', initial.collectionId, currentRequestContext, beforeAdmission, { draftId: initial.id });
+        return replay;
+      }
       const controller = new AbortController();
       // Keep an awaited SDK turn alive even when a Host returns only a pending Promise.
       const deadlineController = new AbortController();
@@ -858,7 +882,13 @@ export async function createWorkflowAuthorHost(supplied) {
     },
     createMcpOptions(currentRequestContext, bindings = {}) {
       const requestContext = currentRequestContext && authorInput(currentRequestContext, policy.maxBytes);
-      return { namespace: options.namespace, collectionIds: [...options.collectionIds], authorHost: publicHost,
+      // Connection discovery must not enumerate collections from another
+      // connection's broader grants. The unbound internal SDK view retains
+      // the service inventory; each bound request still rechecks authorization.
+      const collectionIds = requestContext === undefined ? [...options.collectionIds] :
+        options.collectionIds.filter(id => requestContext?.namespace === options.namespace &&
+          Array.isArray(requestContext.authorizedCollections) && requestContext.authorizedCollections.includes(id));
+      return { namespace: options.namespace, collectionIds, authorHost: publicHost,
         requestContext, store, resolveAuthoringInput: bindings.resolveAuthoringInput ?? options.resolveAuthoringInput,
         resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, limits: bindings.limits,
         queueAuthoringTurn(input, context, admissionSignal) {

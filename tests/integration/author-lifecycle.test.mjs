@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createWorkflowAuthorHost } from '../../dist/host.mjs';
 import { fixture, context, intent } from './author-host-fixture.mjs';
+import { authorIdentity } from '../../src/author/host-target.mjs';
 
 async function setup(t, overrides = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'flowkit-author-life-'));
@@ -451,4 +452,79 @@ test('an abandoned draft frees active admission but its real outstanding turn st
     assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
     assert.equal((await latest(f, draft)).status, 'abandoned');
   } finally { release.resolve(); await running; }
+});
+
+
+// Real SQLite and AuthorHost connections with a controlled execution port.
+// The fixture does not claim real native Host or model quality verification.
+test('Author start and turn replay survive a new connection but never cross stable operation scopes', async t => {
+  const f = await setup(t, { collectionIds: ['team', 'other'] });
+  let deniedRead = false;
+  const check = async ({ requestContext, ownerScope, action }) =>
+    !(deniedRead && action === 'read') && (!ownerScope ||
+      ownerScope.principalId === requestContext.principalId && ownerScope.workspaceId === requestContext.workspaceId);
+  f.options.authorization.authorize = check;
+  const input = { collectionId: 'team', requestId: 'shared-request', goal: 'Inspect',
+    target: { name: 'inspect', description: 'Inspect', version: '1.0.0' } };
+  const draft = await f.host.start(input, context);
+  const turn = { draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'same-turn', input: 'Inspect' };
+  const ready = await f.host.advanceTurn(turn, context);
+  assert.equal(ready.status, 'candidate-ready');
+  const second = await fixture(f.file, { collectionIds: ['team', 'other'] });
+  f.hosts.push(second.host);
+  second.options.authorization.authorize = check;
+  const refreshed = { ...context, sessionId: 'new-connection', authorizationSnapshotRef: 'permissions-v2',
+    authorizedCollections: ['other', 'team'] };
+  assert.equal((await second.host.start(input, refreshed)).id, draft.id);
+  assert.deepEqual(await second.host.advanceTurn(turn, refreshed), ready);
+  assert.equal(second.calls.length, 0);
+  await assert.rejects(second.host.start({ ...input, goal: 'Different' }, refreshed), /different material/);
+  await assert.rejects(second.host.advanceTurn({ ...turn, input: 'Different' }, refreshed), /different bound material/);
+  const peer = { ...refreshed, principalId: 'peer' };
+  const otherWorkspace = { ...refreshed, workspaceId: 'other-project' };
+  const independentlyCreated = await Promise.all([
+    second.host.start(input, peer), second.host.start(input, otherWorkspace),
+    second.host.start({ ...input, collectionId: 'other' }, refreshed)
+  ]);
+  assert.equal(new Set([draft.id, ...independentlyCreated.map(item => item.id)]).size, 4);
+  assert.equal((await second.host.start(input, peer)).id, independentlyCreated[0].id);
+  assert.equal((await second.host.start(input, otherWorkspace)).id, independentlyCreated[1].id);
+  assert.equal((await second.host.start({ ...input, collectionId: 'other' }, refreshed)).id, independentlyCreated[2].id);
+  await assert.rejects(second.host.readDraft({ draftId: draft.id }, peer), /denied/);
+  await assert.rejects(second.host.advanceTurn(turn, peer), /denied/);
+  await assert.rejects(second.host.start(input, { ...refreshed, authorizedCollections: ['other'] }), /authorize/);
+  deniedRead = true;
+  await assert.rejects(second.host.start(input, refreshed), /denied/);
+  await assert.rejects(second.host.advanceTurn(turn, refreshed), /denied/);
+  deniedRead = false;
+  assert.deepEqual(second.host.createMcpOptions(context).collectionIds, ['team']);
+  assert.deepEqual(second.host.createMcpOptions(refreshed).collectionIds, ['team', 'other']);
+  assert.deepEqual(second.host.createMcpOptions({ ...context, authorizedCollections: ['unknown'] }).collectionIds, []);
+  assert.equal(database(f.file, db => db.prepare('SELECT count(*) AS total FROM fk_author_drafts').get().total), 4);
+  assert.equal(database(f.file, db => db.prepare('SELECT count(*) AS total FROM fk_author_turns').get().total), 1);
+  assert.equal(second.calls.length, 0);
+  assert.equal((await f.host.close()).closed, true);
+  assert.equal((await second.host.close()).closed, true);
+  const reopened = await fixture(f.file, { collectionIds: ['team', 'other'] }); f.hosts.push(reopened.host);
+  assert.equal((await reopened.host.start(input, refreshed)).id, draft.id);
+  assert.deepEqual(await reopened.host.advanceTurn(turn, refreshed), ready);
+  assert.equal(reopened.calls.length, 0);
+});
+
+test('a legacy connection-bound start receipt fails closed on an unprovable replay and remains scoped', async t => {
+  const f = await setup(t);
+  const input = { collectionId: 'team', requestId: 'legacy-start', goal: 'Inspect' };
+  const draft = await f.host.start(input, context);
+  database(f.file, db => {
+    const row = db.prepare('SELECT payload FROM fk_author_drafts WHERE draft_id=?').get(draft.id);
+    const value = JSON.parse(row.payload);
+    value.startFingerprint = authorIdentity({ ...input, currentRequestContext: context });
+    db.prepare('UPDATE fk_author_drafts SET payload=? WHERE draft_id=?').run(JSON.stringify(value), draft.id);
+  });
+  assert.equal((await f.host.start(input, context)).id, draft.id);
+  await assert.rejects(f.host.start(input, { ...context, sessionId: 'new-session' }), /unverified legacy/);
+  assert.equal(database(f.file, db => db.prepare('SELECT count(*) AS total FROM fk_author_drafts').get().total), 1);
+  const peer = await f.host.start(input, { ...context, principalId: 'another-user' });
+  assert.notEqual(peer.id, draft.id);
+  assert.equal((await f.host.start(input, context)).id, draft.id);
 });

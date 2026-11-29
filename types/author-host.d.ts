@@ -1,6 +1,8 @@
 import type { AgentExecutionResult, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
 
+/** Host-authenticated request grants. Namespace, principal and workspace are stable operation identity;
+ * session and authorization snapshot identify the current connection/grants, not a new operation. */
 export interface AuthorRequestContext {
   namespace: string; principalId: string; sessionId: string; workspaceId: string; authorizedCollections: string[];
   authorizationSnapshotRef: string;

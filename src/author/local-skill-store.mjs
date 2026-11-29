@@ -89,7 +89,11 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
         ) STRICT;
         CREATE INDEX IF NOT EXISTS fk_author_draft_status ON fk_author_drafts(status);
         CREATE INDEX IF NOT EXISTS fk_author_turn_status ON fk_author_turns(status);`);
-        db.exec("CREATE INDEX IF NOT EXISTS fk_author_start_request ON fk_author_drafts(json_extract(payload,'$.startRequestId'))");
+        db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS fk_author_start_request_scope ON fk_author_drafts(
+          json_extract(payload,'$.namespace'), json_extract(payload,'$.collectionId'),
+          json_extract(payload,'$.ownerScope.principalId'), json_extract(payload,'$.ownerScope.workspaceId'),
+          json_extract(payload,'$.startRequestId'));
+          DROP INDEX IF EXISTS fk_author_start_request;`);
         db.exec(FORMAL_SCHEMA);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -160,7 +164,13 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
               // Never truncate physical ownership by the active draft quota or a listing limit.
               physicalUsage: draftId => db.prepare(`SELECT count(*) AS total,coalesce(sum(draft_id=?),0) AS own
                 FROM fk_author_turns WHERE json_extract(payload,'$.physicalOutstanding')=1`).get(draftId),
-              findStartRequest: requestId => { const row = db.prepare("SELECT payload FROM fk_author_drafts WHERE json_extract(payload,'$.startRequestId')=? LIMIT 1").get(requestId); return row ? JSON.parse(row.payload) : null; },
+              findStartRequest: (scope, requestId) => {
+                const row = db.prepare(`SELECT payload FROM fk_author_drafts WHERE json_extract(payload,'$.namespace')=?
+                  AND json_extract(payload,'$.collectionId')=? AND json_extract(payload,'$.ownerScope.principalId')=?
+                  AND json_extract(payload,'$.ownerScope.workspaceId')=? AND json_extract(payload,'$.startRequestId')=?`)
+                  .get(scope.namespace, scope.collectionId, scope.principalId, scope.workspaceId, requestId);
+                return row ? JSON.parse(row.payload) : null;
+              },
               findToolOperation: key => {
                 const row = db.prepare(`SELECT turns.draft_id,turns.turn_id,operations.value AS operation
                   FROM fk_author_turns AS turns,json_each(json_extract(turns.payload,'$.budget.toolOperations')) AS operations
