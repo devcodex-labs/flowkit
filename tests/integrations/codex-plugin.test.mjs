@@ -2764,6 +2764,27 @@ test('one native workspace projects two approved collections by identity and wit
   assert.equal((await approvedResources(client)).length, 4);
   await stop();
 
+  // Existing active links are not evidence that every immutable byte still
+  // matches the approved generation. A modified child is preserved, but
+  // its projection must be withdrawn before admitting a native service.
+  const ownedFile = path.join(secondTarget, 'skills', 'code-review', 'SKILL.md');
+  const approvedBody = await readFile(ownedFile, 'utf8');
+  const changedBody = approvedBody + '\nUNREVIEWED-MODIFICATION\n';
+  await writeFile(ownedFile, changedBody);
+  await assert.rejects(startLocalMcp(config, options), /Native projection requires reconciliation/);
+  assert.equal(await readFile(ownedFile, 'utf8'), changedBody);
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  assert.equal(await realpath(link(firstId)), firstTarget);
+  await assert.rejects(startLocalMcp(config, options), /modified or incomplete bytes/);
+  assert.equal(await readFile(ownedFile, 'utf8'), changedBody);
+  // An operator restores the exact approved bytes; replay restores the same
+  // generation and original saved operation rather than a new publication.
+  await writeFile(ownedFile, approvedBody);
+  await connect();
+  assert.equal(await realpath(link(secondId)), secondTarget);
+  assert.deepEqual(await tool('flowkit_add_workflow', additions[1].args), recovered);
+  await stop();
+
   // A reviewed rename must not leave the obsolete native root visible,
   // or rewrite an earlier approved generation in place.
   const renameStore = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => false, () => false, { namespace: 'flowkit-local' });

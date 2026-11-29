@@ -220,11 +220,28 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
         const candidate = current ?? previous;
         const suspended = suspendedKey(id);
         const eligible = receipt => authorized.has(id) && allowProjection(id, receipt);
-        if (candidate && !await eligible(candidate.receipt)) {
+        const withdraw = async () => {
           put(suspended, candidate.receipt);
           if (current) await unlink(active);
           if (previous) await unlink(backup);
+        };
+        if (candidate && !await eligible(candidate.receipt)) {
+          await withdraw();
           continue;
+        }
+        // Even an already active link or a crash-recovery backup must match
+        // the complete immutable generation, not just the receipt and root
+        // SKILL.md path. The Host reuses its existing generation verifier.
+        if (candidate && restore) {
+          try { await restore(id, candidate.receipt, signal); }
+          catch (cause) {
+            if (signal?.aborted) throw cause;
+            // The link ownership was proved above. Preserve the modified
+            // generation for reconciliation and do not admit native callers.
+            await withdraw();
+            throw Object.assign(new Error('Native projection requires reconciliation; retained its generation and withdrew the owned link', { cause }),
+              { code: 'FKA_DISCOVERY_PENDING' });
+          }
         }
         if (current) {
           if (previous) await unlink(backup);
