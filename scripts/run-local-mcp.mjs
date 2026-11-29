@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,7 @@ import { collectDesignSections, mergeDesignSections, packDesignScope, planDesign
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
 import { during } from '../src/runtime/tasks.mjs';
 import { planNewCollection } from '../src/author/collections.mjs';
+import { stageCollectionForDiscovery } from '../src/author/collection-layout.mjs';
 import { validateSkillName } from '../src/author/skill-document.mjs';
 import { authorIdentity, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from '../src/author/host-target.mjs';
 import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-artifact.mjs';
@@ -173,9 +174,6 @@ export async function startLocalMcp(config, dependencies = {}) {
       typeof id !== 'string' || !id.length || id.length > 256 || /\s|\0/.test(id))) {
     throw new TypeError('Host collectionIds must be logical collection IDs');
   }
-  if (config.codexSkillsWorkspace !== undefined && additionalCollectionIds.length) {
-    throw new Error('Multiple local collections currently require MCP discovery; native projection scope is not available');
-  }
   if (Boolean(dependencies.resolveCollectionPlan) !== Boolean(dependencies.authorizeCollectionPlan) ||
       dependencies.resolveCollectionPlan && (typeof dependencies.resolveCollectionPlan !== 'function' ||
       typeof dependencies.authorizeCollectionPlan !== 'function')) {
@@ -336,9 +334,47 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   try {
     const exportKey = get('export-key-v1') ?? insert('export-key-v1', newExportKey());
     const provider = config.authorProvider ?? 'codex';
-    const nativeSkills = config.codexSkillsWorkspace === undefined ? undefined : await createLocalCodexSkills({
-      workspace: config.codexSkillsWorkspace, root: path.join(dataDir, 'codex-skill-generations'),
-      collection: collectionPlan.destination, get, put, readCatalog: dependencies.readNativeSkillCatalog
+    // This receipt binds our existing link namespace to the previously
+    // authorized workspace, including when native discovery is later disabled.
+    const nativeEnabled = config.codexSkillsWorkspace !== undefined;
+    const priorNative = get('codex-native-binding');
+    const nativeWorkspace = nativeEnabled ? await realpath(config.codexSkillsWorkspace) : priorNative?.workspace;
+    if (priorNative && nativeWorkspace !== priorNative.workspace) {
+      throw new Error('Reconcile the original native workspace before changing its binding');
+    }
+    const knownNativeIds = [...new Set([...(priorNative?.collectionIds ?? []), ...collectionIds])];
+    const nativeRoot = path.join(dataDir, 'codex-skill-generations');
+    function nativePublication(id, receipt) {
+      const op = binding?.store.authorTransaction(state => state.findPublication(receipt?.operationId));
+      if (!op || op.collectionId !== id || op.namespace !== namespace || op.generationRemoved ||
+          op.generation?.generationId !== receipt.generationId || op.snapshotHash !== receipt.snapshotHash ||
+          op.generation?.discoveryRoot !== receipt.discoveryRoot || op.generation?.manifestHash !== receipt.manifestHash ||
+          op.plannedGeneration?.complete !== receipt.discoveryRoot || op.collectionSnapshot?.collection?.id !== id) return null;
+      return op;
+    }
+    const allowNativeProjection = (id, receipt) => nativeEnabled && granted(id) &&
+      !!nativePublication(id, receipt) &&
+      authorIdentity(binding.store.readCollectionMetadata(id, { limit: 10001 })) === receipt.snapshotHash;
+    const nativeAdapter = nativeWorkspace === undefined ? undefined : await createLocalCodexSkills({
+      workspace: nativeWorkspace, root: nativeRoot, collection: collectionPlan.destination,
+      collectionIds: nativeEnabled ? collectionIds : [], knownCollectionIds: knownNativeIds,
+      resolveCollection: id => binding?.store.readCollectionMetadata(id, { limit: 1 })?.collection,
+      resolveProjection: (id, receipt) => nativePublication(id, receipt)?.collectionSnapshot.collection,
+      allowProjection: allowNativeProjection, get, put, readCatalog: dependencies.readNativeSkillCatalog
+    });
+    if (nativeAdapter) put('codex-native-binding', { workspace: nativeWorkspace, collectionIds: knownNativeIds });
+    const nativeSkills = nativeEnabled ? nativeAdapter : undefined;
+    const reconcileNative = ids => nativeAdapter?.reconcile({
+      ...(ids ? { ids } : {}),
+      restore: async (id, receipt, signal) => {
+        const op = nativePublication(id, receipt);
+        if (!op || !allowNativeProjection(id, receipt)) throw new Error('Original native publication is no longer current');
+        // Reuse the original durable plan and exact approved snapshot; the
+        // existing generation materializer verifies every owned byte.
+        await stageCollectionForDiscovery(binding.store, id, nativeRoot, {
+          snapshot: binding.store.readCollection(id), plan: op.plannedGeneration, signal
+        });
+      }
     });
     if (!dependencies.modelBinding && provider === 'codex') modelWorkspace = await mkdtemp(path.join(tmpdir(), 'flowkit-local-model-'));
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
@@ -937,6 +973,23 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     if (!dependencies.resolveCollectionPlan && collectionIds.some(id => !registeredCollection(id))) {
       throw new Error('Host grants include an unregistered collection without an approved plan binding');
     }
+    // Withdraw only our exact owned links before admitting any HTTP caller.
+    // No approved version or immutable generation is deleted.
+    await reconcileNative();
+    if (nativeSkills && dependencies.resolveCollectionPlan) {
+      const apply = binding.applyCollectionPlan;
+      binding = { ...binding, async applyCollectionPlan(plan, approvalRef, requestContext, signal) {
+        const saved = await apply(plan, approvalRef, requestContext, signal);
+        if (plan.operation === 'rename') {
+          try { await reconcileNative([plan.destination.id]); }
+          catch (error) {
+            throw Object.assign(new Error('Collection rename is saved; native mapping requires reconciliation', { cause: error }),
+              { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+          }
+        }
+        return saved;
+      } };
+    }
 
     const readDraft = async (draftId, candidateHash, signal, requestContext = context, expectedCollectionId) => {
       const draft = await authorHost.readDraft({ draftId }, requestContext, signal);
@@ -1101,7 +1154,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     async function recoverSavedAdd(draft, operation, requestId, requestContext, signal) {
       let receipt = draft.savedReceipt;
       const original = receipt?.publicationId === operation.publicationId;
-      if (original && discoveryBinding && ['pending', 'not-required'].includes(receipt.discovery) && trustedDraft(draft)) {
+      const currentNative = nativeSkills && receipt?.discovery === 'active' &&
+        receipt.generation && authorIdentity(binding.store.readCollectionMetadata(draft.collectionId, { limit: 10001 })) === receipt.generation.snapshotHash;
+      if (original && discoveryBinding && (['pending', 'not-required'].includes(receipt.discovery) || currentNative) && trustedDraft(draft)) {
         // Publish replay already checks the exact fingerprint, current Host
         // authorization and frozen snapshot; never allocate a new publication.
         receipt = await authorHost.publish({ draftId: draft.id, candidateHash: draft.candidate.hash,

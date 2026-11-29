@@ -56,11 +56,15 @@ export async function discoverPublication({ store, options, draftId, publication
     if (!matches(mapping)) {
       let expected = op.mappingExpected;
       if (hash(mapping ?? null) !== hash(expected ?? null)) {
-        const predecessor = store.authorTransaction(state => state.findPublication(mapping?.operationId));
-        if (!predecessor || predecessor.collectionId !== draft.collectionId || predecessor.sequence >= op.sequence) {
-          supersede(); return;
+        const withdrawn = mapping == null && expected != null &&
+          await discovery.confirmWithdrawnMapping?.({ ...scope, expected }) === true;
+        if (!withdrawn) {
+          const predecessor = store.authorTransaction(state => state.findPublication(mapping?.operationId));
+          if (!predecessor || predecessor.collectionId !== draft.collectionId || predecessor.sequence >= op.sequence) {
+            supersede(); return;
+          }
         }
-        expected = mapping;
+        expected = mapping ?? null;
         writeOp(current => { current.mappingExpected = expected; });
       }
       if (stale()) { supersede(); return; }

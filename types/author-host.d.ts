@@ -80,6 +80,9 @@ export interface AuthorHostOptions {
       expected: AuthorDiscoveryMapping | null; next: AuthorDiscoveryMapping | null; operationId: string }): Promise<unknown>;
     observeMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
       mapping: AuthorDiscoveryMapping; files: string[] }): Promise<boolean>;
+    /** Only a trusted, exact withdrawal receipt may explain an empty mapping during a later CAS. */
+    confirmWithdrawnMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
+      expected: AuthorDiscoveryMapping }): Promise<boolean>;
     /** Host must keep new Run admission closed for this generation through cleanup. */
     readReferences?(scope: { namespace: string; collectionId: string; generationId: string; discoveryRoot: string; requestContext: AuthorRequestContext; signal?: AbortSignal }):
       Promise<{ generationId: string; evidenceRef: string; referenced: boolean; closedForNewRuns: boolean }>;

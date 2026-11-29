@@ -22,7 +22,8 @@ import { prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
 import { bindProfessionalNeeds } from '../../src/author/workflow-professional-bindings.mjs';
 import { prepareProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
-import { planNewCollection } from '../../src/author/collections.mjs';
+import { planCollectionRename, planNewCollection } from '../../src/author/collections.mjs';
+import { authorIdentity } from '../../src/author/host-target.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
@@ -2513,7 +2514,6 @@ test('one local MCP service registers approved additional collections and preser
     catch (error) { assert.ok(error instanceof Error); return; }
     assert.equal(result.isError, true, JSON.stringify(result));
   }
-  await assert.rejects(startLocalMcp({ ...config, codexSkillsWorkspace: root }, dependencies), /native projection scope/);
   await connect();
   const originalId = service.collectionId;
   assert.notEqual(originalId, secondId);
@@ -2608,5 +2608,214 @@ test('one local MCP service registers approved additional collections and preser
   await connect();
   assert.deepEqual(await call('flowkit_add_workflow', adds[1]), saved[1]);
   assert.equal((await approvedResources(client)).length, 2);
+  await stop();
+});
+
+
+test('one native workspace projects two approved collections by identity and withdraws only revoked mappings', async t => {
+  let service, client;
+  async function stop() {
+    try { if (client) { await client.close(); client = null; } }
+    finally { if (service) { assert.equal((await service.close()).closed, true); service = null; } }
+  }
+  t.after(stop);
+  const root = await ownedDirectory(t), workspace = path.join(root, 'workspace'), dataDir = path.join(root, 'state');
+  await mkdir(workspace);
+  const config = { listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports'), codexSkillsWorkspace: workspace };
+  const credential = 'fixture-native-multiple-collection-owner';
+  const plan = planNewCollection({ name: 'project-b' }, [], () => null);
+  const secondId = plan.destination.id;
+  const model = monthlyTimesheetModel(), request = model.execution.request;
+  const reviewed = [];
+  model.execution.request = async input => {
+    if (input.flowkitProfessionalSkillReview) {
+      reviewed.push(input.flowkitProfessionalSkillReview.text);
+      return { applicable: true };
+    }
+    if (input.flowkitProfessionalSkill) throw new Error('Do not draft a duplicate approved procedure');
+    if (input.prepared?.task.node.id !== 'proposal') return request(input);
+    return { status: 'succeeded', events: [], result: { rawText: JSON.stringify({
+      entryNodeId: 'review', nodes: [{ id: 'review', kind: 'agent', name: 'Review record',
+        requiredRole: { id: 'reviewer', label: 'Reviewer' },
+        professionalNeeds: [{ id: 'code-review', description: 'Inspect the approved record.' }],
+        options: { description: 'Review the record', inputs: [], output: { type: 'object' }, next: 'finish' } },
+        { id: 'finish', kind: 'terminal', name: 'Complete', options: { status: 'succeeded' } }],
+      edges: [], coverage: [{ intentId: 'timesheet', status: 'covered', coveredBy: ['review'] },
+        { intentId: 'verify-copy', status: 'covered', coveredBy: ['review'] }]
+    }) } };
+  };
+  const nativeDir = path.join(workspace, '.agents', 'skills');
+  const link = id => path.join(nativeDir, 'flowkit-' + artifactDigest(id).slice(7, 27));
+  let hiddenId;
+  const dispatched = [];
+  const options = { credential, modelBinding: model, collectionIds: [secondId],
+    resolveCollectionPlan({ collectionId, planRef }) {
+      if (collectionId !== secondId || planRef !== 'reviewed-b') throw new Error('Unknown plan');
+      return plan;
+    },
+    authorizeCollectionPlan({ plan: selected, approvalRef }) {
+      return selected.destination.id === secondId && approvalRef === 'approved-b';
+    },
+    async readNativeSkillCatalog() {
+      const skills = [];
+      for (const entry of await readdir(nativeDir)) {
+        const directory = path.join(nativeDir, entry, 'skills');
+        for (const name of await readdir(directory)) {
+          if (hiddenId && entry === path.basename(link(hiddenId)) && name === 'same-workflow') continue;
+          skills.push({ name, description: name, path: path.join(directory, name, 'SKILL.md'), scope: 'repo', enabled: true });
+        }
+      }
+      return { skills };
+    },
+    async runWorkflow(scope, { candidate, store, resolveProfessionalSkill }) {
+      const skillDirectory = path.join(root, 'runtime', scope.collectionId);
+      await mkdir(skillDirectory, { recursive: true });
+      await writeFile(path.join(skillDirectory, 'workflow.js'), candidate.files['workflow.js']);
+      return runApprovedCollectionWorkflow(store, { ...scope, skillDirectory }, {
+        hostProfile: candidate.manifest.hostProfile, authorizeExecution: binding => binding.executionRef === 'approved-run',
+        resolveApplicableSafetyPolicies: () => [], resolveRunProfessionalSkill: resolveProfessionalSkill,
+        runtime: { taskPolicy: { projectRoot: root, hostProfile: { schemaVersion: 1, hostId: 'native-fixture', hostVersion: '1.0.0',
+          adapterId: 'local', adapterVersion: '1.0.0', executionModes: ['standard'], capabilities: { skillResourceLoading: 'supported' } } },
+          isControlSignal: () => false, validateResult: () => [], async runAgentTask(prepared) {
+            const [skill] = prepared.skills;
+            assert.equal(skill.source, 'collection:' + scope.collectionId);
+            assert.match(skill.files['SKILL.md'], new RegExp('BODY-' + scope.collectionId));
+            dispatched.push(scope.collectionId);
+            return { status: 'succeeded', result: {}, events: [] };
+          } }
+      }, {});
+    }
+  };
+  async function connect(overrides = {}, localConfig = config) {
+    service = await startLocalMcp(localConfig, { ...options, ...overrides });
+    client = new Client({ name: 'native-multi-collection', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function tool(name, args) {
+    const response = await client.callTool({ name, arguments: args });
+    assert.ok(!response.isError, JSON.stringify(response));
+    return JSON.parse(response.content[0].text);
+  }
+  await connect();
+  const firstId = service.collectionId;
+  await tool('flowkit_apply_collection_plan', { collectionId: secondId, planRef: 'reviewed-b', approvalRef: 'approved-b' });
+  await stop();
+  // Seed exact, explicitly approved Professional versions in the real store;
+  // publishing them independently is tested by the separate Skill lifecycle.
+  const store = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => true, () => false, { namespace: 'flowkit-local' });
+  const pins = new Map();
+  try {
+    for (const id of [firstId, secondId]) {
+      const collection = store.readCollectionMetadata(id, { limit: 1 }).collection;
+      const candidate = prepareProfessionalSkill(collection, { id: 'code-review', name: 'code-review',
+        version: '1.0.0', description: 'Inspect the approved record.', body: 'BODY-' + id });
+      await store.publishAtomically({ candidate, previousHash: null, reviewRef: 'fixture-review', approvalRef: 'fixture-approved' });
+      pins.set(id, candidate.manifest.digest);
+    }
+  } finally { store.close(); }
+  await connect();
+  const cookie = await browserIdentity(service), additions = [];
+  hiddenId = secondId;
+  for (const id of [firstId, secondId]) {
+    const draft = await tool('flowkit_start_workflow', { collectionId: id, operation: 'create', requestId: 'same-start', goal: 'Review record.' });
+    const ready = await tool('flowkit_prepare_workflow', { collectionId: id, turn: { draftId: draft.id, turnId: 'same-turn',
+      expectedStateVersion: draft.stateVersion, input: 'Review record.', target: { name: 'same-workflow' } } });
+    assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready));
+    const [pin] = ready.candidate.requiredProfessionalSkills;
+    assert.equal(pin.source, 'collection:' + id); assert.equal(pin.digest, pins.get(id));
+    const args = { collectionId: id, requestId: 'same-add', sourceRef: draft.id, candidateHash: ready.candidate.candidateHash };
+    const waiting = await tool('flowkit_add_workflow', args);
+    const saved = await (await confirmInTestBrowser(waiting.confirmationUrl, cookie)).json();
+    assert.equal(saved.status, id === hiddenId ? 'saved_pending_discovery' : 'added');
+    additions.push({ args, saved });
+    const body = await readFile(path.join(link(id), 'skills', 'code-review', 'SKILL.md'), 'utf8');
+    assert.match(body, new RegExp('BODY-' + id));
+    const run = await tool('flowkit_run_workflow', { collectionId: id, skillId: saved.workflowId,
+      candidateHash: saved.candidateHash, executionRef: 'approved-run' });
+    assert.equal(run.status, 'succeeded');
+  }
+  assert.deepEqual(dispatched, [firstId, secondId]);
+  assert.ok(reviewed.some(body => body.includes('BODY-' + firstId)));
+  assert.ok(reviewed.some(body => body.includes('BODY-' + secondId)));
+  assert.notEqual(await realpath(link(firstId)), await realpath(link(secondId)));
+  assert.equal((await approvedResources(client)).length, 4);
+  const firstTarget = await realpath(link(firstId)), secondTarget = await realpath(link(secondId));
+  hiddenId = undefined;
+  const recovered = await tool('flowkit_add_workflow', additions[1].args);
+  assert.equal(recovered.status, 'added'); assert.equal(recovered.publicationId, additions[1].saved.publicationId);
+  assert.equal(await realpath(link(secondId)), secondTarget);
+  await stop();
+
+  await connect({ collectionIds: [], defaultCollectionId: firstId });
+  assert.equal(await realpath(link(firstId)), firstTarget);
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  assert.equal(await realpath(secondTarget), secondTarget, 'Revocation retains the immutable generation');
+  assert.equal((await approvedResources(client)).length, 2);
+  const denied = await client.callTool({ name: 'flowkit_add_workflow', arguments: additions[1].args });
+  assert.equal(denied.isError, true);
+  await stop();
+
+  await connect({ defaultCollectionId: secondId });
+  assert.equal(await realpath(link(firstId)), firstTarget);
+  assert.equal(await realpath(link(secondId)), secondTarget, 'Regrant restores only the exact current generation');
+  assert.deepEqual(await tool('flowkit_add_workflow', additions[1].args), recovered);
+  assert.equal((await approvedResources(client)).length, 4);
+  await stop();
+
+  // A reviewed rename must not leave the obsolete native root visible,
+  // or rewrite an earlier approved generation in place.
+  const renameStore = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => false, () => false, { namespace: 'flowkit-local' });
+  let renamePlan;
+  try {
+    const snapshot = renameStore.readCollectionMetadata(secondId, { limit: 10001 });
+    renamePlan = planCollectionRename({ id: secondId, name: 'renamed-b' },
+      [renameStore.readCollectionMetadata(firstId, { limit: 1 }).collection, snapshot.collection], {
+        directoryOwner: () => null,
+        previewMigration: () => ({ expectedSnapshotHash: authorIdentity(snapshot), hostMapping: null,
+          workflowReferences: [], mcpResources: [] })
+      });
+  } finally { renameStore.close(); }
+  await connect({
+    resolveCollectionPlan: ({ collectionId, planRef }) => {
+      if (collectionId !== secondId || planRef !== 'rename-b') throw new Error('Unknown rename plan');
+      return renamePlan;
+    },
+    authorizeCollectionPlan: ({ plan: selected, approvalRef }) =>
+      selected.operation === 'rename' && selected.destination.id === secondId && approvalRef === 'approved-rename-b'
+  });
+  const renamed = await tool('flowkit_apply_collection_plan', { collectionId: secondId, planRef: 'rename-b', approvalRef: 'approved-rename-b' });
+  assert.equal(renamed.id, secondId); assert.equal(renamed.name, 'renamed-b');
+  assert.equal(await realpath(link(firstId)), firstTarget);
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  assert.equal(await realpath(secondTarget), secondTarget);
+  assert.ok((await client.listResources()).resources.some(resource => resource.name === 'renamed-b'));
+  const historical = await tool('flowkit_add_workflow', additions[1].args);
+  assert.equal(historical.publicationId, recovered.publicationId);
+  assert.equal(historical.candidateHash, recovered.candidateHash);
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  const nextDraft = await tool('flowkit_start_workflow', { collectionId: secondId, operation: 'create', requestId: 'after-rename', goal: 'Review record.' });
+  const nextReady = await tool('flowkit_prepare_workflow', { collectionId: secondId, turn: { draftId: nextDraft.id, turnId: 'after-rename',
+    expectedStateVersion: nextDraft.stateVersion, input: 'Review record.', target: { name: 'after-rename' } } });
+  assert.equal(nextReady.status, 'candidate-ready', JSON.stringify(nextReady));
+  const nextWaiting = await tool('flowkit_add_workflow', { collectionId: secondId, requestId: 'after-rename',
+    sourceRef: nextDraft.id, candidateHash: nextReady.candidate.candidateHash });
+  const nextSaved = await (await confirmInTestBrowser(nextWaiting.confirmationUrl, await browserIdentity(service))).json();
+  assert.equal(nextSaved.status, 'added'); assert.equal(nextSaved.collectionId, secondId);
+  const renamedTarget = await realpath(link(secondId));
+  assert.equal(path.basename(renamedTarget), 'renamed-b');
+  assert.notEqual(renamedTarget, secondTarget);
+  assert.equal(await realpath(link(firstId)), firstTarget);
+  await stop();
+
+  const { codexSkillsWorkspace: _disabled, ...mcpOnly } = config;
+  await connect({}, mcpOnly);
+  await assert.rejects(lstat(link(firstId)), { code: 'ENOENT' });
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
+  assert.equal(await realpath(firstTarget), firstTarget);
+  assert.equal(await realpath(secondTarget), secondTarget);
+  assert.equal(await realpath(renamedTarget), renamedTarget);
+  assert.equal((await approvedResources(client)).length, 5);
   await stop();
 });
