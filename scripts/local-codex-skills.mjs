@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { artifactDigest, professionalSkillFileHashes } from '../src/shared/artifact-identity.mjs';
 import { validateSkillName } from '../src/author/skill-document.mjs';
 import { collectionRootSkillPath } from '../src/author/collections.mjs';
-import { matchProfessionalCandidates, professionalSelection } from '../src/author/professional-skills.mjs';
+import { matchProfessionalCandidates, matchesProfessionalMetadata, professionalSelection } from '../src/author/professional-skills.mjs';
 import { readRegularResource } from '../src/runtime/task-resources.mjs';
 
 const inside = (root, file) => {
@@ -142,25 +142,29 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
     mappingWork = next.catch(() => {});
     return next;
   }
-  async function projectionTarget(id, receipt) {
+  async function projectionTarget(id, receipt, { verifyEntry = true } = {}) {
     const projected = await resolveProjection(id, receipt);
     if (!projected || projected.id !== id) throw new Error('Native generation does not belong to the selected collection');
     const generation = await realpath(receipt.discoveryRoot);
     const target = await realpath(path.join(generation, projected.directory));
-    const rootSkill = path.join(generation, collectionRootSkillPath(projected));
-    if (path.dirname(generation) !== root || path.dirname(target) !== generation ||
-        !(await lstat(rootSkill)).isFile() || !inside(target, await realpath(rootSkill))) {
-      throw new Error('Codex generation is outside the publication root or missing its collection entry');
+    if (path.dirname(generation) !== root || path.dirname(target) !== generation) {
+      throw new Error('Codex generation is outside the publication root');
+    }
+    if (verifyEntry) {
+      const rootSkill = path.join(generation, collectionRootSkillPath(projected));
+      if (!(await lstat(rootSkill)).isFile() || !inside(target, await realpath(rootSkill))) {
+        throw new Error('Codex generation is missing its collection entry');
+      }
     }
     return target;
   }
-  async function readLink(link, id) {
+  async function readLink(link, id, options) {
     const stat = await optionalStat(link);
     if (!stat) return;
     if (!stat.isSymbolicLink()) throw new Error('Refusing to replace an existing Codex Skill directory');
     const target = await realpath(link);
     const receipt = get(receiptKey(target));
-    if (!receipt || !inside(root, target) || await projectionTarget(id, receipt) !== target) {
+    if (!receipt || !inside(root, target) || await projectionTarget(id, receipt, options) !== target) {
       throw new Error('Codex Skill mapping is not owned by this collection');
     }
     return { target, receipt };
@@ -212,11 +216,13 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
   // generation and the original saved operation; never delete Skill files.
   async function reconcile({ ids = [...known], restore, signal } = {}) {
     return withMapping(async () => {
+      // Revocation needs the exact link and its receipt, even if its projected entry is missing.
+      const ownershipOnly = { verifyEntry: false };
       for (const id of ids) {
         if (!known.has(id)) throw new Error('Unknown native mapping identity');
         signal?.throwIfAborted();
         const { active, backup } = paths(id);
-        const current = await readLink(active, id), previous = await readLink(backup, id);
+        const current = await readLink(active, id, ownershipOnly), previous = await readLink(backup, id, ownershipOnly);
         const candidate = current ?? previous;
         const suspended = suspendedKey(id);
         const eligible = receipt => authorized.has(id) && allowProjection(id, receipt);
@@ -242,6 +248,8 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
             throw Object.assign(new Error('Native projection requires reconciliation; retained its generation and withdrew the owned link', { cause }),
               { code: 'FKA_DISCOVERY_PENDING' });
           }
+        } else if (candidate) {
+          await projectionTarget(id, candidate.receipt);
         }
         if (current) {
           if (previous) await unlink(backup);
@@ -319,8 +327,14 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
         const id = scopeId(scope);
         const physical = await mapped(id);
         if (!physical || JSON.stringify(physical.receipt) !== JSON.stringify(mapping)) return false;
-        const page = await readCatalog(cwd, signal);
-        if (!Array.isArray(page.skills)) return false;
+        let page;
+        try { page = await readCatalog(cwd, signal); }
+        catch (error) {
+          if (signal?.aborted) throw error;
+          return false;
+        }
+        signal?.throwIfAborted();
+        if (!Array.isArray(page?.skills)) return false;
         // This receipt proves the exact projection was observed. Catalog errors
         // outside it matter only when searching for the absence of a Skill.
         const active = paths(id).active;
@@ -374,7 +388,11 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
         }
         const page = await readCatalog(cwd, signal);
         if (!Array.isArray(page.skills)) return { complete: false, matches: [] };
-        let inventoryComplete = !page.errors?.length, occupied = false;
+        let inventoryComplete = !page.errors?.length, occupied = false, unresolvedCandidates = false;
+        const markUnavailable = entry => {
+          inventoryComplete = false;
+          unresolvedCandidates ||= matchesProfessionalMetadata(scope, { ...entry, id: entry.name });
+        };
         const entries = new Map();
         for (const entry of page.skills.filter(allowedEntry)) {
           const catalogPath = path.resolve(entry.path);
@@ -383,17 +401,18 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           if (entry.enabled === false) { occupied ||= entry.name === id; continue; }
           let file;
           try { file = await realpath(entry.path); }
-          catch { inventoryComplete = false; continue; }
+          catch { markUnavailable(entry); continue; }
           if (inside(root, file)) continue;
-          if (!inside(cwd, file)) { inventoryComplete = false; continue; }
+          if (!inside(cwd, file)) { markUnavailable(entry); continue; }
           occupied ||= entry.name === id;
-          if (typeof entry.description !== 'string' || !entry.description.trim()) { inventoryComplete = false; continue; }
+          if (typeof entry.description !== 'string' || !entry.description.trim()) { markUnavailable(entry); continue; }
           const source = nativeSource(file);
           entries.set(JSON.stringify([source, entry.name]), { id: entry.name, name: entry.name,
             description: entry.description, source, entry, file });
         }
         const result = await matchProfessionalCandidates({ id, description }, [...entries.values()], { ...scope,
-          inventoryComplete, occupied, readCandidate: ({ entry, file }) => nativeCandidate(entry, file, collection, signal) });
+          inventoryComplete, occupied, unresolvedCandidates,
+          readCandidate: ({ entry, file }) => nativeCandidate(entry, file, collection, signal) });
         for (const match of result.matches) {
           const { entry, file } = entries.get(JSON.stringify([match.source, match.candidate.manifest.skillId]));
           put?.(sourceKey(match.source), { catalogPath: path.resolve(entry.path), file });

@@ -85,15 +85,27 @@ export function professionalSelection(value) {
 export const professionalMatchKey = ({ source, candidate: { manifest } }) =>
   JSON.stringify([source, manifest.skillId, manifest.version, manifest.digest]);
 
+const normalizePurpose = value => typeof value === 'string'
+  ? value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() : '';
+
+export function matchesProfessionalMetadata(need, entry) {
+  return entry.id === need.id || entry.name === need.id ||
+    normalizePurpose(entry.description) === normalizePurpose(need.description);
+}
+
 /** Match already authorized metadata. Read only selected bodies; the caller's guarded
  * ports own the real request/byte/time budget. Positive matches do not prove absence
  * or uniqueness throughout the inventory. No pagination, directory scan or cache. */
 export async function matchProfessionalCandidates(need, entries, { selection, selectCandidates, verifyApplicability,
-  readCandidate, signal, inventoryComplete = true, occupied = false }) {
+  readCandidate, signal, inventoryComplete = true, occupied = false, unresolvedCandidates = false }) {
   const indexed = new Map(entries.map(entry => [JSON.stringify([entry.source, entry.id]), entry]));
   const matches = [], checked = new Set();
   let uncertain = indexed.size !== entries.length;
-  const result = () => ({ complete: inventoryComplete && !uncertain && checked.size === entries.length, occupied, matches });
+  const result = () => ({
+    complete: inventoryComplete && !uncertain && !unresolvedCandidates && checked.size === entries.length,
+    ...(uncertain || unresolvedCandidates ? { unresolvedCandidates: true } : {}),
+    occupied, matches
+  });
   if (uncertain) return result();
   const pin = selection === undefined ? null : professionalSelection(selection);
   if (selection !== undefined && !pin) return { ...result(), complete: false };
@@ -127,10 +139,7 @@ export async function matchProfessionalCandidates(need, entries, { selection, se
     if (indexed.has(key)) await inspect([key]);
     return { ...result(), complete: false }; // A targeted read is not an absence proof.
   }
-  const normalize = value => typeof value === 'string' ? value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() : '';
-  const purpose = normalize(need.description);
-  const exact = [...indexed].filter(([, entry]) => entry.id === need.id || entry.name === need.id ||
-    normalize(entry.description) === purpose).map(([key]) => key);
+  const exact = [...indexed].filter(([, entry]) => matchesProfessionalMetadata(need, entry)).map(([key]) => key);
   await inspect(exact);
   if (matches.length || uncertain) return result();
   const remaining = [...indexed].filter(([key]) => !checked.has(key));
@@ -160,7 +169,9 @@ export function mergeProfessionalSearchResults(results) {
     else matches.set(key, match);
   }
   for (const key of conflicts) matches.delete(key);
-  return { complete: results.length > 0 && valid.length === results.length && !conflicts.size && valid.every(result => result.complete === true),
+  const unresolvedCandidates = conflicts.size > 0 || valid.some(result => result.unresolvedCandidates === true);
+  return { complete: results.length > 0 && valid.length === results.length && !unresolvedCandidates && valid.every(result => result.complete === true),
+    ...(unresolvedCandidates ? { unresolvedCandidates: true } : {}),
     occupied: results.some(result => result?.occupied === true),
     denied: results.length > 0 && results.every(result => result?.denied === true), matches: [...matches.values()] };
 }

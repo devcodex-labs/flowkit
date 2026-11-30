@@ -671,6 +671,20 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   assert.equal(exact.complete, false); // Positive match is not full catalog exhaustion.
   assert.equal(exact.matches[0].candidate.manifest.skillId, 'release-guard');
   const pin = { id: 'release-guard', source: exact.matches[0].source, ...exact.matches[0].candidate.manifest };
+  const selectedPin = JSON.stringify([pin.source, pin.id, pin.version, pin.digest]);
+  await addSkill('release-review', description, body);
+  const alternate = entries.at(-1);
+  const samePurposeProposal = { nodes: [{ ...proposal.nodes[0], professionalNeeds: [{ ...need, description }] }] };
+  const ambiguous = await bindProfessionalNeeds(samePurposeProposal, scope);
+  assert.equal(ambiguous.unresolvedIssues[0].options.filter(option => option.value.startsWith('[')).length, 2);
+  await rename(alternate.path, alternate.path + '.unavailable');
+  const missingBody = await bindProfessionalNeeds(samePurposeProposal, scope);
+  assert.deepEqual(missingBody.resourceRequirements, []);
+  assert.equal(missingBody.unresolvedIssues[0].blocking, true);
+  const explicit = await bindProfessionalNeeds(samePurposeProposal, { ...scope, selectionFor: () => selectedPin });
+  assert.deepEqual(explicit.unresolvedIssues, []);
+  assert.equal(explicit.resourceRequirements[0].id, pin.id);
+  entries.pop();
   // An unavailable unrelated catalog row cannot deny anchor-verified resolution.
   errors = [{ message: 'Unreadable unrelated root' }];
   assert.equal((await native.resolveExact(pin)).status, 'resolved');
@@ -678,7 +692,6 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   const [entry] = entries;
   entry.enabled = false;
   assert.equal((await native.resolveExact(pin)).status, 'denied');
-  const selectedPin = JSON.stringify([pin.source, pin.id, pin.version, pin.digest]);
   const denied = await native.search({ ...need, selection: selectedPin, verifyApplicability });
   assert.equal(denied.denied, true);
   assert.deepEqual(denied.matches, []);
@@ -2903,7 +2916,7 @@ export default defineWorkflow({ id: 'review', name: 'Review', version: '1.0.0', 
 });
 
 test('approved guide refresh changes the same two collections and recovers a pending native observation', async t => {
-  let service, client, hiddenRoot;
+  let service, client, hiddenRoot, catalogUnavailable;
   async function stop() {
     try {
       await client?.close();
@@ -2933,6 +2946,7 @@ test('approved guide refresh changes the same two collections and recovers a pen
       verifyProfessionalPublication: ({ publicationId, candidateHash, approvalRef }) =>
         publications.get(publicationId)?.candidate.hash === candidateHash && approvalRef === 'skill-approval',
       async readNativeSkillCatalog() {
+        if (catalogUnavailable) throw new Error('Fixture Native catalog unavailable');
         const skills = [];
         for (const entry of await readdir(nativeDir)) {
           const directory = path.join(nativeDir, entry, 'skills');
@@ -2991,7 +3005,12 @@ test('approved guide refresh changes the same two collections and recovers a pen
   hiddenRoot = plans.get(ids[0]).destination.name;
   const pending = await apply(ids[0], ids[0], undefined, true);
   assert.equal(pending.error.code, 'FKA_DISCOVERY_PENDING');
-  await stop(); hiddenRoot = undefined; await connect();
+  await stop(); await connect();
+  assert.equal((await approvedResources(client)).length, 2);
+  assert.equal((await apply(ids[0], ids[0], undefined, true)).error.sideEffectStatus, 'known');
+  await stop(); catalogUnavailable = true; await connect();
+  assert.equal((await approvedResources(client)).length, 2);
+  catalogUnavailable = false; hiddenRoot = undefined;
   for (const id of ids) assert.deepEqual(await apply(id, id), plans.get(id).destination);
   const resources = (await client.listResources()).resources;
   for (const [index, id] of ids.entries()) {
@@ -3150,15 +3169,23 @@ test('one native workspace projects two approved collections by identity and wit
   assert.equal(await realpath(link(secondId)), secondTarget);
   await stop();
 
+  const rootSkill = path.join(secondTarget, 'skills', path.basename(secondTarget), 'SKILL.md');
+  await rename(rootSkill, rootSkill + '.unavailable');
+  const unmanaged = path.join(nativeDir, 'user-skill');
+  await mkdir(path.join(unmanaged, 'skills'), { recursive: true });
+  await writeFile(path.join(unmanaged, 'SKILL.md'), 'User-managed Skill');
   await connect({ collectionIds: [], defaultCollectionId: firstId });
   assert.equal(await realpath(link(firstId)), firstTarget);
   await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
   assert.equal(await realpath(secondTarget), secondTarget, 'Revocation retains the immutable generation');
+  assert.equal(await readFile(path.join(unmanaged, 'SKILL.md'), 'utf8'), 'User-managed Skill');
+  assert.match(await readFile(path.join(secondTarget, 'skills', 'code-review', 'SKILL.md'), 'utf8'), /BODY-/);
   assert.equal((await approvedResources(client)).length, 2);
   const denied = await client.callTool({ name: 'flowkit_add_workflow', arguments: additions[1].args });
   assert.equal(denied.isError, true);
   await stop();
 
+  await rename(rootSkill + '.unavailable', rootSkill);
   await connect({ defaultCollectionId: secondId });
   assert.equal(await realpath(link(firstId)), firstTarget);
   assert.equal(await realpath(link(secondId)), secondTarget, 'Regrant restores only the exact current generation');

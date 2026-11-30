@@ -31,7 +31,9 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
       const selection = selectionFor(node.id, id);
       const result = catalog && await read({ findProfessionalSkill: id }, () =>
         catalog.search({ id, description, selection, collection, requestContext, signal, selectCandidates, verifyApplicability }));
-      if (result?.denied === true || !Array.isArray(result?.matches) || (!result.matches.length && result.complete !== true)) {
+      const unresolvedCandidates = result?.unresolvedCandidates === true;
+      if (result?.denied === true || !Array.isArray(result?.matches) ||
+        (!result.matches.length && (result.complete !== true || unresolvedCandidates))) {
         issues.push(question(node, { id }, result?.denied ? 'Skill discovery was denied' : 'Skill discovery was incomplete or unavailable'));
         continue;
       }
@@ -47,14 +49,16 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
         }
         return match;
       });
-      let matched = selection === undefined && matches.length === 1 ? matches[0] : matches.find(match =>
+      let matched = selection === undefined && !unresolvedCandidates && matches.length === 1 ? matches[0] : matches.find(match =>
         selection === professionalMatchKey(match));
       if (!matched && !matches.length && result.occupied) {
         issues.push(question(node, { id }, 'Existing Skill does not satisfy this procedure. Select a different Skill ID or review the existing one.'));
         continue;
       }
       if (!matched && (matches.length > 0 || selection !== undefined)) {
-        issues.push(question(node, { id }, 'Select an approved exact Skill from the current catalog', matches));
+        issues.push(question(node, { id }, unresolvedCandidates
+          ? 'Some relevant Skill candidates could not be verified. Select an exact approved Skill or recheck the catalog.'
+          : 'Select an approved exact Skill from the current catalog', matches));
         continue;
       }
       if (!matched) {

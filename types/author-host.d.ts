@@ -141,7 +141,10 @@ export interface AuthorHostOptions {
         entries: { key: string; id: string; name: string; description: string; source: string }[]): Promise<string[] | null>;
       verifyApplicability(need: { id: string; description: string }, candidate: AuthorProfessionalSkill): Promise<boolean | null> }): Promise<{
       /** True only when all relevant authorized candidates were checked. A verified positive match can exist even when false. */
-      complete?: boolean; denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
+      complete?: boolean;
+      /** Known relevant candidates remain unverified. Require an exact choice before using a verified match. */
+      unresolvedCandidates?: boolean;
+      denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
   };
   resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope & { collectionId: string }): Promise<{
     id: string; version: string; digest: string; source?: string; approved: boolean;

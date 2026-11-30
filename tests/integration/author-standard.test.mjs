@@ -715,6 +715,7 @@ test('Professional matching reads selected bodies, separates positive evidence f
     verifyApplicability: (_need, candidate) => { verified.push(candidate.manifest.skillId); return candidate.manifest.skillId === 'skill-100'; } };
   const positive = await matchProfessionalCandidates(need, rows, ports);
   assert.equal(positive.complete, false);
+  assert.equal(positive.unresolvedCandidates, undefined);
   assert.equal(positive.matches[0].candidate.manifest.skillId, 'skill-100');
   assert.deepEqual(reads, ['skill-100']);
   assert.deepEqual(verified, reads);
@@ -747,6 +748,7 @@ test('Professional matching reads selected bodies, separates positive evidence f
   } });
   assert.equal(checked, 3);
   assert.equal(limited.complete, false);
+  assert.equal(limited.unresolvedCandidates, true);
   assert.deepEqual(limited.matches, []);
   assert.equal((await matchProfessionalCandidates(need, [], { ...ports, inventoryComplete: false })).complete, false);
   assert.equal((await matchProfessionalCandidates(need, [], ports)).complete, true);
@@ -762,6 +764,10 @@ test('independent Professional sources retain verified matches without claiming 
   const positive = mergeProfessionalSearchResults([{ complete: true, matches: [local] }, unavailable]);
   assert.equal(positive.complete, false);
   assert.deepEqual(positive.matches, [local]);
+  const unresolved = mergeProfessionalSearchResults([{ complete: true, matches: [local] },
+    { ...unavailable, unresolvedCandidates: true }]);
+  assert.equal(unresolved.unresolvedCandidates, true);
+  assert.deepEqual(unresolved.matches, [local]);
   const multiple = mergeProfessionalSearchResults([{ complete: true, matches: [local] }, { complete: false, matches: [external, local] }]);
   assert.equal(multiple.complete, false);
   assert.deepEqual(multiple.matches, [local, external]);

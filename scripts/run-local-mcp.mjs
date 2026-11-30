@@ -440,11 +440,17 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       if (!matches(mapping)) throw new Error('Native collection mapping CAS/readback did not confirm');
       if (nativeAdapter.discovery.observeMapping && await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
         files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) !== true) {
-        throw Object.assign(new Error('Codex has not observed the updated collection generation'), { code: 'FKA_DISCOVERY_PENDING' });
+        return intent;
       }
       intent = { ...intent, status: 'active', generation: generated, mappingReceipt: mapping };
       await saveNativeRename(intent);
       return intent;
+    }
+    async function confirmNativeRename(intent, requestContext, signal) {
+      if ((await projectNativeRename(intent, requestContext, signal))?.status === 'pending') {
+        throw Object.assign(new Error('Collection change is saved; Codex has not observed its Native projection'),
+          { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+      }
     }
     async function resumeNativeRenameProjections() {
       if (!nativeEnabled || !nativeAdapter) return;
@@ -1107,7 +1113,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           const current = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
           if (prior?.planHash === verified.planHash && prior.approvalRef === approvalRef &&
               current && authorIdentity(current) === prior.snapshotHash && ['applied', 'pending', 'active'].includes(prior.status)) {
-            await projectNativeRename(prior, requestContext ?? context, signal);
+            await confirmNativeRename(prior, requestContext ?? context, signal);
             return current.collection;
           }
         }
@@ -1125,7 +1131,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             intent.status = 'applied';
             await saveNativeRename(intent);
             await reconcileNative([verified.plan.destination.id]);
-            await projectNativeRename(intent, requestContext ?? context, signal);
+            await confirmNativeRename(intent, requestContext ?? context, signal);
           } catch (error) {
             throw Object.assign(new Error('Collection change is saved; Native projection requires reconciliation', { cause: error }),
               { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
