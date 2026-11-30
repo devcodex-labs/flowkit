@@ -5,6 +5,7 @@ import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import * as z from 'zod/v4';
 import { workflowExecutionModes } from './interactive/protocol.mjs';
 import { hasLongAuthorMaterials } from './author/document-work.mjs';
+import { artifactDigest } from './shared/artifact-identity.mjs';
 
 const id = z.string().min(1).max(256);
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -13,27 +14,41 @@ const responseLimitCode = 'FKA_RESPONSE_LIMIT';
 const minimumErrorText = JSON.stringify({ error: { code: responseLimitCode } });
 
 /** Bind one MCP connection to one authenticated Host scope and the existing Author services. */
-export function createFlowkitMcpServer({ namespace, collectionIds, store, authorHost, requestContext, authorize,
-  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, runWorkflow, workflowUi, queueAuthoringTurn, nativeSkillDiscovery = false, limits = {} },
-  transportSignal = undefined) {
+export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollectionId, store, authorHost, requestContext, authorize,
+  resolveAuthoringInput, resolveCollectionPlan, applyCollectionPlan, resolveProfessionalPublication, runWorkflow, resumeWorkflow,
+  workflowUi, queueAuthoringTurn, limits = {} },
+  transportSignal = undefined, trackOperation = operation => operation) {
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
     !Array.isArray(collectionIds) || collectionIds.some(value => typeof value !== 'string' || !value) ||
     typeof authorize !== 'function') throw new TypeError('MCP requires a Host-bound namespace, collections and authorization');
-  const pageSize = limits.pageSize ?? 50;
-  const maxBytes = limits.maxResourceBytes ?? 262144;
-  const maxResponseBytes = limits.maxResponseBytes ?? 262144;
-  const maxMetadataEntries = limits.maxMetadataEntries ?? 10000;
+  const defaults = { pageSize: 50, maxResourceBytes: 262144, maxResponseBytes: 262144, maxMetadataEntries: 10000 };
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(limits)) ||
+      Reflect.ownKeys(limits).some(key => !Object.hasOwn(defaults, key))) {
+    throw new TypeError('Unknown or invalid MCP limit field');
+  }
+  const { pageSize = defaults.pageSize, maxResourceBytes: maxBytes = defaults.maxResourceBytes,
+    maxResponseBytes = defaults.maxResponseBytes, maxMetadataEntries = defaults.maxMetadataEntries } = limits;
   if (![pageSize, maxBytes, maxResponseBytes,maxMetadataEntries].every(value => Number.isSafeInteger(value) && value > 0)) {
     throw new TypeError('MCP limits must be positive integers');
   }
   if (maxResponseBytes < Buffer.byteLength(minimumErrorText)) throw new TypeError('MCP response budget must fit an error code');
   const allowed = new Set(collectionIds);
+  if (defaultCollectionId !== undefined && (typeof defaultCollectionId !== 'string' || !defaultCollectionId.trim())) {
+    throw new TypeError('The Host default collection must be a logical collection ID');
+  }
+  // A revoked configured default must not silently redirect an operation to
+  // a different project. When no default is configured, a sole grant is unambiguous.
+  const implicitCollection = defaultCollectionId === undefined
+    ? (allowed.size === 1 ? allowed.values().next().value : undefined)
+    : (allowed.has(defaultCollectionId) ? defaultCollectionId : undefined);
   const server = new McpServer({ name: 'flowkit', version: '1.0.0' }, workflowUi ? {
     instructions: 'Use flowkit_start_workflow to create a draft, then flowkit_prepare_workflow with a turn to clarify or compile. ' +
       'When preparation returns a running draft, use flowkit_get_workflow_draft with its ID to get the result. ' +
       (workflowUi.recover ? 'For a draft with recovery information, use flowkit_recover_workflow before sending another turn. ' : '') +
       'Open the candidate preview for visual review and user confirmation. Use flowkit_export_workflow for the three files and ' +
-      'flowkit_add_workflow only for an explicit request to add the exact candidate or import a selected source.'
+      'flowkit_add_workflow only for an explicit request to add the exact candidate or import a selected source. ' +
+      'If it returns saved_pending_discovery, the approved version is already saved; retry the exact original request to recover discovery.'
   } : undefined);
   const baseUri = `skill://${namespace}/`;
 
@@ -45,16 +60,15 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     ctx?.signal?.throwIfAborted();
   }
 
-  function catalog(collectionId) {
+  function catalog(collectionId, limit = Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1), allowUnregistered = false) {
     if (!store) throw new Error('Host approved Skill store is unavailable');
     const snapshot = typeof store.readCollectionMetadata === 'function' ? store.readCollectionMetadata(collectionId,
-      {limit:Math.min(Number.MAX_SAFE_INTEGER,maxMetadataEntries+1)}) : store.readCollection(collectionId);
+      {limit}) : store.readCollection(collectionId);
+    if (snapshot === null && allowUnregistered) return null;
     if (!snapshot) throw new Error('Collection is unavailable');
     return snapshot;
   }
 
-  const metadata = candidate => ({ skillId: candidate.manifest.skillId, name: candidate.manifest.name,
-    version: candidate.manifest.version, candidateHash: candidate.hash, kind: candidate.manifest.kind ?? 'workflow' });
   const author = () => {
     if (!authorHost || !requestContext || requestContext.namespace !== namespace) throw new Error('Authenticated AuthorHost request binding is unavailable');
     return authorHost;
@@ -95,8 +109,15 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
     if (name === 'flowkit_publish_candidate' && result?.publicationId === input.publicationId && result.status === 'saved') {
       recovery = { draftId: input.draftId, publicationId: input.publicationId };
       sideEffectStatus = 'known';
+    } else if (name === 'flowkit_publish_professional_skill' && result?.status === 'saved' ||
+      name === 'flowkit_retire_professional_skill' && result?.status === 'retired') {
+      recovery = { publicationRef: input.publicationRef };
+      sideEffectStatus = 'known';
     } else if (name === 'flowkit_run_workflow') {
       recovery = { executionRef: input.executionRef };
+      sideEffectStatus = 'unknown';
+    } else if (name === 'flowkit_resume_workflow_run') {
+      recovery = { runId: input.runId, executionRef: input.executionRef };
       sideEffectStatus = 'unknown';
     } else if (name === 'flowkit_apply_collection_plan') {
       recovery = { planRef: input.planRef };
@@ -111,12 +132,13 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
 
   const accessDenied = new Error('FlowKit access denied for this collection');
   function tool(name, description, schema, invoke, readOnlyHint = false, readAfterAuthorization) {
-    const inputSchema = z.object(workflowUi ? { ...schema, collectionId: id.optional() } : schema).strict();
+    const implicit = name === 'flowkit_apply_collection_plan' ? undefined : implicitCollection;
+    const inputSchema = z.object(implicit !== undefined ? { ...schema, collectionId: id.optional() } : schema).strict();
     server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint } },
-      async (args, request) => {
+      trackOperation(async (args, request) => {
         const requestSignal = request.mcpReq.signal;
         const ctx = { ...request, signal: transportSignal ? AbortSignal.any([requestSignal, transportSignal]) : requestSignal };
-        const input = workflowUi ? { ...args, collectionId: args.collectionId ?? workflowUi.defaultCollectionId } : args;
+        const input = { ...args, collectionId: args.collectionId ?? implicit };
         const allowed = () => access(name, input.collectionId, ctx).then(() => true, () => false);
         if (!await allowed()) return toolError(accessDenied);
         let outcome;
@@ -143,32 +165,27 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
         } catch (error) {
           return responseError(name,input,result,error);
         }
-      });
+      }));
   }
 
-  if (!nativeSkillDiscovery) tool('flowkit_collection', 'Read one bounded page of approved collection metadata.', { collectionId: id,cursor:z.string().optional() },
-    ({ collectionId,cursor }) => { const { collection, skills } = catalog(collectionId);
-      const offset=cursor===undefined?0:Number(cursor);
-      if(!Number.isSafeInteger(offset)||offset<0||cursor!==undefined&&String(offset)!==cursor)throw new Error('Invalid Skill cursor');
-      if(skills.length>maxMetadataEntries)throw new Error('Scope collection discovery within the metadata entry budget');
-      const visibleCollection = workflowUi ? { id: collection.id, name: collection.name, description: collection.description } : collection;
-      const page={collection:visibleCollection,skills:skills.slice(offset,offset+pageSize).map(metadata),
-        ...(offset+pageSize<skills.length?{nextCursor:String(offset+pageSize)}:{})};
-      if(Buffer.byteLength(JSON.stringify(page))>maxBytes)throw new Error('Collection page exceeds the metadata byte budget');
-      return page; }, true);
   if (workflowUi?.matchCapability) tool('flowkit_match_capability', 'Find an authorized FlowKit capability for a goal. Discovery does not execute a workflow.',
     { collectionId: id, goal: z.string().trim().min(1).max(65536) },
-    ({ goal }, ctx) => workflowUi.matchCapability({ goal }, requestContext, ctx.signal), true);
+    ({ collectionId, goal }, ctx) => workflowUi.matchCapability({ collectionId, goal }, requestContext, ctx.signal), true);
   tool('flowkit_start_workflow', 'Start a workflow draft using known collection choices.', {
     collectionId: id, requestId: id, operation: z.enum(['create', 'update', 'import']), goal: z.string().min(1).max(maxBytes),
     targetRef: z.union([z.object({ collectionId: id, skillId: id, baseArtifactHash: hash, baseVersion: id }).strict(),
       z.object({ sourceRef: id, mode: z.enum(['new-collection', 'migration']) }).strict()]).optional(),
     executionMode: z.enum(workflowExecutionModes).optional(),
-    includeSource: z.boolean().optional()
-  }, async ({ collectionId, goal, requestId, operation, targetRef, executionMode, includeSource }, ctx) => draftView(await author().start({ collectionId,
-    goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: { collectionName: catalog(collectionId).collection.name,
-      ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
-        includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal)));
+    ...(workflowUi ? {} : { includeSource: z.boolean().optional() })
+  }, async ({ collectionId, goal, requestId, operation, targetRef, executionMode, includeSource }, ctx) => {
+    // Require the registered collection, but do not include its mutable
+    // display name in the caller's durable request material.
+    catalog(collectionId, 1);
+    return draftView(await author().start({ collectionId,
+      goal, requestId, operation, ...(operation === 'import' ? { importSource: targetRef } : { targetRef }), choices: {
+        ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
+          includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal));
+  });
   const turn = z.object({
     draftId: id, turnId: id, expectedStateVersion: z.number().int().positive(), input: z.string().min(1).max(maxBytes),
     kind: z.enum(['authoring', 'review-only']).optional(), candidateHash: hash.optional(), confirmedPlanHash: hash.optional(),
@@ -222,8 +239,26 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       await exactDraft(collectionId, input.draftId, ctx.signal);
       return draftView(await author().discard(input, requestContext, ctx.signal));
     });
+  if (typeof resolveProfessionalPublication === 'function' && typeof authorHost?.publishProfessionalSkill === 'function') {
+    tool('flowkit_publish_professional_skill', 'Publish an exact Professional Skill version from a reviewed and approved Host reference. Retry the same reference to recover its receipt.',
+      { collectionId: id, publicationRef: id }, async ({ collectionId, publicationRef }, ctx) => {
+        const host = author();
+        const publication = await resolveProfessionalPublication({ operation: 'publish', namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
+        if (publication?.candidate?.manifest?.collectionId !== collectionId) throw new Error('Professional Skill publication is unavailable for this collection');
+        return host.publishProfessionalSkill(publication, requestContext, ctx.signal);
+      });
+  }
+  if (typeof resolveProfessionalPublication === 'function' && typeof authorHost?.retireProfessionalSkill === 'function') {
+    tool('flowkit_retire_professional_skill', 'Remove an approved Professional Skill from current discovery using an exact reviewed Host reference. Retry the same reference to recover its receipt.',
+      { collectionId: id, publicationRef: id }, async ({ collectionId, publicationRef }, ctx) => {
+        const host = author();
+        const publication = await resolveProfessionalPublication({ operation: 'retire', namespace, collectionId, publicationRef, requestContext, signal: ctx.signal });
+        if (publication?.collectionId !== collectionId) throw new Error('Professional Skill retirement is unavailable for this collection');
+        return host.retireProfessionalSkill(publication, requestContext, ctx.signal);
+      });
+  }
   if (!workflowUi || typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function') {
-    tool('flowkit_apply_collection_plan', 'Apply a Host-selected reviewed collection creation or migration plan.',
+    tool('flowkit_apply_collection_plan', 'Apply a Host-selected reviewed collection change, including an approved entry guide refresh.',
       { collectionId: id, planRef: id, approvalRef: id }, async ({ collectionId, planRef, approvalRef }, ctx) => {
         if (typeof resolveCollectionPlan !== 'function') throw new Error('Host collection binding is unavailable');
         const plan = await resolveCollectionPlan({ namespace, collectionId, planRef, requestContext, signal: ctx.signal });
@@ -237,6 +272,16 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
       { collectionId: id, skillId: id, candidateHash: hash, executionRef: id }, async (input, ctx) => {
         if (typeof runWorkflow !== 'function') throw new Error('Host execution binding is unavailable');
         return runWorkflow({ namespace, ...input, requestContext, signal: ctx.signal });
+      });
+  }
+  if (typeof resumeWorkflow === 'function') {
+    tool('flowkit_resume_workflow_run', 'Continue an existing approved Interactive Run through the authorized Host. Use the original Run and Host execution reference.',
+      { collectionId: id, skillId: id, candidateHash: hash, runId: id, executionRef: id }, async (input, ctx) => {
+        const result = await resumeWorkflow({ namespace, ...input, requestContext, signal: ctx.signal });
+        if (result?.runId !== input.runId) throw Object.assign(new Error('Host did not return the requested Run identity'), {
+          code: 'FKA_RUN_IDENTITY_MISMATCH', sideEffectStatus: 'unknown', retryable: false
+        });
+        return result;
       });
   }
 
@@ -266,83 +311,144 @@ export function createFlowkitMcpServer({ namespace, collectionIds, store, author
         await exactDraft(input.collectionId, input.draftId, ctx.signal);
         return workflowUi.relayout(input, requestContext, ctx.signal);
       });
-    tool('flowkit_export_workflow', 'Export the three public files for an exact confirmed candidate, or renew download links using its export receipt.',
+    tool('flowkit_export_workflow', 'Export the three public files and report signing, import conditions and Host runtime requirements. Use its receipt to renew links for the same bytes.',
       { collectionId: id, draftId: id, candidateHash: hash, exportReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         ...(workflowUi.relayout ? { layoutRevision: hash.optional() } : {}) },
-      (input, ctx) => workflowUi.export(input, requestContext, ctx.signal));
-    tool('flowkit_add_workflow', 'Add a verified candidate or inspect the supported destinations for an external workflow.',
-      { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional(), approvalRef: id.optional(),
-        destination: z.enum(['flowkit','codex']).optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
-    return server;
+      async (input, ctx) => {
+        await exactDraft(input.collectionId, input.draftId, ctx.signal);
+        return workflowUi.export(input, requestContext, ctx.signal);
+      });
+    tool('flowkit_add_workflow', 'Add a verified workflow candidate to the authorized collection, or retry discovery using the exact original add request. Independent plugin installation belongs to the Host.',
+      { collectionId: id, requestId: id, sourceRef: id, candidateHash: hash.optional() }, (input, ctx) => workflowUi.add(input, requestContext, ctx.signal));
   }
 
+  // Use the SDK's existing Skills/Resources extension. Native workspace
+  // registration is independent of the current MCP client's capabilities.
   function skillPath(candidate) {
     const { collectionId, skillId, name } = candidate.manifest;
     return [collectionId, skillId, candidate.hash.slice(7), name].map(encodeURIComponent).join('/');
   }
-
-  async function findFile(uri, ctx) {
+  function rootEntry(collectionId, collection) {
+    if (collection.id !== collectionId || typeof collection.name !== 'string' || typeof collection.rootSkill !== 'string') {
+      throw new Error('Collection entry identity or approved body is unavailable');
+    }
+    const files = { 'SKILL.md': collection.rootSkill };
+    // A three-component path cannot collide with four-component business
+    // Skill paths, even if an arbitrary logical Skill ID resembles a root ID.
+    const path = [collectionId, artifactDigest(collection.rootSkill).slice(7), collection.name].map(encodeURIComponent).join('/');
+    return { collectionId, name: collection.name, path, files };
+  }
+  function resourceContext(ctx) {
+    const parent = ctx?.signal ?? ctx?.mcpReq?.signal;
+    return { signal: parent && transportSignal ? AbortSignal.any([parent, transportSignal]) : parent ?? transportSignal };
+  }
+  async function checkScope(operation, ctx) {
+    for (const collectionId of allowed) await access(operation, collectionId, ctx);
+  }
+  async function entriesFor(ctx) {
+    await checkScope('skills/list', ctx);
+    const entries = [];
+    for (const collectionId of allowed) {
+      // A Host may preauthorize a logical ID solely so an exact approved
+      // collection plan can register it. It has no approved resource yet.
+      const snapshot = catalog(collectionId, undefined,
+        typeof resolveCollectionPlan === 'function' && typeof applyCollectionPlan === 'function');
+      if (snapshot === null) continue;
+      const { collection, skills } = snapshot;
+      if (entries.length + skills.length + 1 > maxMetadataEntries) throw new Error('Scope Skill discovery within the metadata entry budget');
+      entries.push(rootEntry(collectionId, collection));
+      for (const item of skills) {
+        if (item.manifest.collectionId !== collectionId) throw new Error('Approved Skill belongs to another collection');
+        entries.push({ collectionId, name: item.manifest.name, path: skillPath(item), item });
+      }
+    }
+    entries.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    if (new Set(entries.map(entry => entry.path)).size !== entries.length) throw new Error('Duplicate approved Skill identity');
+    return entries;
+  }
+  function entryFiles(entry) {
+    if (entry.files) return entry.files;
+    const { item } = entry;
+    const candidate = item.files ? item : store.readVersion(entry.collectionId, item.manifest.skillId, item.hash);
+    if (!candidate || skillPath(candidate) !== entry.path) throw new Error('Listed approved Skill is unavailable');
+    return candidate.files;
+  }
+  async function findFile(uri, rawContext) {
     if (typeof uri !== 'string' || !uri.startsWith(baseUri)) return undefined;
-    const parts = uri.slice(baseUri.length).split('/');
+    const ctx = resourceContext(rawContext), parts = uri.slice(baseUri.length).split('/');
     let collectionId;
     try { collectionId = decodeURIComponent(parts[0]); } catch { return undefined; }
     await access('resources/read', collectionId, ctx);
-    if (parts.length < 5 || !/^[a-f0-9]{64}$/.test(parts[2])) return undefined;
-    let skillId;
-    try { skillId = decodeURIComponent(parts[1]); } catch { return undefined; }
-    const candidate = store.readVersion(collectionId, skillId, `sha256:${parts[2]}`);
-    if (!candidate) return undefined;
-    const prefix = baseUri + skillPath(candidate) + '/';
+    let entry;
+    if (parts.length === 4 && parts[3] === 'SKILL.md' && /^[a-f0-9]{64}$/.test(parts[1])) {
+      entry = rootEntry(collectionId, catalog(collectionId, 1).collection);
+      if (uri !== baseUri + entry.path + '/SKILL.md') {
+        let name;
+        try { name = decodeURIComponent(parts[2]); } catch { return undefined; }
+        const historical = store.readCollectionRootVersion?.(collectionId, `sha256:${parts[1]}`, name);
+        if (!historical) return undefined;
+        entry = rootEntry(collectionId, historical);
+      }
+    } else if (parts.length >= 5 && /^[a-f0-9]{64}$/.test(parts[2])) {
+      let skillId;
+      try { skillId = decodeURIComponent(parts[1]); } catch { return undefined; }
+      const candidate = store.readVersion(collectionId, skillId, `sha256:${parts[2]}`);
+      if (!candidate) return undefined;
+      entry = { path: skillPath(candidate), files: candidate.files };
+    } else return undefined;
+    const prefix = baseUri + entry.path + '/';
     if (!uri.startsWith(prefix)) return undefined;
     const relative = uri.slice(prefix.length);
-    if (!Object.hasOwn(candidate.files, relative)) return undefined;
-    const text = candidate.files[relative];
+    if (!Object.hasOwn(entry.files, relative)) return undefined;
+    const text = entry.files[relative];
     if (Buffer.byteLength(text) > maxBytes) throw new Error('Resource exceeds this Host read budget');
-    return { candidate, text };
+    await access('resources/read', collectionId, ctx);
+    return { ...entry, text };
   }
 
   const source = {
-    async list({ cursor }, ctx) {
-      const offset = cursor === undefined ? 0 : Number(cursor);
-      if (!Number.isSafeInteger(offset) || offset < 0 || cursor !== undefined && String(offset) !== cursor) throw new Error('Invalid Skill cursor');
-      const skills = [];
-      for (const collectionId of allowed) {
-        await access('skills/list', collectionId, ctx);
-        const listed=catalog(collectionId).skills;
-        if(skills.length+listed.length>maxMetadataEntries)throw new Error('Scope Skill discovery within the metadata entry budget');
-        skills.push(...listed);
+    async list({ cursor }, rawContext) {
+      const ctx = resourceContext(rawContext), entries = await entriesFor(ctx);
+      // The existing protocol has a cursor. Bind it to the exact visible
+      // inventory so an intervening publication/rename cannot silently skip
+      // or repeat entries. No session catalog or new public search API.
+      const revision = artifactDigest(JSON.stringify(entries.map(entry => entry.path))).slice(7);
+      let offset = 0;
+      // The SDK's explicit one-page caller uses the initial cursor '0'.
+      // Only continuations carry a revision; '0' always restarts discovery.
+      if (cursor !== undefined && cursor !== '0') {
+        const parsed = /^([a-f0-9]{64}):([1-9][0-9]*)$/.exec(cursor);
+        if (!parsed || parsed[1] !== revision || !Number.isSafeInteger(Number(parsed[2])) || Number(parsed[2]) >= entries.length) {
+          throw new Error('Skill inventory changed or cursor is invalid; restart discovery');
+        }
+        offset = Number(parsed[2]);
       }
-      skills.sort((a, b) => skillPath(a).localeCompare(skillPath(b)));
-      const selected = skills.slice(offset, offset + pageSize);
-      const result={skills:await Promise.all(selected.map(async item=>{
-        const candidate=item.files?item:store.readVersion(item.manifest.collectionId,item.manifest.skillId,item.hash);
-        if(!candidate)throw new Error('Listed approved Skill is unavailable');
-        return skillEntry(skillPath(candidate),candidate.files,{baseUri});
-      })),...(offset+pageSize<skills.length?{nextCursor:String(offset+pageSize)}:{})};
-      if(Buffer.byteLength(JSON.stringify(result))>maxBytes)throw new Error('Skill page exceeds the metadata byte budget');
+      const skills = await Promise.all(entries.slice(offset, offset + pageSize).map(entry => skillEntry(entry.path, entryFiles(entry), { baseUri })));
+      const result = { skills, ...(offset + pageSize < entries.length ? { nextCursor: revision + ':' + (offset + pageSize) } : {}) };
+      if (Buffer.byteLength(JSON.stringify(result)) > maxBytes) throw new Error('Skill page exceeds the metadata byte budget');
+      await checkScope('skills/list', ctx);
       return result;
     },
     async get(uri, ctx) {
       const file = await findFile(uri, ctx);
-      return file && uri.endsWith('/SKILL.md') ? skillEntry(skillPath(file.candidate), file.candidate.files, { baseUri }) : undefined;
+      return file && uri.endsWith('/SKILL.md') ? skillEntry(file.path, file.files, { baseUri }) : undefined;
     },
     async read(uri, ctx) {
       const file = await findFile(uri, ctx);
       return file ? { text: file.text, mimeType: uri.endsWith('.md') ? 'text/markdown' : 'text/plain' } : undefined;
     },
-    async listResources(ctx) {
-      const resources = [];
-      let cursor;
-      do {
-        const page = await source.list({ cursor }, ctx);
-        resources.push(...page.skills.map(skill => ({ uri: skill.uri, name: skill.frontmatter.name, mimeType: 'text/markdown' })));
-        if (Buffer.byteLength(JSON.stringify(resources)) > maxBytes) throw new Error('Use scoped Skill discovery within the metadata budget');
-        cursor = page.nextCursor;
-      } while (cursor !== undefined);
+    async listResources(rawContext) {
+      const ctx = resourceContext(rawContext), entries = await entriesFor(ctx);
+      const resources = entries.map(entry => ({ uri: baseUri + entry.path + '/SKILL.md', name: entry.name, mimeType: 'text/markdown' }));
+      if (Buffer.byteLength(JSON.stringify(resources)) > maxBytes) throw new Error('Use scoped Skill discovery within the metadata budget');
+      await checkScope('skills/list', ctx);
       return resources;
     }
   };
-  if (!nativeSkillDiscovery) new SkillsExtension({ source, baseUri, cacheHint: { ttlMs: 0, cacheScope: 'private' } }).attach(server);
+  if (store) new SkillsExtension({
+    source: Object.fromEntries(Object.entries(source).map(([name, operation]) => [name, trackOperation(operation)])),
+    baseUri, cacheHint: { ttlMs: 0, cacheScope: 'private' }
+  }).attach(server);
   return server;
 }
 
@@ -362,14 +468,34 @@ export function createFlowkitHttpHandler(resolveHost) {
     const onClose = () => { if (!response.writableFinished) disconnect.abort(); };
     response.once('close', onClose);
     if (response.destroyed) onClose();
-    const server = createFlowkitMcpServer(options, disconnect.signal);
+    // A disconnected transport may finish before a non-cooperative callback.
+    // The Host's HTTP handler remains outstanding until those callbacks settle.
+    const operations = new Set();
+    let accepting = true;
+    const trackOperation = operation => (...args) => {
+      if (!accepting) throw new Error('MCP connection is closed');
+      const pending = Promise.resolve().then(() => {
+        disconnect.signal.throwIfAborted();
+        return operation(...args);
+      });
+      operations.add(pending);
+      const settled = () => operations.delete(pending);
+      void pending.then(settled, settled);
+      return pending;
+    };
+    const server = createFlowkitMcpServer(options, disconnect.signal, trackOperation);
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await server.connect(transport);
       await transport.handleRequest(request, response);
     } finally {
-      response.off('close', onClose);
-      await server.close();
+      accepting = false;
+      if (!response.writableFinished) disconnect.abort();
+      try { await server.close(); }
+      finally {
+        await Promise.allSettled([...operations]);
+        response.off('close', onClose);
+      }
     }
   };
 }

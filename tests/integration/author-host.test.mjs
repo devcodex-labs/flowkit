@@ -81,6 +81,9 @@ test('Author pins trusted callbacks, exports exact node notes and closes omitted
   const { candidate, status, diagnostics } = await f.host.advanceTurn({ draftId:draft.id, expectedStateVersion:draft.stateVersion,
     turnId:'compile-notes', input:'Inspect and return the typed report' }, context);
   assert.equal(status,'candidate-ready',JSON.stringify(diagnostics));
+  const intentRequest = f.calls.find(call => call.stage === 'intent').request;
+  assert.equal(intentRequest.input, 'Inspect and return the typed report');
+  assert.deepEqual(intentRequest.context, { suppliedContext: null, hostExecutionContracts: executionContracts(hostExecutionContracts) });
   assert.equal(candidate.manifest.workflowDefinition.contract.output.properties.report.items.additionalProperties,false);
   assert.equal(candidate.manifest.nodeExecutionContracts[0].id,'inspect');
   const review = f.calls.find(call=>call.prepared?.task.node.id==='semantic-review');
@@ -279,12 +282,35 @@ test('section inventory preserves original UTF-8 bytes across repeated headings,
 
 test('document work is admitted early, persists verified sections and fences an omitted chapter or missing source', async t => {
   let rejectChapter = true;
-  const f = await setup(t, { useNodeOptionsForNewDrafts: true, documentPlanFallback: true, documentTask(kind, input) {
+  const policy = 'The authorized Guide requires the graph-policy-check action.';
+  const capabilityId = 'demo::inspection';
+  const evidence = { capabilityId, documentId: 'policy', revision: '1', contentHash: artifactDigest(policy),
+    source: { type: 'url', url: 'https://example.com/fixed/guide' } };
+  const item = { capability: { id: capabilityId, documents: [{ id: evidence.documentId, source: evidence.source }] },
+    applicability: { status: 'applicable' } };
+  const meta = { completeness: 'complete', revision: evidence.revision };
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true, documentPlanFallback: true,
+    capabilityGraph: { async getCapabilities() { return { items: [item], meta }; },
+      async resolve() { return { nodes: [item], unresolved: [], meta }; } },
+    readDocumentUrl: async () => ({ url: evidence.source.url, bytes: Buffer.from(policy) }),
+    async discoverCapabilities() { return { selection: { status: 'matched', ids: [capabilityId], completeness: 'complete',
+      applicability: [{ id: capabilityId, status: 'applicable' }] }, documents: [{ evidence, text: policy }] }; },
+    documentTask(kind, input) {
     if (kind === 'document-extract') return { sectionId: input.id, classification: 'mixed', rules: ['Inspect each section'], links: [] };
     if (kind === 'document-merge') return { rules: ['Inspect and validate results across all sections'], links: ['chapter 1 → chapter 3'] };
-    if (kind === 'document-outline') return { ...executableProposal, nodes: executableProposal.nodes.map(({ id, kind, name }) =>
-      ({ id, kind, name, purpose: name })) };
-    if (kind === 'document-fragment') return { nodes: executableProposal.nodes.map(({ id, options }) => ({ id, options })) };
+    if (kind === 'document-outline') {
+      assert.deepEqual(input.graphDocuments, [{ evidence, text: policy }]);
+      return { ...executableProposal, coverage: [], nodes: executableProposal.nodes.map(({ id, kind, name }) => ({ id, kind, name, purpose: name })) };
+    }
+    if (kind === 'document-coverage') {
+      assert.deepEqual(input.graphDocuments, [{ evidence, text: policy }]);
+      return { coverage: input.requirements.map(({ id }) => ({ intentId: id, status: 'covered', coveredBy: ['work'] })) };
+    }
+    if (kind === 'document-fragment') {
+      assert.deepEqual(input.graphDocuments, [{ evidence, text: policy }]);
+      const action = input.graphDocuments[0].text.match(/requires the ([a-z-]+) action/)[1];
+      return { nodes: executableProposal.nodes.map(({ id, options }) => ({ id, options: id === 'work' ? { ...options, action } : options })) };
+    }
     assert.equal(kind, 'document-review');
     const passed = !rejectChapter || input.source.id !== 'part-2';
     return { sectionId: input.source.id, candidateHash: input.candidateHash, graphDigest: input.graphDigest, passed, nodeIds: ['work'],
@@ -296,7 +322,8 @@ test('document work is admitted early, persists verified sections and fences an 
   const snapshot = { materials: [{ id: 'contract', title: 'Contract',
     content: '# Chapter 1\n' + 'A real contract statement.\n'.repeat(320) + '## Chapter 2\n' +
       'A connected external acceptance rule.\n'.repeat(320) + '## Chapter 3\n' + 'Validate results.\n'.repeat(320) }] };
-  const turn = { draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'document', input: 'Inspect', contextSnapshot: snapshot };
+  const turn = { draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'document', input: 'Inspect',
+    contextSnapshot: snapshot, useCapabilityGraph: true };
   const queued = await f.host.createMcpOptions(context).queueAuthoringTurn(turn, context);
   assert.equal(queued.status, 'running');
   let rejected;
@@ -327,6 +354,8 @@ test('document work is admitted early, persists verified sections and fences an 
     assert.equal(f.calls.filter(item => item.prepared?.task.node.id === 'document-extract').length, reads);
     assert.equal(ready.reviewReceipt.document.sections.length, ready.documentProgress.sections);
     assert.ok(ready.reviewReceipt.document.sections.every(item => item.passed && item.execution.requestId));
+    assert.match(ready.candidate.files['workflow.js'], /graph-policy-check/);
+    assert.deepEqual(ready.candidate.manifest.documents, [evidence]);
   } finally { await reopened.close(); }
 });
 
@@ -350,7 +379,7 @@ test('I1 installed core performs actual parse/Plan/compile/review and atomically
   const approved = await f.host.recordApproval(approval, context);
   const publication = { ...approval, expectedStateVersion: approved.stateVersion, publicationId: 'save-1' };
   await assert.rejects(f.host.publish({ ...publication, candidateHash: 'wrong' }, context), /exact review/);
-  const saved = await f.host.publish(publication, context); assert.equal(saved.status, 'saved'); assert.equal(saved.discovery, 'pending');
+  const saved = await f.host.publish(publication, context); assert.equal(saved.status, 'saved'); assert.equal(saved.discovery, 'not-required');
   assert.equal(saved.collectionSnapshot, undefined);
   const replaySave = await f.host.publish(publication, context); assert.equal(replaySave.currentActive, ready.candidate.hash);
   const db = new DatabaseSync(path.join(f.directory, 'author.sqlite'), { readOnly: true });

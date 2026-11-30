@@ -1,16 +1,19 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
 import { createWorkflowAuthorHost } from '../dist/host.mjs';
-import { checkProfessionalSkill, planProfessionalSkills, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
+import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalSearchResults, professionalSelection, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
-import { planNewCollection } from '../src/author/collections.mjs';
+import { during } from '../src/runtime/tasks.mjs';
+import { planNewCollection, verifiedCollectionPlan } from '../src/author/collections.mjs';
+import { planCollectionGeneration } from '../src/author/generation.mjs';
+import { stageCollectionForDiscovery } from '../src/author/collection-layout.mjs';
+import { validateSkillName } from '../src/author/skill-document.mjs';
 import { authorIdentity, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from '../src/author/host-target.mjs';
 import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-artifact.mjs';
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
@@ -33,7 +36,7 @@ const sourcePanel = [
   '<!doctype html><meta charset="UTF-8"><title>FlowKit MCP</title><h1>FlowKit MCP</h1>',
   '<p>操作员已连接。请从 Codex 打开候选预览。</p><h2>添加已有工作流</h2>',
   '<form><label>选择导出的三个文件，或可信候选 JSON<input type="file" multiple accept=".js,.mmd,.html,.json" id="files"></label>',
-  '<label>Codex 插件标识（可选）<input id="codex"></label><button>生成来源引用</button></form><p aria-live="polite" id="result"></p>',
+  '<button>生成来源引用</button></form><p aria-live="polite" id="result"></p>',
   '<script>document.querySelector("form").addEventListener("submit", async event => {',
   'event.preventDefault(); const result = document.querySelector("#result");',
   'try { const files = [...document.querySelector("#files").files]; const source = Object.create(null);',
@@ -41,7 +44,7 @@ const sourcePanel = [
   'let payload = source;',
   'if (files.length === 1 && files[0].name.endsWith(".json")) payload = JSON.parse(await files[0].text());',
   'else for (const file of files) { if (!["workflow.js","workflow.mmd","workflow.html"].includes(file.name) || Object.hasOwn(source,file.name)) throw Error("文件名不受支持或重复"); source[file.name] = await file.text(); }',
-  'const response = await fetch("/sources", {method:"POST",body:new URLSearchParams({source:JSON.stringify(payload),codex:document.querySelector("#codex").value.trim()})});',
+  'const response = await fetch("/sources", {method:"POST",body:new URLSearchParams({source:JSON.stringify(payload)})});',
   'const data = await response.json(); if (!response.ok) throw Error(data.error); result.textContent = "来源引用 " + data.sourceRef + "，可交给 Codex 添加。";',
   '} catch(error) {result.textContent = error.message;}});</script>'
 ].join('\n');
@@ -67,15 +70,6 @@ async function readBody(req, limit) {
   return Buffer.concat(data).toString('utf8');
 }
 
-function canInstall(selector) {
-  if (!/^[a-z0-9][a-z0-9-]*@[a-z0-9][a-z0-9-]*$/.test(selector ?? '')) return false;
-  const result = spawnSync('codex', ['plugin', 'list', '--marketplace', selector.split('@')[1], '--available', '--json'],
-    { encoding: 'utf8', timeout: 8000, windowsHide: true });
-  if (result.status !== 0) return false;
-  const listing = JSON.parse(result.stdout);
-  return [...listing.installed, ...listing.available].some(plugin => plugin.pluginId === selector);
-}
-
 function acquireServiceLease(dataDir) {
   const lease = new DatabaseSync(path.join(dataDir, 'service-lock.sqlite'));
   try { lease.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE'); }
@@ -89,7 +83,109 @@ function acquireServiceLease(dataDir) {
   };
 }
 
+/** Cancel a waiting request without releasing a slot held by a real transport. */
+export async function runModelInSlot(operation, signal, activeCalls, limit) {
+  while (activeCalls.size >= limit) {
+    const available = Promise.race(activeCalls);
+    await during(signal, () => available);
+  }
+  signal.throwIfAborted();
+  const request = Promise.resolve().then(() => {
+    signal.throwIfAborted();
+    return operation();
+  });
+  const settled = request.then(() => undefined, () => undefined);
+  activeCalls.add(settled);
+  try { return await request; }
+  finally { activeCalls.delete(settled); }
+}
+
+const localStringFields = ['namespace', 'workspaceId', 'dataDir', 'exportDir', 'mcpTokenEnv',
+  'defaultCollection', 'authorProvider', 'authorModelEnv', 'codexSkillsWorkspace'];
+const localTimeoutFields = ['authorTaskTimeoutMs', 'authorTurnDurationMs', 'designTurnDurationMs', 'resourceReadTimeoutMs'];
+
+function checkedConfigObject(value, keys, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new TypeError(label + ' must be an object');
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    if (!keys.includes(key)) throw new TypeError('Unknown ' + label + ' field: ' + String(key));
+  }
+}
+const nonblank = value => typeof value === 'string' && !!value.trim() && !value.includes('\0');
+
+/** Durable local operation keys use stable authority, not a connection or display name. */
+export function localOperationKey(kind, context, collectionId, requestId) {
+  const scope = [context.namespace, context.principalId, context.workspaceId, collectionId];
+  if (!['add', 'design', 'relayout'].includes(kind) || scope.some(value => !nonblank(value)) ||
+      typeof requestId !== 'string' || !requestId.length) throw new TypeError('Invalid local operation identity');
+  return kind + '-v2:' + authorIdentity([...scope, requestId]).slice(7);
+}
+
+/** Old unscoped rows can only belong to the original single-collection owner.
+ * Keep the original key/receipt (including signed links); never copy or redispatch. */
+export function selectLocalJournalKey(kind, context, collectionId, requestId, originalContext, originalCollectionId, get) {
+  const scoped = localOperationKey(kind, context, collectionId, requestId);
+  if (scoped !== localOperationKey(kind, originalContext, originalCollectionId, requestId)) return scoped;
+  const legacy = kind === 'design' ? 'design:' + artifactDigest(requestId).slice(7) : kind + ':' + requestId;
+  if (get(legacy) === undefined) return scoped;
+  if (get(scoped) !== undefined) throw new Error('Ambiguous local operation history; reconcile the original receipt');
+  return legacy;
+}
+
+/** Validate the documented local service input, not the independent Host dependency ports. */
+function validateLocalConfig(config) {
+  checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
+  for (const key of localStringFields) {
+    if (config[key] !== undefined && !nonblank(config[key])) throw new TypeError('Invalid local config field: ' + key);
+  }
+  for (const key of localTimeoutFields) {
+    const value = config[key];
+    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 2147483647)) {
+      throw new TypeError('Local service timeouts must be positive integer milliseconds within the timer range: ' + key);
+    }
+  }
+  if (config.listen !== undefined) {
+    checkedConfigObject(config.listen, ['host', 'port', 'mcpPath'], 'listen');
+    for (const key of ['host', 'mcpPath']) {
+      if (config.listen[key] !== undefined && !nonblank(config.listen[key])) throw new TypeError('Invalid listen field: ' + key);
+    }
+    if (config.listen.port !== undefined && (!Number.isInteger(config.listen.port) ||
+        config.listen.port < 0 || config.listen.port > 65535)) throw new TypeError('Invalid listen field: port');
+  }
+  if (config.authorProvider !== undefined && !['codex', 'openai'].includes(config.authorProvider)) {
+    throw new TypeError('Choose the codex or openai Author provider');
+  }
+  if (config.capabilityGraph !== undefined && typeof config.capabilityGraph !== 'boolean') {
+    throw new TypeError('capabilityGraph must be a boolean');
+  }
+  if (config.codexSkillsWorkspace !== undefined && !path.isAbsolute(config.codexSkillsWorkspace)) {
+    throw new TypeError('codexSkillsWorkspace must be an absolute directory');
+  }
+  if (config.defaultCollection !== undefined) validateSkillName(config.defaultCollection);
+}
+
 export async function startLocalMcp(config, dependencies = {}) {
+  validateLocalConfig(config);
+  // Additional grants are supplied by the trusted embedding Host, not by
+  // model arguments or by creating a name in local JSON configuration.
+  const additionalCollectionIds = dependencies.collectionIds ?? [];
+  if (!Array.isArray(additionalCollectionIds) || additionalCollectionIds.some(id =>
+      typeof id !== 'string' || !id.length || id.length > 256 || /\s|\0/.test(id))) {
+    throw new TypeError('Host collectionIds must be logical collection IDs');
+  }
+  if (Boolean(dependencies.resolveCollectionPlan) !== Boolean(dependencies.authorizeCollectionPlan) ||
+      dependencies.resolveCollectionPlan && (typeof dependencies.resolveCollectionPlan !== 'function' ||
+      typeof dependencies.authorizeCollectionPlan !== 'function')) {
+    throw new TypeError('Host collection plans require both a resolver and an approval verifier');
+  }
+  const hostDefaultCollectionId = dependencies.defaultCollectionId;
+  if (hostDefaultCollectionId !== undefined && (typeof hostDefaultCollectionId !== 'string' ||
+      !hostDefaultCollectionId.length || hostDefaultCollectionId.length > 256 || /\s|\0/.test(hostDefaultCollectionId))) {
+    throw new TypeError('Host defaultCollectionId must be a logical collection ID');
+  }
+  const grantedAdditionalIds = [...additionalCollectionIds];
   const listen = config.listen ?? {};
   const host = listen.host ?? '127.0.0.1';
   const port = listen.port ?? 8765;
@@ -100,19 +196,19 @@ export async function startLocalMcp(config, dependencies = {}) {
   const exportDir = path.resolve(config.exportDir ?? 'flowkit-exports');
   const credential = dependencies.credential ?? process.env[config.mcpTokenEnv ?? 'FLOWKIT_MCP_TOKEN'];
   const collectionName = config.defaultCollection ?? 'flowkit-workflows';
-  const timeouts = [config.authorTaskTimeoutMs, config.authorTurnDurationMs, config.designTurnDurationMs, config.resourceReadTimeoutMs];
-  if (timeouts.some(value => value !== undefined && (!Number.isInteger(value) || value < 1 || value > 2147483647))) {
-    throw new TypeError('Local service timeouts must be positive integer milliseconds within the timer range');
-  }
   if (host !== '127.0.0.1' || !Number.isInteger(port) || port < 0 || port > 65535 ||
       !/^\/[a-z][a-z0-9-]*$/.test(mcpPath) || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
       typeof credential !== 'string' || credential.length < 24) throw new Error('Configure a loopback address and a FlowKit MCP token of at least 24 characters');
-  await mkdir(dataDir, { recursive: true });
+  if (config.capabilityGraph && dependencies.capabilityGraph) throw new TypeError('Choose local or externally supplied Capability Graph');
+  if (config.capabilityGraph && (dependencies.discoverCapabilities || dependencies.matchCapability)) {
+    throw new TypeError('Configure discovery and matching with the same Capability Graph binding');
+  }
   const trustedExports = exportTrust(config.trustedExportKeys);
+  await mkdir(dataDir, { recursive: true });
   const releaseLease = acquireServiceLease(dataDir);
   try {
     return await bindLocalMcp({ config, dependencies, host, port, mcpPath, namespace, workspaceId, dataDir,
-      exportDir, credential, collectionName, releaseLease, trustedExports });
+      exportDir, credential, collectionName, releaseLease, trustedExports, grantedAdditionalIds, hostDefaultCollectionId });
   } catch (error) {
     releaseLease();
     throw error;
@@ -120,7 +216,7 @@ export async function startLocalMcp(config, dependencies = {}) {
 }
 
 async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespace, workspaceId, dataDir,
-  exportDir, credential, collectionName, releaseLease, trustedExports }) {
+  exportDir, credential, collectionName, releaseLease, trustedExports, grantedAdditionalIds, hostDefaultCollectionId }) {
   const resourceReadTimeoutMs = config.resourceReadTimeoutMs ?? 90_000;
   const data = new DatabaseSync(path.join(dataDir, 'local-mcp.sqlite'));
   data.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS local_mcp (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;');
@@ -134,18 +230,50 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   };
   const put = (key, value) => data.prepare('INSERT INTO local_mcp VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(key, JSON.stringify(value));
-  const key = insert('signing-key', token());
-  const identity = insert('service-identity', { namespace, workspaceId, collectionName });
-  if (authorIdentity(identity) !== authorIdentity({ namespace, workspaceId, collectionName })) {
+  let key, collectionPlan;
+  data.exec('BEGIN IMMEDIATE');
+  try {
+    const identity = get('service-identity');
+    const previousPlan = get('collection-plan');
+    if (identity !== undefined && (identity?.namespace !== namespace || identity?.workspaceId !== workspaceId) ||
+        previousPlan && !identity) throw new Error('Use a different data directory for a different namespace or workspace');
+    const previousName = previousPlan?.destination?.name ?? identity?.collectionName;
+    if (identity?.collectionName && previousPlan && identity.collectionName !== previousName) {
+      throw new Error('The original collection binding is inconsistent; reconcile before opening the service');
+    }
+    // This reference Host still admits its one persisted collection. Changing
+    // the config label is not an authorized collection create/switch operation.
+    if (previousName && config.defaultCollection !== undefined && collectionName !== previousName) {
+      throw new Error('The data directory has a different approved collection; explicit collection selection is required');
+    }
+    collectionName = previousName ?? collectionName;
+    key = insert('signing-key', token());
+    collectionPlan = previousPlan ?? insert('collection-plan', planNewCollection({ name: collectionName }, [], () => null));
+    // The persisted collection plan owns the default logical ID, separately
+    // from the namespace/workspace identity. Keep the original plan and key.
+    put('service-identity', { namespace, workspaceId });
+    data.exec('COMMIT');
+  } catch (error) {
+    data.exec('ROLLBACK');
     data.close();
-    throw new Error('Use a different data directory for a different namespace, workspace or collection');
+    throw error;
   }
-  const collectionPlan = get('collection-plan') ?? insert('collection-plan', planNewCollection({ name: collectionName }, [], () => null));
   const collectionId = collectionPlan.destination.id;
+  const collectionIds = [...new Set([collectionId, ...grantedAdditionalIds])];
   const operatorCookie = 'flowkit_operator_' + artifactDigest(collectionId).slice(7, 31);
   const operatorCookiePattern = new RegExp('(?:^|;\\s*)' + operatorCookie + '=([^;]+)');
   const context = { namespace, workspaceId, principalId: 'flowkit-local-owner', sessionId: 'flowkit-local-workspace',
-    authorizedCollections: [collectionId], authorizationSnapshotRef: 'flowkit-local-owner-v1' };
+    authorizedCollections: collectionIds, authorizationSnapshotRef: 'flowkit-local-owner-v1' };
+  const granted = (id, requestContext = context) => collectionIds.includes(id) &&
+    requestContext?.namespace === namespace && requestContext.principalId === context.principalId &&
+    requestContext.workspaceId === workspaceId && requestContext.authorizedCollections?.includes(id);
+  const assertGranted = (id, requestContext) => {
+    if (!granted(id, requestContext)) throw new Error('Collection access denied');
+  };
+  // This scope is the persisted original single-collection binding. Do not
+  // treat a future selected/default collection as the legacy journal owner.
+  const journalKey = (kind, requestContext, targetCollectionId, requestId) =>
+    selectLocalJournalKey(kind, requestContext, targetCollectionId, requestId, context, collectionPlan.destination.id, get);
   const hostProfile = { id: 'flowkit-local-authoring', digest: artifactDigest('flowkit-local-authoring-v1') };
   const bootstrap = token();
   let bootstrapUsed = false;
@@ -169,6 +297,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   function trustedImport(sourceRef) {
     const source = get('import:' + sourceRef);
     if (!source?.candidate || source.exporterKey !== null && !trustedExports.has(source.exporterKey)) return undefined;
+    const origin = source.candidate.manifest.collectionId;
+    if (binding?.store.readCollectionMetadata(origin, { limit: 1 }) && !granted(origin)) return undefined;
     return source;
   }
   function trustedDraft(draft) {
@@ -179,7 +309,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   }
   const untrustedReason = '接收实例尚未信任或无法核对该导出公钥。请核对公钥后重新登记文件。';
   const storeFile = path.join(dataDir, 'author.sqlite');
-  let authorHost, server, modelWorkspace, localGraph;
+  let authorHost, binding, server, modelWorkspace, localGraph;
   let storageClosed = false;
   const recoveryProofs = new Map();
   const layoutAbort = new AbortController();
@@ -188,51 +318,169 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   const designFailures = new Map();
   const legacyDesignNames = ['design.html', 'design.mmd'];
   const designNames = result => result.format === 2 ? ['design.html'] : legacyDesignNames;
-  const designOwner = context => authorIdentity([context.principalId, context.workspaceId, collectionId]);
+  const designOwner = (context, targetCollectionId) => authorIdentity([context.principalId, context.workspaceId, targetCollectionId]);
+  const designCollection = record => record?.collectionId ?? collectionId;
+  const ownsDesign = (record, requestContext, targetCollectionId) => !!record &&
+    granted(targetCollectionId, requestContext) && designCollection(record) === targetCollectionId &&
+    (record.owner === designOwner(requestContext, targetCollectionId) ||
+      !record.owner && targetCollectionId === collectionId);
   const closeStorage = async () => {
     if (storageClosed) return;
+    data.close();
+    await localGraph?.registry.close();
+    if (modelWorkspace) await rmdir(modelWorkspace);
+    releaseLease();
     storageClosed = true;
-    try {
-      data.close();
-      await localGraph?.registry.close();
-      if (modelWorkspace) await rmdir(modelWorkspace);
-    } finally { releaseLease(); }
   };
   try {
     const exportKey = get('export-key-v1') ?? insert('export-key-v1', newExportKey());
     const provider = config.authorProvider ?? 'codex';
-    const nativeSkills = config.codexSkillsWorkspace === undefined ? undefined : await createLocalCodexSkills({
-      workspace: config.codexSkillsWorkspace, root: path.join(dataDir, 'codex-skill-generations'),
-      collection: collectionPlan.destination, get, put,
-      readManaged: (mapping, name) => {
-        const entry = binding.store.authorTransaction(state => {
-          const op = state.findPublication(mapping.operationId);
-          if (op?.snapshotHash !== mapping.snapshotHash || op.generation?.manifestHash !== mapping.manifestHash ||
-              op.generation?.generationId !== mapping.generationId) return null;
-          return op.collectionSnapshot?.skills.find(({ manifest }) => manifest.name === name && manifest.kind === 'professional');
+    // This receipt binds our existing link namespace to the previously
+    // authorized workspace, including when native discovery is later disabled.
+    const nativeEnabled = config.codexSkillsWorkspace !== undefined;
+    const priorNative = get('codex-native-binding');
+    const nativeWorkspace = nativeEnabled ? await realpath(config.codexSkillsWorkspace) : priorNative?.workspace;
+    if (priorNative && nativeWorkspace !== priorNative.workspace) {
+      throw new Error('Reconcile the original native workspace before changing its binding');
+    }
+    const knownNativeIds = [...new Set([...(priorNative?.collectionIds ?? []), ...collectionIds])];
+    const nativeRoot = path.join(dataDir, 'codex-skill-generations');
+    const projectionKind = operation => operation === 'rename' ? 'collection-rename' :
+      operation === 'refresh-root' ? 'collection-root-refresh' : undefined;
+    function nativeProjectionOperation(id, receipt) {
+      if (receipt?.operationKind !== undefined) {
+        const op = get('native-rename-projection:' + receipt.operationId);
+        if (!op || !['applied', 'pending', 'active'].includes(op.status) || op.collectionId !== id ||
+            op.namespace !== namespace || typeof op.approvalRef !== 'string' || !op.approvalRef.trim() ||
+            op.operationId !== receipt.operationId || op.projectionId !== receipt.projectionId ||
+            op.snapshotHash !== receipt.snapshotHash || op.generation?.generationId !== receipt.generationId ||
+            op.generation?.discoveryRoot !== receipt.discoveryRoot || op.generation?.manifestHash !== receipt.manifestHash ||
+            projectionKind(op.plan?.operation) !== receipt.operationKind ||
+            op.plannedGeneration?.operationKind !== receipt.operationKind || op.plannedGeneration?.projectionId !== op.projectionId ||
+            op.plannedGeneration?.complete !== receipt.discoveryRoot || op.plannedGeneration?.snapshotHash !== receipt.snapshotHash) return null;
+        // Saved projections attest the approved bytes, including the template
+        // in use when the operator approved the collection plan.
+        if (artifactDigest(JSON.stringify(op.plan)) !== op.planHash || op.plan.destination?.id !== id ||
+            op.plan.expectedSnapshotHash !== op.previousSnapshotHash) return null;
+        return op;
+      }
+      const op = binding?.store.authorTransaction(state => state.findPublication(receipt?.operationId));
+      if (!op || op.collectionId !== id || op.namespace !== namespace || op.generationRemoved ||
+          op.generation?.generationId !== receipt.generationId || op.snapshotHash !== receipt.snapshotHash ||
+          op.generation?.discoveryRoot !== receipt.discoveryRoot || op.generation?.manifestHash !== receipt.manifestHash ||
+          op.plannedGeneration?.complete !== receipt.discoveryRoot || op.collectionSnapshot?.collection?.id !== id) return null;
+      return op;
+    }
+    const allowNativeProjection = (id, receipt) => nativeEnabled && granted(id) &&
+      !!nativeProjectionOperation(id, receipt) &&
+      authorIdentity(binding.store.readCollectionMetadata(id, { limit: 10001 })) === receipt.snapshotHash;
+    const nativeAdapter = nativeWorkspace === undefined ? undefined : await createLocalCodexSkills({
+      workspace: nativeWorkspace, root: nativeRoot, collection: collectionPlan.destination,
+      collectionIds: nativeEnabled ? collectionIds : [], knownCollectionIds: knownNativeIds,
+      resolveCollection: id => binding?.store.readCollectionMetadata(id, { limit: 1 })?.collection,
+      resolveProjection: (id, receipt) => {
+        const op = nativeProjectionOperation(id, receipt);
+        return op?.collectionSnapshot?.collection ?? op?.plan?.destination ?? null;
+      },
+      allowProjection: allowNativeProjection, get, put, readCatalog: dependencies.readNativeSkillCatalog
+    });
+    if (nativeAdapter) put('codex-native-binding', { workspace: nativeWorkspace, collectionIds: knownNativeIds });
+    const nativeSkills = nativeEnabled ? nativeAdapter : undefined;
+    const reconcileNative = ids => nativeAdapter?.reconcile({
+      ...(ids ? { ids } : {}),
+      restore: async (id, receipt, signal) => {
+        const op = nativeProjectionOperation(id, receipt);
+        if (!op || !allowNativeProjection(id, receipt)) throw new Error('Original native projection is no longer current');
+        // Reuse the original durable plan and exact approved snapshot; the
+        // existing generation materializer verifies every owned byte.
+        await stageCollectionForDiscovery(binding.store, id, nativeRoot, {
+          snapshot: binding.store.readCollection(id), plan: op.plannedGeneration, signal
         });
-        return entry && binding.store.readVersion(collectionId, entry.manifest.skillId, entry.hash);
       }
     });
     if (!dependencies.modelBinding && provider === 'codex') modelWorkspace = await mkdtemp(path.join(tmpdir(), 'flowkit-local-model-'));
+    async function saveNativeRename(intent) {
+      put('native-rename-intent:' + intent.collectionId, intent);
+      put('native-rename-projection:' + intent.operationId, intent);
+    }
+    async function projectNativeRename(intent, requestContext = context, signal) {
+      const id = intent.collectionId;
+      assertGranted(id, requestContext);
+      const metadata = binding.store.readCollectionMetadata(id, { limit: 10001 });
+      if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
+        intent.status = 'superseded';
+        await saveNativeRename(intent);
+        return;
+      }
+      const snapshot = binding.store.readCollection(id);
+      const generated = await stageCollectionForDiscovery(binding.store, id, nativeRoot,
+        { snapshot, plan: intent.plannedGeneration, signal });
+      intent = { ...intent, status: 'pending', generation: generated };
+      await saveNativeRename(intent);
+      await reconcileNative([id]);
+      const scope = { namespace, collectionId: id, requestContext, signal };
+      let mapping = await nativeAdapter.discovery.readMapping(scope);
+      const next = { operationKind: intent.plannedGeneration.operationKind, projectionId: intent.projectionId,
+        generationId: generated.generationId, discoveryRoot: generated.discoveryRoot,
+        snapshotHash: intent.snapshotHash, manifestHash: generated.manifestHash, operationId: intent.operationId };
+      const matches = value => value?.operationKind === next.operationKind && value?.projectionId === next.projectionId &&
+        value?.generationId === next.generationId && value?.discoveryRoot === next.discoveryRoot &&
+        value?.snapshotHash === next.snapshotHash && value?.manifestHash === next.manifestHash &&
+        value?.operationId === next.operationId;
+      if (!matches(mapping)) {
+        if (mapping) throw new Error('Native mapping changed after the approved collection change');
+        const withdrawn = intent.mappingReceipt ?? intent.previousMapping;
+        if (withdrawn && await nativeAdapter.discovery.confirmWithdrawnMapping({ ...scope, expected: withdrawn }) !== true) {
+          throw new Error('The previous Native mapping has no exact authorized withdrawal receipt');
+        }
+        await binding.authorize({ action: 'discovery-switch', collectionId: id, requestContext, signal }, requestContext);
+        await nativeAdapter.discovery.compareAndSetMapping({ ...scope, expected: null, next, operationId: intent.operationId });
+        mapping = await nativeAdapter.discovery.readMapping(scope);
+      }
+      if (!matches(mapping)) throw new Error('Native collection mapping CAS/readback did not confirm');
+      if (nativeAdapter.discovery.observeMapping && await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
+        files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) !== true) {
+        return intent;
+      }
+      intent = { ...intent, status: 'active', generation: generated, mappingReceipt: mapping };
+      await saveNativeRename(intent);
+      return intent;
+    }
+    async function confirmNativeRename(intent, requestContext, signal) {
+      if ((await projectNativeRename(intent, requestContext, signal))?.status === 'pending') {
+        throw Object.assign(new Error('Collection change is saved; Codex has not observed its Native projection'),
+          { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+      }
+    }
+    async function resumeNativeRenameProjections() {
+      if (!nativeEnabled || !nativeAdapter) return;
+      for (const id of knownNativeIds) {
+        const intent = get('native-rename-intent:' + id);
+        if (!intent || !['authorized', 'applied', 'pending', 'active'].includes(intent.status) || !granted(id)) continue;
+        const current = binding.store.readCollectionMetadata(id, { limit: 10001 });
+        const currentHash = current && authorIdentity(current);
+        if (intent.status === 'authorized' && currentHash === intent.previousSnapshotHash) {
+          intent.status = 'not-applied';
+          await saveNativeRename(intent);
+          continue;
+        }
+        if (currentHash !== intent.snapshotHash) {
+          intent.status = 'superseded';
+          await saveNativeRename(intent);
+          continue;
+        }
+        if (intent.status === 'authorized') {
+          intent.status = 'applied';
+          await saveNativeRename(intent);
+        }
+        await projectNativeRename(intent, context);
+      }
+    }
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
       model: process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'], apiKey: process.env.OPENAI_API_KEY, workspace: modelWorkspace });
-    if (config.capabilityGraph !== undefined && typeof config.capabilityGraph !== 'boolean') throw new TypeError('capabilityGraph must be a boolean');
-    if (config.capabilityGraph && dependencies.capabilityGraph) throw new TypeError('Choose local or externally supplied Capability Graph');
-    if (config.capabilityGraph && (dependencies.discoverCapabilities || dependencies.matchCapability)) {
-      throw new TypeError('Configure discovery and matching with the same Capability Graph binding');
-    }
     if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs);
     const modelLayoutCalls = new Set();
-    async function runLocalModel(operation, signal) {
-      while (modelLayoutCalls.size >= capacity.maxPhysicalExecutions) await Promise.race(modelLayoutCalls);
-      signal.throwIfAborted();
-      const request = Promise.resolve().then(operation);
-      const settled = request.then(() => undefined, () => undefined);
-      modelLayoutCalls.add(settled);
-      try { return await request; }
-      finally { modelLayoutCalls.delete(settled); }
-    }
+    const runLocalModel = (operation, signal) => runModelInSlot(operation, signal, modelLayoutCalls, capacity.maxPhysicalExecutions);
     const planLayout = input => runLocalModel(() => model.planLayout(input), input.signal);
     const selectedLayoutKey = hash => 'preview-layout-selection:' + viewerHash + ':' + hash;
     const baseLayoutRevision = hash => artifactDigest(JSON.stringify(['layout-initial', viewerHash, hash]));
@@ -242,7 +490,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return selected?.source === 'model' ? get(selected.key)?.layout : undefined;
     }
     const materialError = (code, message) => Object.assign(new Error(message), { code });
-    async function resolveSources(sources, requestContext, signal, allowDesign = true) {
+    async function resolveSources(sources, requestContext, signal, collectionId, allowDesign = true) {
+      assertGranted(collectionId, requestContext);
       const materials = [], designs = [];
       for (const source of sources) {
         signal?.throwIfAborted();
@@ -266,12 +515,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           const record = key && get(key);
           const result = record?.result;
           if (result?.designHash !== source.sha256 || !record?.selection || !record.summary ||
-              record.owner && record.owner !== designOwner(requestContext) ||
+              !ownsDesign(record, requestContext, collectionId) ||
               !(await deliveryMatches(result.directory, result.hashes, designNames(result)))) {
             throw materialError('FKA_MATERIAL_UNAVAILABLE', 'The selected design version is unavailable or differs from the delivered version');
           }
-          const selected = source.groupId ? await resolveDesignGroup(record, source.groupId, requestContext, signal) :
-            { materials: await resolveDesignMaterials(record, requestContext, signal), summary: record.summary };
+          const selected = source.groupId ? await resolveDesignGroup(record, source.groupId, requestContext, signal, collectionId) :
+            { materials: await resolveDesignMaterials(record, requestContext, signal, collectionId), summary: record.summary };
           materials.push(...selected.materials);
           designs.push({ sha256: result.designHash, ...(source.groupId ? { groupId: source.groupId } : {}),
             summary: selected.summary });
@@ -284,8 +533,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return { materials, designs };
     }
 
-    async function resolveDesignMaterials(record, requestContext, signal) {
-      const { materials } = await resolveSources(record.selection, requestContext, signal, false);
+    async function resolveDesignMaterials(record, requestContext, signal, collectionId) {
+      const { materials } = await resolveSources(record.selection, requestContext, signal, collectionId, false);
       if (artifactDigest(JSON.stringify([record.title, materials])) !== record.materialHash) {
         throw materialError('FKA_MATERIAL_CHANGED', 'The selected design material no longer matches its reviewed version');
       }
@@ -307,11 +556,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return { text, ...(lines?{lines}:{}), mimeType:/\.(?:md|markdown)$/i.test(source.title)?'text/markdown':'text/plain' };
     }
 
-    const approveExcerpt = (source, range, requestContext, signal) =>
+    const approveExcerpt = (source, range, requestContext, signal, collectionId) =>
       dependencies.authorizeDesignExcerptExport?.({sourceId:source.id,sourceDigest:source.digest,
         rangeId:range.id,rangeDigest:range.digest,start:range.start,end:range.end,collectionId,requestContext,signal});
 
-    async function designExportExcerpts(design, materials, requestContext, signal) {
+    async function designExportExcerpts(design, materials, requestContext, signal, collectionId) {
       if (typeof dependencies.authorizeDesignExcerptExport!=='function') return [];
       const sources=new Map(design.sources.map(source=>[source.id,source]));
       const byId=new Map(materials.map(material=>[material.id,material]));
@@ -322,7 +571,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const size=range.end-range.start;
         if(total+size>256*1024)continue;
         const source=sources.get(range.sourceId);
-        if(await approveExcerpt(source,range,requestContext,signal)!==true)continue;
+        if(await approveExcerpt(source,range,requestContext,signal,collectionId)!==true)continue;
         const evidence=designEvidence(source,byId.get(source.id),range);
         if(evidence) {
           total+=size;
@@ -332,12 +581,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return excerpts;
     }
 
-    async function resolveDesignGroup(record, groupId, requestContext, signal) {
+    async function resolveDesignGroup(record, groupId, requestContext, signal, collectionId) {
       const group = record.summary.groups?.find(item => item.id === groupId);
       if (!group) throw materialError('FKA_MATERIAL_UNAVAILABLE', 'Unknown section in the selected design version');
       const selected = new Set(group.ranges.map(range => range.sourceId));
       const pinned = new Map(record.summary.sources.map(source => [source.id, source]));
-      const { materials } = await resolveSources(record.selection.filter(source => selected.has(source.id)), requestContext, signal, false);
+      const { materials } = await resolveSources(record.selection.filter(source => selected.has(source.id)), requestContext, signal, collectionId, false);
       const byId = new Map(materials.map(material => {
         if (pinned.get(material.id)?.digest !== artifactDigest(material.content)) {
           throw materialError('FKA_MATERIAL_CHANGED', 'The selected design material no longer matches its reviewed version');
@@ -365,7 +614,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       if (previous && authorIdentity(selected) !== authorIdentity(previous)) {
         throw materialError('FKA_MATERIAL_CHANGED', 'Choose a new draft to replace its exact material selection');
       }
-      const snapshot = await resolveSources(selected, requestContext, signal);
+      const snapshot = await resolveSources(selected, requestContext, signal, draft.collectionId);
       if (!previous) {
         if (input.expectedStateVersion !== draft.stateVersion) throw new Error('The draft state version changed');
         const saved = insert(key, selected);
@@ -374,26 +623,27 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return { ...input, contextSnapshot: { hostContext: input.contextSnapshot ?? null, ...snapshot } };
     }
 
-    async function reauthorizeDraftSources(draftId, requestContext, signal) {
+    async function reauthorizeDraftSources(draftId, requestContext, signal, collectionId) {
       const selected = get('authoring-materials:' + draftId);
-      if (selected) await resolveSources(selected, requestContext, signal);
+      if (selected) await resolveSources(selected, requestContext, signal, collectionId);
     }
 
     const designTurnTimeout = { code: 'FKA_DESIGN_TURN_TIMEOUT', message: 'Design turn timed out' };
     const designModelTimeout = { code: 'FKA_DESIGN_MODEL_TIMEOUT', message: 'Design model request timed out' };
     const designInterrupted = { code: 'FKA_DESIGN_INTERRUPTED', message: 'The local Host stopped the Design turn' };
 
-    async function createDesign({ requestId, title, materials, sources, resumeToken }, requestContext, signal) {
+    async function createDesign({ collectionId: targetCollectionId, requestId, title, materials, sources, resumeToken }, requestContext, signal) {
+      assertGranted(targetCollectionId, requestContext);
       const selection = sources ?? materials.map(item => ({ kind: 'text', ...item }));
-      materials = (await resolveSources(selection, requestContext, signal, false)).materials;
+      materials = (await resolveSources(selection, requestContext, signal, targetCollectionId, false)).materials;
       const materialHash = artifactDigest(JSON.stringify([title, materials]));
-      const key = 'design:' + artifactDigest(requestId).slice(7);
-      const owner = designOwner(requestContext);
+      const key = journalKey('design', requestContext, targetCollectionId, requestId);
+      const owner = designOwner(requestContext, targetCollectionId);
       const identity = authorIdentity([provider, process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'] ?? null]);
       let record = resumeToken === undefined
-        ? insert(key, { materialHash, title, selection, owner, identity }) : get(key);
+        ? insert(key, { collectionId: targetCollectionId, materialHash, title, selection, owner, identity }) : get(key);
       if (!record) throw materialError('FKA_DESIGN_RESUME_UNAVAILABLE', 'No Design attempt is available to resume');
-      if (record.materialHash !== materialHash || record.owner && record.owner !== owner ||
+      if (record.materialHash !== materialHash || !ownsDesign(record, requestContext, targetCollectionId) ||
           !record.result && record.identity && record.identity !== identity ||
           record.selection && authorIdentity(record.selection) !== authorIdentity(selection)) {
         throw new Error('Design request ID already belongs to different source material');
@@ -406,7 +656,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const matches = await deliveryMatches(value.directory, value.hashes, designNames(value));
         const current = get(key);
         if (matches && !designRequests.has(key) && current.attempt?.id === record.attempt.id) {
-          record = { materialHash, title, selection, owner, identity, summary, result: value };
+          record = { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, summary, result: value };
           put(key, record);
         } else {
           record = current;
@@ -474,7 +724,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                 save: (section, receipt) => put(key + ':' + section, receipt),
                 async authorize(ids) {
                   const needed = new Set(ids);
-                  const { materials: fresh } = await resolveSources(selection.filter(source => needed.has(source.id)), requestContext, workSignal, false);
+                  const { materials: fresh } = await resolveSources(selection.filter(source => needed.has(source.id)), requestContext, workSignal, targetCollectionId, false);
                   if (fresh.length !== needed.size || fresh.some(item => artifactDigest(item.content) !== original.get(item.id))) {
                     throw materialError('FKA_MATERIAL_CHANGED', 'The selected design section has changed');
                   }
@@ -482,11 +732,17 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               const merged = mergeDesignSections(title, materials, sections);
               const { graph, design, mermaid, viewManifest } = merged;
               const canvas = planDesignCanvas(graph, design);
-              function arrange(graph, ceiling) {
-                const layoutMs = Math.max(0, Math.min(ceiling, Math.floor((expiresAt - performance.now()) / 2)));
-                if (layoutMs && model.planLayout) {
-                  return arrangeDesign(graph, AbortSignal.any([workSignal, AbortSignal.timeout(layoutMs)]));
+              // Optional layout shares one budget across all view scopes. Recomputing
+              // half the remaining time per scope can consume almost all delivery time.
+              let layoutSignal;
+              function arrange(graph) {
+                if (!model.planLayout || workSignal.aborted) return;
+                if (!layoutSignal) {
+                  const layoutMs = Math.max(0, Math.min(60_000, Math.floor((expiresAt - performance.now()) / 2)));
+                  if (!layoutMs) return;
+                  layoutSignal = AbortSignal.any([workSignal, AbortSignal.timeout(layoutMs)]);
                 }
+                return arrangeDesign(graph, layoutSignal);
               }
               let project, viewLayout, layoutSource = 'fallback';
               if (canvas) {
@@ -494,11 +750,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                 const positions = [];
                 let arranged = 0, modelScopes = 0;
                 for (const { id, graph: rawScope } of layoutGraphs) {
-                  layoutAbort.signal.throwIfAborted();
+                  workSignal.throwIfAborted();
                   const scope = projectDesignLayoutGraph(rawScope);
                   const needsModel = scope.nodes.length > 1 || scope.referenceEdges.length > 0;
                   if (needsModel) modelScopes++;
-                  const arrangement = needsModel ? await arrange(scope, 60_000) : undefined;
+                  const arrangement = needsModel ? await arrange(scope) : undefined;
                   if (arrangement?.layout) arranged++;
                   const layout = arrangement?.layout ?? defaultLayout(scope);
                   const packed = packDesignScope(id, scope, layout, Boolean(arrangement?.layout));
@@ -509,11 +765,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                 project = { ...structure, positions };
                 layoutSource = arranged && arranged === modelScopes ? 'model' : arranged ? 'mixed' : 'fallback';
               } else {
-                viewLayout = (await arrange(graph, 60_000))?.layout;
+                viewLayout = (await arrange(graph))?.layout;
                 if (viewLayout) layoutSource = 'model';
               }
-              layoutAbort.signal.throwIfAborted();
-              const excerpts=await designExportExcerpts(design,materials,requestContext,workSignal);
+              workSignal.throwIfAborted();
+              const excerpts=await designExportExcerpts(design,materials,requestContext,workSignal,targetCollectionId);
               const files = { 'design.html': workflowPage({ graph, mermaid, viewManifest, viewLayout, project,
                 design:excerpts.length?{...design,excerpts}:design }) };
               const hashes = { 'design.html': artifactDigest(files['design.html']) };
@@ -522,15 +778,15 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                 layoutSource, provider: sections[0].provider, model: sections[0].model,
                 requestId: sections[0].requestId, sourceCount: design.sources.length, sectionCount: sections.length };
               prepared = { files, value, summary: design, excerptIds:excerpts.map(item=>item.rangeId) };
-              put(key, { materialHash, title, selection, owner, identity, attempt, prepared });
+              put(key, { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, attempt, prepared });
             }
             const { files, value, summary } = prepared;
-            await resolveDesignMaterials({ title, selection, materialHash }, requestContext, workSignal);
+            await resolveDesignMaterials({ title, selection, materialHash }, requestContext, workSignal, targetCollectionId);
             for (const rangeId of prepared.excerptIds??[]) {
               const range=summary.ranges.find(item=>item.id===rangeId);
               const source=summary.sources.find(item=>item.id===range?.sourceId);
-              if (!source || await approveExcerpt(source,range,requestContext,workSignal)!==true) {
-                put(key, { materialHash, title, selection, owner, identity, attempt });
+              if (!source || await approveExcerpt(source,range,requestContext,workSignal,targetCollectionId)!==true) {
+                put(key, { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, attempt });
                 throw materialError('FKA_MATERIAL_UNAVAILABLE','Permission for the prepared design excerpt changed');
               }
             }
@@ -545,14 +801,14 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               put(key, { ...get(key), attempt });
               job.publishing = true;
             });
-            put(key, { materialHash, title, selection, owner, identity, summary, result: value });
+            put(key, { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, summary, result: value });
             return value;
           }).catch(async error => {
             const { attempt: _active, ...current } = get(key);
             if (job.publishing && current.prepared) {
               const { value, summary } = current.prepared;
               if (await deliveryMatches(value.directory, value.hashes, designNames(value))) {
-                put(key, { materialHash, title, selection, owner, identity, summary, result: value });
+                put(key, { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, summary, result: value });
                 return value;
               }
             }
@@ -584,7 +840,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       signal?.throwIfAborted();
       if (selection.some(source => source.kind === 'material')) {
-        await resolveDesignMaterials({ title, selection, materialHash }, requestContext, signal);
+        await resolveDesignMaterials({ title, selection, materialHash }, requestContext, signal, targetCollectionId);
       }
       if (!(await deliveryMatches(result.directory, result.hashes, designNames(result)))) throw new Error('Design files changed after delivery');
       const ref = seal('design', key);
@@ -634,74 +890,83 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       insert(selectionKey, cached?.layout ? { source: 'model', key } :
         { source: 'fallback', reason: cached?.reason, receipts: cached?.receipts ?? [] });
     }
-    const skillSource = 'collection:' + collectionId;
+    const localSourceId = source => typeof source === 'string' && source.startsWith('collection:') ? source.slice(11) : undefined;
+    const registeredCollection = id => id && binding?.store.readCollectionMetadata(id, { limit: 1 })?.collection;
+    const ownedCollection = id => collectionIds.includes(id) || !!registeredCollection(id);
     const localProfessionalSkills = {
-      collection: ({ collectionId: scope }) => scope === collectionId ? collectionPlan.destination : null,
-      async search({ id, description, collection, verifyApplicability, signal }) {
-        if (collection.id !== collectionId) return { denied: true };
-        const snapshot = binding.store.readCollectionMetadata(collection.id, { limit: 1001, includeProfessionalDescription: true });
-        if (!snapshot || snapshot.skills.length === 1001) return { complete: false };
-        const skills = snapshot.skills.map(({ manifest }) => manifest).filter(manifest => manifest.kind === 'professional');
-        const exact = [], samePurpose = [], other = [];
-        const normalize = value => value?.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-        const purpose = normalize(description);
-        for (const skill of skills) {
-          if (skill.skillId === id || skill.name === id) exact.push(skill);
-          else if (normalize(skill.description) === purpose) samePurpose.push(skill);
-          else other.push(skill);
+      collection: ({ collectionId: scope, requestContext }) => granted(scope, requestContext)
+        ? registeredCollection(scope) ?? null : null,
+      async search(scope) {
+        const { id, description, collection, selection, signal, requestContext } = scope;
+        const pin = professionalSelection(selection);
+        const collectionId = pin && localSourceId(pin[0]) || collection.id;
+        if (!granted(collection.id, requestContext) || !granted(collectionId, requestContext)) return { denied: true };
+        const sourceCollection = registeredCollection(collectionId);
+        if (!sourceCollection) return { denied: true };
+        const skillSource = 'collection:' + collectionId;
+        const toEntry = ({ manifest, hash }) => ({ ...manifest, hash, id: manifest.skillId, source: skillSource });
+        let entries, inventoryComplete, occupied;
+        if (pin && pin[0] === skillSource) {
+          const selected = binding.store.readActive(collectionId, pin[1]);
+          entries = selected?.manifest.kind === 'professional' ? [toEntry(selected)] : [];
+          inventoryComplete = false;
+          occupied = !!selected;
+        } else {
+          // Filter before limiting: unrelated Workflow assets do not consume
+          // the Professional inventory; possible name/ID collisions still count.
+          const snapshot = binding.store.readCollectionMetadata(collectionId, {
+            limit: 10001, includeProfessionalDescription: true, professionalNeedId: id
+          });
+          if (!snapshot) return { complete: false, matches: [] };
+          inventoryComplete = snapshot.skills.length < 10001;
+          occupied = snapshot.collection.name === id || snapshot.skills.some(({ manifest }) =>
+            manifest.skillId === id || manifest.name === id) || !!binding.store.readLatestProfessionalVersion(collectionId, id);
+          entries = snapshot.skills.filter(({ manifest }) => manifest.kind === 'professional').map(toEntry);
         }
-        const candidates = new Map();
-        const maxBodies = 4;
-        let checked = 0, uncertain = false;
-        for (const group of [exact, samePurpose, other]) {
-          if (!group.length) continue;
-          checked += group.length;
-          if (checked > maxBodies) return { complete: false };
-          const result = await planProfessionalSkills(collection, { id, professionalNeeds: [{ id, description }] }, {
-            listProfessionalMetadata: async () => ({ nextCursor: null, items: group.map(manifest => ({
-              ...manifest, id: manifest.skillId, path: `${collection.directory}/skills/${manifest.name}/SKILL.md`
-            })) }),
-            matchesMetadata: () => true,
-            readProfessionalSkill: ({ collectionId: scope, skillId, version, digest }) => {
-              const candidate = binding.store.readProfessionalVersion(scope, skillId, version);
-              if (!candidate || candidate.manifest.digest !== digest) throw new Error('Exact catalog Skill disappeared');
-              checkProfessionalSkill(candidate);
-              return candidate;
-            },
-            async confirmApplicability(need, candidate, item) {
-              signal?.throwIfAborted();
-              let compatible;
-              try {
-                compatible = dependencies.confirmProfessionalSkill ? await dependencies.confirmProfessionalSkill({ need, candidate, item }) :
-                  await verifyApplicability(need, candidate);
-              } catch (error) {
-                if (error.code !== 'FKA_BUDGET_EXHAUSTED') throw error;
-              }
-              if (compatible === true) candidates.set(item.id, candidate);
-              if (typeof compatible !== 'boolean') uncertain = true;
-              return compatible === true;
-            }
-          }, { maxPages: 1, maxBodies });
-          if (uncertain) return { complete: false };
-          const matches = result.conflicts[0]?.candidates ?? result.reuse;
-          if (matches.length) return { complete: true,
-            matches: matches.map(({ id }) => ({ candidate: candidates.get(id), source: skillSource, approved: true })) };
-        }
-        return { complete: true, occupied: exact.length > 0, matches: [] };
+        return matchProfessionalCandidates({ id, description }, entries, { ...scope, inventoryComplete, occupied,
+          readCandidate(entry) {
+            const candidate = binding.store.readActive(collectionId, entry.id);
+            return candidate?.hash === entry.hash ? candidate : null;
+          },
+          async verifyApplicability(need, candidate, entry) {
+            signal?.throwIfAborted();
+            return dependencies.confirmProfessionalSkill ? await dependencies.confirmProfessionalSkill({ need, candidate,
+              item: { ...entry, path: `${sourceCollection.directory}/skills/${entry.name}/SKILL.md` } }) :
+              await scope.verifyApplicability(need, candidate);
+          }
+        });
       }
     };
     const professionalSkillCatalog = {
       collection: localProfessionalSkills.collection,
       async search(scope) {
-        const local = await (nativeSkills ?? localProfessionalSkills).search(scope);
-        const external = await dependencies.professionalSkillCatalog?.search(scope);
-        if (!external) return local;
-        if (local.complete !== true || external.complete !== true || !Array.isArray(external.matches) || external.denied) {
-          return { complete: false, denied: local.denied || external.denied };
+        const pin = professionalSelection(scope.selection);
+        // A selected owned pin is resolved only through its authority, never
+        // through an external catalog returning a stale copy.
+        if (pin && ownedCollection(localSourceId(pin[0]))) return localProfessionalSkills.search(scope);
+        const results = [];
+        async function search(catalog, external = false) {
+          if (!catalog) return;
+          scope.signal?.throwIfAborted();
+          try {
+            let result = await catalog.search(scope);
+            if (external && Array.isArray(result?.matches)) {
+              result = { ...result, matches: result.matches.filter(match => !ownedCollection(localSourceId(match.source))) };
+            }
+            results.push(result);
+          } catch (error) {
+            if (scope.signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+            results.push({ complete: false, matches: [] });
+          }
         }
-        const matches = [...local.matches, ...external.matches];
-        return { complete: true, occupied: local.occupied || external.occupied, matches: [...new Map(matches.map(match =>
-          [JSON.stringify([match.source, match.candidate.hash]), match])).values()] };
+        if (!pin) await search(localProfessionalSkills);
+        if (!pin || pin[0].startsWith('codex-skill:')) {
+          await search(nativeSkills);
+          // An explicit native pin must not escape a denial by its source.
+          if (pin && results[0]?.denied === true) return results[0];
+        }
+        await search(dependencies.professionalSkillCatalog, true);
+        return mergeProfessionalSearchResults(results);
       }
     };
     async function resolveApprovedSkill(pin, scope) {
@@ -709,15 +974,18 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const local = await nativeSkills?.resolveExact(pin, scope);
         if (local && local.status !== 'unavailable') return local.value ?? null;
       }
-      if (pin.source === skillSource) {
-        const candidate = binding.store.readProfessionalVersion(collectionId, pin.id, pin.version);
-        return candidate && { source: skillSource, authorized: true, candidate };
+      const sourceId = localSourceId(pin.source);
+      if (ownedCollection(sourceId)) {
+        if (!granted(scope.collectionId, scope.requestContext) || !granted(sourceId, scope.requestContext)) return null;
+        const candidate = binding.store.readProfessionalVersion(sourceId, pin.id, pin.version);
+        return candidate && { source: pin.source, authorized: true, candidate };
       }
       return dependencies.resolveRunProfessionalSkill?.(pin, scope);
     }
-    authorHost = await createWorkflowAuthorHost({ namespace, storageFile: storeFile, collectionIds: [collectionId], hostProfile,
+    const discoveryBinding = nativeSkills?.discovery ?? dependencies.discovery;
+    authorHost = await createWorkflowAuthorHost({ namespace, storageFile: storeFile, collectionIds, hostProfile,
       hostExecutionContracts: dependencies.hostExecutionContracts,
-      discovery: nativeSkills?.discovery ?? dependencies.discovery,
+      discovery: discoveryBinding,
       capabilityGraph: dependencies.capabilityGraph ?? localGraph?.registry,
       discoverCapabilities: dependencies.discoverCapabilities ?? (dependencies.capabilityGraph ? undefined : localGraph?.discoverAuthor),
       resolveCapabilityGraphContext: dependencies.resolveCapabilityGraphContext,
@@ -728,10 +996,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       defaults: { project: workspaceId, executionMode: 'standard', includeSource: false }, useNodeOptionsForNewDrafts: true, capacity,
       professionalSkillCatalog,
       async resolveProfessionalSkill(pin, scope) {
-        const requested = { ...pin, source: pin.source ?? skillSource };
-        const exact = await resolveTrustedProfessionalPin(binding.store, requested, { collectionId, resolve: resolveApprovedSkill, scope });
+        assertGranted(scope.collectionId, scope.requestContext);
+        const requested = { ...pin, source: pin.source ?? 'collection:' + scope.collectionId };
+        const exact = await resolveTrustedProfessionalPin(binding.store, requested, { collectionId: scope.collectionId, resolve: resolveApprovedSkill, scope });
         if (!exact) {
-          if (requested.source === skillSource || requested.source.startsWith('codex-skill:')) return null;
+          if (ownedCollection(localSourceId(requested.source)) || requested.source.startsWith('codex-skill:')) return null;
           return dependencies.resolveProfessionalSkill?.(pin, scope);
         }
         const text = exact.files['SKILL.md'];
@@ -739,6 +1008,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         return { id: exact.logicalId, version: exact.resolvedVersion, digest: exact.digest, source: exact.source, approved: true,
           ...(requested.source.startsWith('codex-skill:') ? { reviewMaterial: { text, contentHash: artifactDigest(text) } } : {}) };
       },
+      // The existing local authorTurnDurationMs is an explicit all-Author-turn override.
+      // Without it, normal and material-based turns keep their independent defaults.
       budgetPolicy: { durationMs: config.authorTurnDurationMs ?? 240000, maxRequests: 8,
         // The internal compile port returns a candidate with Program, Mermaid and GraphSnapshot.
         maxResponseBytes: 1024 * 1024 },
@@ -751,15 +1022,48 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       authorization: {
         resolveApplicableSafetyPolicies: () => [],
         observeReview: model.observeReview,
-        async authorize({ action, collectionId: target, requestContext, approvalRef, publicationId, draftId, signal }) {
-          if (target !== collectionId || authorIdentity(requestContext) !== authorIdentity(context)) return false;
-          if (action === 'collection-plan') return approvalRef === bootstrap;
-          if (action === 'advance-commit' || action === 'approve') await reauthorizeDraftSources(draftId, requestContext, signal);
+        verifyProfessionalPublication: dependencies.verifyProfessionalPublication,
+        async authorize({ action, collectionId: target, requestContext, approvalRef, publicationId, draftId, signal, plan, planHash }) {
+          if (!granted(target, requestContext) || authorIdentity(requestContext) !== authorIdentity(context)) return false;
+          if (action === 'collection-plan') {
+            if (target === collectionId && approvalRef === bootstrap && authorIdentity(plan) === authorIdentity(collectionPlan)) return true;
+            if (!plan || plan.sourceId && !granted(plan.sourceId, requestContext)) return false;
+            const approved = await dependencies.authorizeCollectionPlan?.({ plan, planHash, approvalRef, collectionId: target, requestContext, signal }) === true;
+            if (!approved) return false;
+            const operationKind = projectionKind(plan.operation);
+            if (operationKind && nativeEnabled && nativeAdapter) {
+              const verified = verifiedCollectionPlan(plan);
+              const previous = binding.store.readCollectionMetadata(target, { limit: 10001 });
+              if (!previous || authorIdentity(previous) !== verified.plan.expectedSnapshotHash) return false;
+              const existing = get('native-rename-intent:' + target);
+              if (existing?.planHash === verified.planHash && existing.approvalRef === approvalRef &&
+                  existing.previousSnapshotHash === verified.plan.expectedSnapshotHash &&
+                  ['authorized', 'applied', 'pending', 'active'].includes(existing.status)) return true;
+              const previousMapping = await nativeAdapter.discovery.readMapping({ namespace, collectionId: target, requestContext, signal });
+              const currentSnapshot = binding.store.readCollection(target);
+              if (!currentSnapshot) return false;
+              const projectedSnapshot = { ...currentSnapshot, collection: verified.plan.destination };
+              const snapshotHash = authorIdentity({ ...previous, collection: verified.plan.destination });
+              const prefix = plan.operation === 'rename' ? 'rename-' : 'root-';
+              const projectionId = prefix + artifactDigest(JSON.stringify([namespace, target, verified.planHash, approvalRef])).slice(7, 39);
+              const operationId = randomUUID();
+              const plannedGeneration = planCollectionGeneration(projectedSnapshot, nativeRoot, { namespace,
+                operationKind, projectionId, operationId, generationId: randomUUID(), snapshotHash });
+              await saveNativeRename({ schemaVersion: 1, status: 'authorized', collectionId: target, namespace,
+                plan: verified.plan, planHash: verified.planHash, approvalRef,
+                previousSnapshotHash: verified.plan.expectedSnapshotHash, snapshotHash, previousMapping: previousMapping ?? null,
+                projectionId, operationId, plannedGeneration });
+            }
+            return true;
+          }
+          if (action === 'flowkit_apply_collection_plan' || action === 'skills/list') return true;
+          if (!registeredCollection(target)) return false;
+          if (action === 'advance-commit' || action === 'approve') await reauthorizeDraftSources(draftId, requestContext, signal, target);
           if (action !== 'publish') return true;
           const record = approval(approvalRef);
           if (record?.confirmed !== true || record.publicationId !== publicationId || record.draftId !== draftId) return false;
           const draft = await authorHost.readDraft({ draftId }, requestContext, signal);
-          if (!draft.savedReceipt) await reauthorizeDraftSources(draftId, requestContext, signal);
+          if (!draft.savedReceipt) await reauthorizeDraftSources(draftId, requestContext, signal, target);
           return draft.savedReceipt?.publicationId === publicationId || trustedDraft(draft);
         },
         verifyApproval({ approvalRef, draftId, candidateHash, reviewRef, previousHash, contentHash }) {
@@ -772,7 +1076,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           const proof = recoveryProofs.get(evidenceRef);
           if (!proof || proof.draftId !== draftId || proof.turnId !== turnId || proof.attemptId !== attemptId ||
               proof.decision !== decision || proof.resultHash !== resultHash) return;
-          if (decision === 'confirm-result') await reauthorizeDraftSources(draftId, requestContext, signal);
+          if (decision === 'confirm-result') {
+            const draft = await authorHost.readDraft({ draftId }, requestContext, signal);
+            await reauthorizeDraftSources(draftId, requestContext, signal, draft.collectionId);
+          }
           const noEffect = Object.values(reservations).every(item => item.sideEffect === 'read' && item.sideEffectStatus === 'none');
           if (decision === 'confirm-no-effect' && !noEffect) return;
           return { verified: true, physicalDone: true, noEffect, draftId, turnId, attemptId, evidenceRef, resultHash };
@@ -783,14 +1090,60 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         }
       }
     });
-    const binding = authorHost.createMcpOptions(context, { resolveAuthoringInput: dependencies.resolveAuthoringInput });
+    binding = authorHost.createMcpOptions(context, { defaultCollectionId: hostDefaultCollectionId ?? collectionId,
+      resolveAuthoringInput: dependencies.resolveAuthoringInput, resolveCollectionPlan: dependencies.resolveCollectionPlan,
+      resolveProfessionalPublication: dependencies.resolveProfessionalPublication });
     if (!binding.store.readCollectionMetadata(collectionId)) {
       try { await binding.applyCollectionPlan(collectionPlan, bootstrap, context); }
       catch (error) { if (!binding.store.readCollectionMetadata(collectionId)) throw error; }
     }
+    if (!dependencies.resolveCollectionPlan && collectionIds.some(id => !registeredCollection(id))) {
+      throw new Error('Host grants include an unregistered collection without an approved plan binding');
+    }
+    // Withdraw only our exact owned links before admitting any HTTP caller.
+    // No approved version or immutable generation is deleted.
+    await reconcileNative();
+    await resumeNativeRenameProjections();
+    if (nativeSkills && dependencies.resolveCollectionPlan) {
+      const apply = binding.applyCollectionPlan;
+      binding = { ...binding, async applyCollectionPlan(plan, approvalRef, requestContext, signal) {
+        const verified = verifiedCollectionPlan(plan);
+        if (projectionKind(verified.plan.operation)) {
+          const prior = get('native-rename-intent:' + verified.plan.destination.id);
+          const current = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
+          if (prior?.planHash === verified.planHash && prior.approvalRef === approvalRef &&
+              current && authorIdentity(current) === prior.snapshotHash && ['applied', 'pending', 'active'].includes(prior.status)) {
+            await confirmNativeRename(prior, requestContext ?? context, signal);
+            return current.collection;
+          }
+        }
+        const saved = await apply(plan, approvalRef, requestContext, signal);
+        if (projectionKind(verified.plan.operation) && nativeEnabled) {
+          try {
+            const intent = get('native-rename-intent:' + verified.plan.destination.id);
+            if (!intent || intent.planHash !== verified.planHash || intent.approvalRef !== approvalRef) {
+              throw new Error('The approved Native collection change is unavailable');
+            }
+            const metadata = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
+            if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
+              throw new Error('The approved collection change differs from its prepared snapshot');
+            }
+            intent.status = 'applied';
+            await saveNativeRename(intent);
+            await reconcileNative([verified.plan.destination.id]);
+            await confirmNativeRename(intent, requestContext ?? context, signal);
+          } catch (error) {
+            throw Object.assign(new Error('Collection change is saved; Native projection requires reconciliation', { cause: error }),
+              { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+          }
+        }
+        return saved;
+      } };
+    }
 
-    const readDraft = async (draftId, candidateHash, signal) => {
-      const draft = await authorHost.readDraft({ draftId }, context, signal);
+    const readDraft = async (draftId, candidateHash, signal, requestContext = context, expectedCollectionId) => {
+      const draft = await authorHost.readDraft({ draftId }, requestContext, signal);
+      if (expectedCollectionId !== undefined && draft.collectionId !== expectedCollectionId) throw new Error('Draft belongs to another collection');
       if (withheld(draft.status) || draft.candidate?.hash !== candidateHash) throw new Error('候选已变更，请打开当前版本。');
       return draft;
     };
@@ -817,10 +1170,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       { draftId: draft.id, candidateHash: draft.candidate.hash, ...(operation ? { operation } : {}),
         ...(layoutRevision ? { layoutRevision } : {}) });
     const layoutConflict = () => Object.assign(new Error('布局版本已变更，请先打开当前预览。'), { code: 'FKA_LAYOUT_CONFLICT' });
-    async function relayoutCandidate({ draftId, candidateHash, expectedLayoutRevision, requestId }, _context, signal) {
-      let draft = await readDraft(draftId, candidateHash, signal);
+    async function relayoutCandidate({ collectionId: targetCollectionId, draftId, candidateHash, expectedLayoutRevision, requestId }, requestContext, signal) {
+      let draft = await readDraft(draftId, candidateHash, signal, requestContext, targetCollectionId);
+      if (draft.collectionId !== targetCollectionId) throw new Error('Relayout belongs to another collection');
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
-      const selectionKey = selectedLayoutKey(candidateHash), operationKey = 'relayout:' + requestId;
+      const selectionKey = selectedLayoutKey(candidateHash), operationKey = journalKey('relayout', requestContext, targetCollectionId, requestId);
       const target = { draftId, candidateHash, expectedLayoutRevision };
       const assertBinding = row => {
         if (row && authorIdentity(row.target) !== authorIdentity(target)) throw layoutConflict();
@@ -834,9 +1188,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       operation = insert(operationKey, { target });
       assertBinding(operation);
       const graph = checkCandidate(draft.candidate);
-      const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' + artifactDigest(requestId);
+      const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' +
+        artifactDigest(operationKey.startsWith('relayout-v2:') ? operationKey : requestId);
       const planned = await layoutRequest(key, graph);
-      draft = await readDraft(draftId, candidateHash, signal);
+      draft = await readDraft(draftId, candidateHash, signal, requestContext, targetCollectionId);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
       if (layoutAbort.signal.aborted) throw new Error('布局服务已停止。');
       data.exec('BEGIN IMMEDIATE');
@@ -869,16 +1224,37 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         graphDigest: review.receipt.document.graphDigest, sections: review.receipt.document.sections.length } } : {}),
       ...(review.receipt?.reviewRef ? { reviewRef: review.receipt.reviewRef } : {}) });
 
-    async function exportCandidate({ draftId, candidateHash, layoutRevision, exportReceipt }, requestContext, signal) {
-      const draft = await readDraft(draftId, candidateHash, signal);
-      if (!draft.savedReceipt) await reauthorizeDraftSources(draftId, requestContext, signal);
+    async function exportCandidate({ collectionId, draftId, candidateHash, layoutRevision, exportReceipt }, requestContext, signal) {
+      const draft = await readDraft(draftId, candidateHash, signal, requestContext, collectionId);
+      if (!draft.savedReceipt) await reauthorizeDraftSources(draftId, requestContext, signal, collectionId);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
-      function issue(receipt, record) {
+      async function issue(receipt, record) {
         const { directory, hashes, layoutRevision } = record;
+        let signed = record.signed;
+        if (signed === undefined) {
+          // Older receipts predate delivery metadata. Use the original bytes,
+          // since eligibility under today's rules cannot attest an old export.
+          const files = Object.fromEntries(await Promise.all(deliveryNames.map(async name =>
+            [name, await readFile(path.join(directory, name), 'utf8')])));
+          if (deliveryNames.some(name => artifactDigest(files[name]) !== hashes[name])) {
+            throw Object.assign(new Error('Export files are unavailable'), { code: 'FKA_EXPORT_FILES_UNAVAILABLE' });
+          }
+          const observed = readPortableExport(files, exportTrust());
+          signed = observed.untrusted === true;
+        }
+        const { manifest } = draft.candidate;
+        const delivery = { format: 'three-files', signature: signed ? 'signed' : 'unsigned',
+          import: signed ? 'trusted-signer-and-approval-required' : 'unavailable',
+          execution: 'authorized-host-required',
+          runtimeRequirements: {
+            professionalSkills: manifest.professionalSkills.length,
+            referencedFiles: Object.keys(draft.candidate.files).filter(name => name.startsWith('references/')).length,
+            executionContracts: manifest.nodeExecutionContracts?.length ?? 0, safetyPolicies: manifest.safetyPolicies?.length ?? 0
+          }, reviewDocuments: manifest.documents?.length ?? 0 };
         put('export-source:' + authorIdentity(hashes), { draftId, candidateHash });
         for (const name of deliveryNames) insert('export-member:' + name + ':' + hashes[name], receipt);
         const ref = seal('export', receipt);
-        return { candidateHash, directory, exportReceipt: receipt, ...(layoutRevision ? { layoutRevision } : {}),
+        return { candidateHash, directory, exportReceipt: receipt, delivery, ...(layoutRevision ? { layoutRevision } : {}),
           files: deliveryNames.map(name => ({ name, url: origin + '/exports/' + ref + '/' + name, sha256: hashes[name] })) };
       }
       const receiptForDraft = id => {
@@ -917,7 +1293,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const directory = path.join(exportDir, receiptId);
       const files = publicDelivery(draft.candidate, portable ? exportKey : undefined, layout);
       const hashes = Object.fromEntries(deliveryNames.map(name => [name, artifactDigest(files[name])]));
-      const record = insert('export:' + receiptId, { draftId, candidateHash, directory, hashes, viewerHash, layoutRevision: currentRevision });
+      const record = insert('export:' + receiptId, { draftId, candidateHash, directory, hashes, viewerHash, signed: portable,
+        layoutRevision: currentRevision });
       if (record.draftId !== draftId || record.candidateHash !== candidateHash || record.layoutRevision !== currentRevision ||
           record.viewerHash !== viewerHash || record.directory !== directory || authorIdentity(record.hashes) !== authorIdentity(hashes)) {
         throw new Error('Export receipt differs from the confirmed candidate and layout');
@@ -927,58 +1304,83 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
 
     const resultFor = (status, candidate, extra = {}) => ({
-      status, collectionId, collectionName, workflowId: candidate.manifest.skillId,
+      status, collectionId: candidate.manifest.collectionId,
+      collectionName: registeredCollection(candidate.manifest.collectionId)?.name,
+      workflowId: candidate.manifest.skillId,
       version: candidate.manifest.version, candidateHash: candidate.hash, ...extra
     });
-    const activeHash = draft => binding.store.readActive(collectionId, draft.candidate.manifest.skillId)?.hash ?? null;
+    // The Author publication is the authoritative saved receipt. An add result
+    // must not turn a readable approved version into a claim of native discovery.
+    function savedAddResult(candidate, requestId, receipt, original) {
+      const discovery = discoveryBinding ?
+        (receipt?.discovery === 'not-required' ? 'pending' : receipt?.discovery ?? 'not-checked') : 'not-required';
+      return resultFor(original ? (discovery === 'pending' ? 'saved_pending_discovery' : 'added') : 'already_added', candidate, {
+        requestId, discovery,
+        ...(receipt ? { publicationId: receipt.publicationId, draftId: receipt.draftId, previousHash: receipt.previousHash } : {})
+      });
+    }
+    // Only an unbound already-added result may be cached. A bound draft has
+    // an authoritative receipt, even when another request owns publication.
+    // Older add receipts may have cached 'added' before discovery was confirmed.
+    const completedAdd = operation => operation?.result && !operation.draftId;
+    async function recoverSavedAdd(draft, operation, requestId, requestContext, signal) {
+      let receipt = draft.savedReceipt;
+      const original = receipt?.publicationId === operation.publicationId;
+      const currentNative = nativeSkills && receipt?.discovery === 'active' &&
+        receipt.generation && authorIdentity(binding.store.readCollectionMetadata(draft.collectionId, { limit: 10001 })) === receipt.generation.snapshotHash;
+      if (original && discoveryBinding && (['pending', 'not-required'].includes(receipt.discovery) || currentNative) && trustedDraft(draft)) {
+        // Publish replay already checks the exact fingerprint, current Host
+        // authorization and frozen snapshot; never allocate a new publication.
+        receipt = await authorHost.publish({ draftId: draft.id, candidateHash: draft.candidate.hash,
+          previousHash: draft.previousHash, expectedStateVersion: draft.stateVersion, reviewRef: draft.reviewReceipt.reviewRef,
+          approvalRef: draft.approvalReceipt.approvalRef, publicationId: operation.publicationId }, requestContext, signal);
+      }
+      return savedAddResult(draft.candidate, requestId, receipt, original);
+    }
+    const activeHash = draft => binding.store.readActive(draft.collectionId, draft.candidate.manifest.skillId)?.hash ?? null;
     const changedTargetReason = '接收端当前版本已变更，请重新发起添加并复审。';
 
-    function compatible(candidate) {
+    function compatible(candidate, targetCollectionId) {
       if (!candidate) return false;
       try {
         checkCandidate(candidate);
-        return candidate.manifest.collectionId !== collectionId && candidate.manifest.hostProfile.digest === hostProfile.digest;
+        return candidate.manifest.collectionId !== targetCollectionId && candidate.manifest.hostProfile.digest === hostProfile.digest &&
+          (!ownedCollection(candidate.manifest.collectionId) || granted(candidate.manifest.collectionId));
       } catch { return false; }
     }
 
-    async function add(input, _context, signal) {
-      const { requestId, sourceRef, candidateHash, destination } = input;
+    async function add(input, requestContext, signal) {
+      const { collectionId: targetCollectionId, requestId, sourceRef, candidateHash } = input;
+      assertGranted(targetCollectionId, requestContext);
+      const collectionId = targetCollectionId;
       const uploaded = get('upload:' + sourceRef);
       const firstParty = uploaded?.provenance ?? (!uploaded && candidateHash ? { draftId: sourceRef, candidateHash } : null);
       if (uploaded?.changed || (uploaded?.provenance && candidateHash && uploaded.provenance.candidateHash !== candidateHash) ||
           (uploaded?.portable && candidateHash && uploaded.candidate.hash !== candidateHash)) {
         return { requestId, status: 'conflict', reason: '导出文件与 FlowKit 来源记录不符。' };
       }
-      const selector = uploaded?.codexSelector;
       const untrusted = uploaded?.untrusted || uploaded?.portable && !trustedExports.has(uploaded.exporterKey);
       const external = !firstParty && !untrusted && uploaded?.candidate;
-      async function withOptions() {
-        return [
-          { destination: 'flowkit', label: '加入 FlowKit', available: compatible(external) },
-          { destination: 'codex', label: '直接安装', available: await (dependencies.canInstall ?? canInstall)(selector) }
-        ];
-      }
-      if (!firstParty && !uploaded?.portable && !destination) return { requestId, status: 'choice_required', options: await withOptions(),
-        ...(untrusted ? { reason: untrustedReason } : {}),
-        ...(uploaded ? {} : { sourceUrl: origin + '/' }) };
-      if (destination === 'codex') {
-        return (await withOptions())[1].available ?
-          { requestId, status: 'install_required', destination, selector, command: ['codex','plugin','add',selector] } :
-          { requestId, status: 'rejected', reason: '缺少当前 Codex 可安装的外部插件包。' };
-      }
+      // Preserve the identity of previously admitted FlowKit add operations.
+      // The literal describes the persisted operation, not a selectable route.
       const material = authorIdentity({ sourceRef, candidateHash: candidateHash ?? null, destination: 'flowkit', collectionId });
-      const operationKey = 'add:' + requestId;
+      const operationKey = journalKey('add', requestContext, targetCollectionId, requestId);
       const prior = get(operationKey);
       if (prior && prior.material !== material) return { requestId, status: 'conflict', reason: '该请求 ID 已关联其他来源或版本。' };
-      if (prior?.result) return prior.result;
-      if (!prior?.draftId && !firstParty && !compatible(external)) return { requestId, status: 'rejected', reason: untrusted ?
-        untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。' };
-      const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(requestId).slice(7),
-        input: { ...input, destination: 'flowkit' } });
+      if (completedAdd(prior)) return prior.result;
+      if (!prior?.draftId && !firstParty && !compatible(external, collectionId)) return { requestId, status: 'rejected', reason: untrusted ?
+        untrustedReason : '缺少当前 Host 可核验的兼容工作流候选。第三方独立插件由宿主自行安装。',
+        ...(!uploaded ? { sourceUrl: origin + '/' } : {}) };
+      // Denied cross-collection references cannot reserve an operation ID.
+      const firstPartyDraft = firstParty && !prior?.draftId ?
+        await readDraft(firstParty.draftId, firstParty.candidateHash, signal, requestContext, collectionId) : undefined;
+      const operation = prior ?? insert(operationKey, { material, publicationId: 'flowkit-local-' + artifactDigest(operationKey).slice(7),
+        input: { collectionId, requestId, sourceRef, ...(candidateHash === undefined ? {} : { candidateHash }) } });
+      if (operation.material !== material) return { requestId, status: 'conflict', reason: '该请求 ID 已关联其他来源或版本。' };
 
       let draft;
-      if (operation.draftId) draft = await readDraft(operation.draftId, operation.candidateHash, signal);
-      else if (firstParty) draft = await readDraft(firstParty.draftId, firstParty.candidateHash, signal);
+      if (operation.draftId) draft = await readDraft(operation.draftId, operation.candidateHash, signal, requestContext, collectionId);
+      else if (firstParty) draft = firstPartyDraft;
       else {
         const source = { candidate: external, exporterKey: uploaded.exporterKey ?? null };
         const issuer = sourceIssuer(source);
@@ -989,7 +1391,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const installed = binding.store.readVersion(collectionId, skillId, incoming.hash) ??
           (issuer && binding.store.readVersion(collectionId, skillId, rebindImportedCandidate(external, { collectionId, skillId }).hash));
         if (installed) {
-          const result = resultFor('already_added', installed, { requestId, destination: 'flowkit' });
+          const result = savedAddResult(installed, requestId, undefined, false);
           put(operationKey, { ...operation, result });
           return result;
         }
@@ -1006,14 +1408,14 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             requestId: 'local-import-' + authorIdentity([collectionId, verifiedSourceRef, previous?.hash ?? null]).slice(7),
             goal: external.manifest.name, importSource: { sourceRef: verifiedSourceRef, mode: 'new-collection' }, target: { skillId },
             ...(previous ? { targetRef: { collectionId, skillId, baseVersion: previous.manifest.version,
-              baseArtifactHash: previous.manifest.artifactHash } } : {}) }, context, signal);
+              baseArtifactHash: previous.manifest.artifactHash } } : {}) }, requestContext, signal);
         } catch (error) {
           if (/conflict|author-target/.test(error.code + ' ' + error.reasonCode)) return { requestId, status: 'conflict', reason: changedTargetReason };
           throw error;
         }
       }
       const current = get(operationKey);
-      if (current.result) return current.result;
+      if (completedAdd(current)) return current.result;
       if (current.draftId && (current.draftId !== draft.id || current.candidateHash !== draft.candidate.hash)) {
         return { requestId, status: 'conflict', reason: '添加请求已绑定其他候选，请使用新的请求 ID。' };
       }
@@ -1021,18 +1423,16 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       put(operationKey, bound);
       const existing = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, draft.candidate.hash);
       if (existing) {
-        const original = draft.savedReceipt?.publicationId === operation.publicationId;
-        const result = resultFor(original ? 'added' : 'already_added', draft.candidate, { requestId, destination: 'flowkit',
-          ...(original ? { publicationId: operation.publicationId } : {}) });
-        put(operationKey, { ...bound, result });
-        return result;
+        // The original publication remains authoritative; do not cache a
+        // transient discovery status or overwrite a newer recovery receipt.
+        return recoverSavedAdd(draft, operation, requestId, requestContext, signal);
       }
       if (!trustedDraft(draft)) return { requestId, status: 'rejected', reason: untrustedReason };
       if (activeHash(draft) !== draft.previousHash) return { requestId, status: 'conflict', reason: changedTargetReason };
       if (draft.operation === 'import' && draft.status === 'needs-review' && draft.stateVersion === 1) {
         draft = await authorHost.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion,
           turnId: 'review-' + draft.candidate.hash.slice(7), input: '核对外部候选定义、来源与接收端原版本。', kind: 'review-only',
-          candidateHash: draft.candidate.hash }, context);
+          candidateHash: draft.candidate.hash }, requestContext);
       }
       const approvalRef = draft.approvalReceipt?.approvalRef;
       const proof = approval(approvalRef);
@@ -1047,15 +1447,16 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       let receipt;
       try {
         receipt = await authorHost.publish({ draftId: draft.id, candidateHash: draft.candidate.hash, previousHash: draft.previousHash,
-          expectedStateVersion: draft.stateVersion, reviewRef: draft.reviewReceipt.reviewRef, approvalRef, publicationId: operation.publicationId }, context, signal);
+          expectedStateVersion: draft.stateVersion, reviewRef: draft.reviewReceipt.reviewRef, approvalRef, publicationId: operation.publicationId }, requestContext, signal);
       } catch (error) {
         if (/conflict|UNIQUE/i.test(error.code + ' ' + error.message)) return { requestId, status: 'conflict', reason: '同一目标版本正在变更或内容冲突。' };
         throw error;
       }
-      const visible = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, receipt.candidateHash);
-      const result = resultFor(visible ? 'added' : 'saved_pending_discovery', draft.candidate, { requestId, destination: 'flowkit', publicationId: receipt.publicationId });
-      if (visible) put(operationKey, { ...bound, result });
-      return result;
+      const saved = binding.store.readVersion(collectionId, draft.candidate.manifest.skillId, receipt.candidateHash);
+      if (!saved || receipt.status !== 'saved' || receipt.publicationId !== operation.publicationId) {
+        throw new Error('Original publication receipt or saved version is unavailable; reconcile the exact operation');
+      }
+      return savedAddResult(saved, requestId, receipt, true);
     }
 
     function present(draft) {
@@ -1074,16 +1475,28 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           requiredCapabilities: draft.candidate.manifest.workflowDefinition?.nodes?.flatMap(node => [node.action ?? node.verifier].filter(Boolean)) } } : {}) };
     }
 
+    // Once this owner has admitted multiple scopes, an unscoped historical
+    // run reference is ambiguous even after a later grant is revoked.
+    if (collectionIds.length > 1) put('multi-collection-admitted', true);
     const resolveRunBinding = async runId => {
       if (typeof runId !== 'string' || !runId || runId.length>256) return null;
       const view = await dependencies.resolveRunViewer?.({ runId, requestContext: context });
-      return view?.ref?.runId===runId ? view : null;
+      if (view?.ref?.runId !== runId) return null;
+      const id = view.ref.collectionId;
+      if (!id) return get('multi-collection-admitted') ? null : view;
+      // Local approval-store scopes must respect current local grants.
+      // Externally owned, explicitly scoped Runs retain the trusted Host's
+      // independent Viewer authority and exact candidate/approval checks.
+      return ownedCollection(id) && !granted(id) ? null : view;
     };
-    const runWorkflow = typeof dependencies.runWorkflow === 'function' && (async scope => {
+    const bindWorkflowExecution = (execute, interactiveOnly = false) => typeof execute === 'function' && (async scope => {
       const candidate = binding.store.readVersion(scope.collectionId, scope.skillId, scope.candidateHash);
       if (!candidate) throw new Error('No approved Workflow Skill at the requested identity');
       const graph=checkCandidate(candidate);
-      const result=await dependencies.runWorkflow(scope, { candidate, store: binding.store, resolveProfessionalSkill: resolveApprovedSkill });
+      if (interactiveOnly && graph.mode === 'standard') throw new Error('An approved Interactive Workflow Skill is required');
+      const result=await execute(scope, { candidate, store: binding.store,
+        resolveProfessionalSkill: (pin, executionScope) => resolveApprovedSkill(pin, { ...executionScope,
+          collectionId: scope.collectionId, requestContext: scope.requestContext }) });
       if (graph.mode==='standard' || !result?.runId || !dependencies.resolveRunViewer) return result;
       try {
         const view=await resolveRunBinding(result.runId);
@@ -1098,14 +1511,21 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         return result;
       }
     });
+    const runWorkflow = bindWorkflowExecution(dependencies.runWorkflow);
+    const resumeWorkflow = bindWorkflowExecution(dependencies.resumeWorkflow, true);
     const mcp = createFlowkitHttpHandler(req => exact(req.headers.authorization, 'Bearer ' + credential) ?
-      { ...binding, nativeSkillDiscovery: Boolean(nativeSkills), ...(runWorkflow ? { runWorkflow } : {}),
-        workflowUi: { defaultCollectionId: collectionId, review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
+      { ...binding, ...(runWorkflow ? { runWorkflow } : {}), ...(resumeWorkflow ? { resumeWorkflow } : {}),
+        workflowUi: { review: publicReview, export: exportCandidate, add, recover, present, authoringMaterials,
         ...(dependencies.matchCapability && dependencies.capabilityGraph ? { matchCapability: dependencies.matchCapability } : {}),
-        ...(localGraph ? { matchCapability: ({ goal }, _context, signal) => {
+        ...(localGraph ? { matchCapability: async ({ collectionId, goal }, requestContext, signal) => {
           const shared = signal ? AbortSignal.any([signal, layoutAbort.signal]) : layoutAbort.signal;
-          return localGraph.match(goal, { signal: shared, request: (body, { signal: selected }) =>
+          const hostBindings = { runWorkflow: Boolean(runWorkflow), resumeWorkflow: Boolean(resumeWorkflow) };
+          const supplied = await during(shared, () => dependencies.resolveCapabilityGraphContext?.({ collectionId, requestContext, signal: shared }));
+          const context = { ...supplied, facts: { ...supplied?.facts,
+            flowkitRunBinding: hostBindings.runWorkflow, flowkitResumeBinding: hostBindings.resumeWorkflow } };
+          const discovery = await localGraph.match(goal, { context, signal: shared, request: (body, { signal: selected }) =>
             runLocalModel(() => model.execution.request(body, { signal: selected }), selected) });
+          return { ...discovery, hostBindings };
         } } : {}),
         ...(model.planDesign ? { design: createDesign } : {}),
         ...(model.planLayout ? { relayout: relayoutCandidate } : {}) } } : null);
@@ -1235,6 +1655,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       if (route === 'sources' && req.method === 'POST' && operator(req) && req.headers.origin === origin) {
         const form = new URLSearchParams(await readBody(req, 16 * 1024 * 1024));
+        if ([...form.keys()].some(key => key !== 'source') || form.getAll('source').length !== 1) {
+          return json(res, 400, { error: '仅接受一个工作流来源字段 source。独立插件安装由宿主负责。' });
+        }
         const source = JSON.parse(form.get('source'));
         if (!source || typeof source !== 'object' || Array.isArray(source)) throw new Error('来源必须是工作流文件对象或可信候选。');
         const hashes = Object.fromEntries(deliveryNames.filter(name => typeof source[name] === 'string')
@@ -1246,13 +1669,17 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const sourceRef = randomUUID();
         insert('upload:' + sourceRef, { candidate: portable.candidate ?? (compatible(source) ? source : null), provenance,
           changed: changed || portable.invalid === true, portable: !!portable.candidate, untrusted: portable.untrusted === true,
-          exporterKey: portable.publicKey ?? null, codexSelector: form.get('codex') });
+          exporterKey: portable.publicKey ?? null });
         return json(res, 200, { sourceRef });
       }
       if (route === 'exports' && req.method === 'GET' && deliveryNames.includes(action)) {
         const id = unseal('export', ref);
         const entry = id && get('export:' + id);
         if (!entry) return json(res, 403, { error: 'Invalid export link' });
+        try {
+          const draft = await authorHost.readDraft({ draftId: entry.draftId }, context);
+          if (!granted(draft.collectionId)) return json(res, 403, { error: 'Invalid export scope' });
+        } catch { return json(res, 403, { error: 'Invalid export scope' }); }
         const contents = await readFile(path.join(entry.directory, action));
         if (artifactDigest(contents) !== entry.hashes[action]) return json(res, 409, { error: 'Export file changed' });
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="' + action + '"' });
@@ -1264,14 +1691,14 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const sourceId=url.searchParams.get('source'),rangeId=url.searchParams.get('range');
         const source=record?.summary?.sources?.find(item=>item.id===sourceId);
         const range=rangeId&&record?.summary?.ranges?.find(item=>item.id===rangeId&&item.sourceId===sourceId);
-        if (!record?.result || record.owner!==designOwner(context) || !source || rangeId&&!range) {
+        if (!record?.result || !ownsDesign(record, context, designCollection(record)) || !source || rangeId&&!range) {
           return json(res,404,{error:'没有可打开的材料引用。'});
         }
         const selected=record.selection?.filter(item=>item.id===source.id);
         if (selected?.length!==1) return json(res,404,{error:'此导出仅保留来源引用。'});
         try {
           const signal=AbortSignal.timeout(resourceReadTimeoutMs);
-          const {materials}=await resolveSources(selected,context,signal,false);
+          const {materials}=await resolveSources(selected,context,signal,designCollection(record),false);
           const evidence=designEvidence(source,materials[0],range);
           return evidence?json(res,200,evidence):json(res,413,{error:'原文件较大，请从节点选择具体证据片段。'});
         } catch {
@@ -1282,11 +1709,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const key = unseal('design', ref);
         const record = key && get(key);
         const entry = record?.result;
-        if (!entry || record.owner && record.owner !== designOwner(context)) return json(res, 403, { error: 'Invalid design link' });
+        if (!entry || !ownsDesign(record, context, designCollection(record))) return json(res, 403, { error: 'Invalid design link' });
         if (!designNames(entry).includes(action)) return json(res, 404, { error: 'Design file is unavailable' });
         if (record.selection?.some(source => source.kind === 'material')) {
           const signal = AbortSignal.timeout(resourceReadTimeoutMs);
-          try { await resolveDesignMaterials(record, context, signal); }
+          try { await resolveDesignMaterials(record, context, signal, designCollection(record)); }
           catch { return json(res, 403, { error: 'Design materials are unavailable' }); }
         }
         const contents = await readFile(path.join(entry.directory, action));
@@ -1298,10 +1725,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const preview = route === 'preview' && unseal('preview', ref);
       if (preview) {
         const draft = await readDraft(preview.draftId, preview.candidateHash);
+        const collectionId = draft.collectionId;
         if (preview.layoutRevision && preview.layoutRevision !== layoutRevisionOf(preview.candidateHash)) {
           return json(res, 409, { error: '布局版本已变更，请打开当前预览。' });
         }
-        const label = draft.candidate.manifest.name + ' ' + draft.candidate.manifest.version;
+        const label = draft.candidate.manifest.name + ' ' + draft.candidate.manifest.version +
+          ' / ' + registeredCollection(collectionId).name;
         if (req.method === 'GET' && !action) {
           const current = operator(req);
           const graph = checkCandidate(draft.candidate);
@@ -1350,7 +1779,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               challenge.layoutRevision !== layoutRevisionOf(draft.candidate.hash) || !draft.reviewReceipt?.qualified) {
             return json(res, 409, { error: '候选已变更或未通过复审，请刷新。' });
           }
-          const operation = preview.operation && get('add:' + preview.operation);
+          const operation = preview.operation && get(journalKey('add', context, draft.collectionId, preview.operation));
           if (preview.operation && (!operation || operation.draftId !== draft.id || operation.candidateHash !== draft.candidate.hash)) {
             return json(res, 409, { error: '添加请求已变更。' });
           }
@@ -1381,25 +1810,61 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       return json(res, 404, { error: 'FlowKit endpoint not found' });
     }
-    server = createServer((req,res) => web(req,res).catch(error => {
-      if (!res.headersSent) json(res, 400, { error: error.message });
-      else res.end();
-    }));
+    const httpRequests = new Set();
+    let closing = false, hostDrain, storageCleanup;
+    server = createServer((req,res) => {
+      if (closing) return json(res, 503, { error: 'FlowKit service is closing' });
+      const pending = Promise.resolve().then(() => {
+        if (closing) {
+          if (!res.destroyed) json(res, 503, { error: 'FlowKit service is closing' });
+          return;
+        }
+        return web(req,res);
+      }).catch(error => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.headersSent) json(res, 400, { error: error.message });
+        else res.end();
+      });
+      httpRequests.add(pending);
+      const settled = () => httpRequests.delete(pending);
+      void pending.then(settled, settled);
+    });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
     origin = 'http://' + host + ':' + server.address().port;
 
     return {
       url: origin + mcpPath, collectionId, operatorUrl: origin + '/operator/' + bootstrap, exportPublicKey: exportKey.publicKey,
-      async close() {
-        layoutAbort.abort();
-        if (server.listening) {
+      async close({ timeoutMs = 5000 } = {}) {
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw new TypeError('Invalid close observation timeout');
+        const deadline = performance.now() + timeoutMs;
+        if (!hostDrain) {
+          closing = true;
+          // Stop admission before closing connections. Socket closure is not physical completion.
+          const listener = new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
           server.closeAllConnections();
-          await new Promise(resolve => server.close(resolve));
+          layoutAbort.abort();
+          hostDrain = (async () => {
+            await listener;
+            // No further HTTP admission; wait for the consumers before the work they may have started.
+            await Promise.allSettled([...httpRequests]);
+            await Promise.allSettled([...Array.from(designRequests.values(), job => job.pending)]);
+            await Promise.allSettled([...layoutRequests.values()]);
+            await Promise.allSettled([...modelLayoutCalls]);
+          })();
         }
-        await Promise.allSettled([...Array.from(designRequests.values(), job => job.pending), ...layoutRequests.values(), ...modelLayoutCalls]);
-        const outcome = await authorHost.close({ mode: 'cancel' });
-        if (outcome.closed) await closeStorage();
-        return outcome;
+        // Author cancellation starts now, not after a potentially non-cooperative Design/HTTP job.
+        const outcome = await authorHost.close({ mode: 'cancel', waitFor: hostDrain,
+          timeoutMs: Math.max(1, Math.floor(deadline - performance.now())) });
+        if (!outcome.closed) return { ...outcome, local: { http: httpRequests.size,
+          design: designRequests.size, layout: layoutRequests.size, model: modelLayoutCalls.size } };
+        // Cleanup is single-flight. A failed cleanup must not advertise a safely closed service.
+        storageCleanup ??= closeStorage();
+        let timer;
+        try {
+          const finished = await Promise.race([storageCleanup.then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(1, deadline - performance.now())); })]);
+          return finished ? outcome : { closed: false, outstanding: 1, storageCleanup: true };
+        } finally { clearTimeout(timer); }
       }
     };
   } catch (error) {
@@ -1418,7 +1883,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.stdout.write(JSON.stringify({ url: service.url, collectionId: service.collectionId, operatorUrl: service.operatorUrl,
       exportPublicKey: service.exportPublicKey }) + '\n');
     const stop = async () => {
-      try { if (!(await service.close()).closed) process.exitCode = 1; }
+      try {
+        const outcome = await service.close();
+        if (!outcome.closed) {
+          process.stderr.write('FlowKit shutdown is draining: ' + JSON.stringify(outcome) + '\\n');
+          process.exitCode = 1;
+        }
+      }
       catch (error) { process.stderr.write(error.message + '\n'); process.exitCode = 1; }
     };
     process.once('SIGINT', stop);

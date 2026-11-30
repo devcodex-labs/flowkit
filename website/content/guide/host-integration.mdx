@@ -23,11 +23,16 @@ Author 审查候选时，宿主的 `authorization.resolveApplicableSafetyPolicie
 | execution.createSession | 用 ports 装配实际 Intent Runtime 和 Task V2 Runtime；createApiAgentAdapter.request 接 ports.request，工具执行接 ports.tool。执行端能在 MCP 等待期间独立响应，不能等待同一原生调用者 |
 | authorization | 逐动作授权；observeReview 关联实际 requestId，verifyApproval 核验准确用户批准；模型自称批准无效 |
 | capabilityGraph / readDocumentUrl / resolveProfessionalSkill | 当前权限下发现和读取；专业 Skill 固定 id/version/digest/approved；Graph 不执行 Agent |
-| budgetPolicy | 缺省 300000ms、24 模型请求、32 工具、96 I/O、16MiB 总字节、256KiB 单响应；Host 可配置有限正值，429/5xx 重试也计数 |
-| capacity | 必填有限正值：maxPhysicalExecutions、maxDrafts、maxDraftBytes、maxRetainedDraftBytes、maxReceiptBytes、maxTurnsPerDraft；maxPendingCandidates 默认 16 |
+| budgetPolicy | 缺省 300000ms、24 模型请求、32 工具、96 I/O、16MiB 总字节、256KiB 单响应；Host 可配置有限正值，429/5xx 重试也计数。也是长材料策略的共享基线 |
+| documentBudgetPolicy | 长材料回合继承已解析的 budgetPolicy；若普通 maxRequests 未显式提供，长材料默认 168 次。此对象仅覆盖明确给出的字段，undefined 继承，null、错误类型及未知字段拒绝 |
+| capacity | 必填有限正值：maxPhysicalExecutions、maxDrafts、maxDraftBytes、maxRetainedDraftBytes、maxReceiptBytes、maxTurnsPerDraft；maxPendingCandidates 默认 16。maxDrafts 仅限制非终态活跃草稿，已保存/放弃/丢弃/过期历史不占新草稿名额；未物理结算轮次单独计数，终态不等于释放物理槽。历史字节、回执和版本仍受保留边界约束，不自动删除。未知字段、null 和错误类型拒绝 |
 | retention / discovery | 默认不自动删数据；发现需自有 root、readMapping、compareAndSetMapping。缺 CAS 可保存，但 discovery 保持 pending |
 
 每个业务调用独立传 `AuthorRequestContext={namespace,principalId,sessionId,workspaceId,authorizedCollections,authorizationSnapshotRef}`，由当前 Host 认证生成，不从模型参数补造或缓存上次 HTTP 身份。完整类型见[Host 类型](/reference/types#author-types)。
+
+Author 新建操作的幂等作用域是 namespace、principalId、workspaceId、collectionId 和 requestId；同一作用域内原材料重发返回原草稿，材料改变则冲突。回合绑定原 draftId、turnId、稳定调用主体和实际请求材料；重新连接或刷新授权不自动创建新草稿或回合。每次重放仍核验当前操作及读取权限，历史版本和已发生效果不变。旧开发库的连接绑定指纹只能在原材料和身份可以精确核验时重放，否则明确冲突，不重新派发或删除历史。绑定请求的 MCP 集合列表仅使用当前认证上下文与服务配置的交集；授权回调仍是每次操作的门禁。Host 可在 `createMcpOptions(context, bindings)` 中指定已经授权的逻辑 `defaultCollectionId`，普通工具可省略集合 ID；未配置默认且只有一个授权集合时也可自动选择。多个集合无明确默认、或配置的默认已不在授权范围时，必须明确传入获授权的 `collectionId`，不自动切换项目。集合变更计划始终指定目标集合；候选导出同样核对草稿归属，能力匹配回调接收准确集合 ID。MCP 起草请求按稳定集合 ID 识别，显示名称从当前批准集合取得，不再写入请求指纹；重命名后原草稿和批准版本保持原身份，新草稿使用新名称。旧请求仅在历史名称和其它材料能够精确还原原指纹时重放，不能证明则拒绝，不生成重复操作。
+
+本机嵌入 Host 多集合绑定：`startLocalMcp(config, dependencies)` 的可信程序化 `collectionIds` 可提供原持久集合之外的逻辑 ID；它不是本机 JSON 字段，也不允许 MCP 参数自行增加授权。未注册但获授权的 ID 只能经现有 `flowkit_apply_collection_plan` 和 `resolveCollectionPlan` / `authorizeCollectionPlan` 成对绑定注册；未注册集合不列出批准资源、不允许起草或执行。Host 可提供已授权的 `defaultCollectionId`，否则继续原持久集合；不可用的显式默认不自动改派其他集合。本机多集合可同时使用标准 MCP Resources 和同一获授权 OS 工作区的内置 Codex 原生投影。每个逻辑集合使用独立 mapping/CAS，文件仍由同一个批准库的冻结快照生成。新增授权随 Host 绑定重启刷新；撤销追加 ID 不删除历史数据，也不允许再通过旧在线下载、Design、候选或资源引用读取该集合。原生投影在 Host 重启接纳新授权前撤下已核验的旧集合链接，保留原生成目录和发布回执；恢复授权只重新映射仍等于当前批准快照的原 generation。启动或恢复既有映射时复用完整 generation 字节校验；若已核验归属的投影内容被修改，撤下该链接并停止本次 Native 启动，保留原文件等待对账，不自动覆盖或删除。原生工作区是同一 OS 所有者的信任边界，不是每个 MCP 客户端的物理文件 ACL。宿主若只发现一条同名 Skill，缺失路径的发布仍是 pending；按精确集合、来源、版本及摘要选择，不按名称跨集合复用。集合重命名本身是独立的、已批准的投影操作：使用原批准集合快照生成新的 Native generation 和独立 mapping receipt，不伪造 Workflow publication；旧投影先撤下，原发布回执和历史 generation 保留。重启按原 collection-rename 计划恢复；后续 Workflow publication 可以 CAS 替换该投影。所有集合共用同一服务、AuthorHost 和 SQLite 批准库。跨集合 Professional Skill 只在精确来源与当前授权都核验后使用；普通检索仍限定当前集合。
 
 ### 编写与批准
 
@@ -63,11 +68,11 @@ const next = await complete(submission, runtime, options);
 
 取消先持久撤销 executionToken，再发信号；实际未结束仍占物理槽。迟到结果只结算旧回执，不提交候选。新输入可有界保留，不自动接管。Standard 内部 Run 不从中途恢复：读已提交结果，或经 Host 对账后显式重试。
 
-settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提升已持久完成且 Hash 匹配的结果；confirm-no-effect 要证明物理结束及无副作用；abandon 仍保留未知写及去重记录。跨草稿复用未知 operationKey 也阻断。仅服务所有者 close；closed=false 附 outstanding，处理后再次收尾，不关闭外部客户端。HTTP 断开仅结束请求等待，不关闭共享服务。
+settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提升已持久完成且 Hash 匹配的结果；confirm-no-effect 要证明物理结束及无副作用；abandon 仍保留未知写及去重记录。跨草稿复用未知 operationKey 也阻断。仅服务所有者 close；closed=false 附 outstanding，处理后再次收尾，不关闭外部客户端。组合宿主可以传入 `waitFor` Promise，在冻结入口和实际消费者全部结算后才 resolve；Author 立即按 mode 取消或排空，但不提前关闭存储。未结算或拒绝的 barrier 均阻断关闭（`hostDrains`、`failedHostDrains`），重复 close 不能绕过已有 barrier。HTTP 断开仅结束客户端等待，不关闭共享服务；实际回调仍需结算。API Agent 任务期限与父级取消竞争时，以组合信号的首次取消来源分类；后到的父级取消不改写已经发生的适配器期限失败。逻辑终止不证明物理请求或外部写入已结算。
 
 ### 发现与清理
 
-写文件前持久固定全集合 snapshotHash、generationId 和路径，逐文件核验、flush、marker、rename 后，再 CAS Host 映射并读回 operationId/generation/root/manifestHash。失败如实 saved/discovery-pending；数据库、文件系统和 Host 映射不宣称跨系统原子。只续建已验证自有暂存；未知目录或用户改动保留。其他 Skill、目录或 active 变化时旧操作 superseded。
+写文件前持久固定全集合 snapshotHash、generationId 和路径，逐文件核验、flush、marker、rename 后，再 CAS Host 映射并读回 operationId/generation/root/manifestHash。配置了发现却未确认时如实 saved/discovery-pending；未配置发现的 MCP-only 发布为 discovery=not-required，不算发布失败。本机添加工具从原 Author publication 回执取得发现状态，pending 时用相同请求恢复原 publication；不会因批准库可读而直接报告原生发现成功。数据库、文件系统和 Host 映射不宣称跨系统原子。只续建已验证自有暂存；未知目录或用户改动保留。其他 Skill、目录或 active 变化时旧操作 superseded。
 
 集合 rename 的 reviewed plan 必须有 expectedSnapshotHash，绑定完整 readCollectionMetadata（含全部批准 Skill hashes）；按对象键排序后 JSON 编码、取 sha256: 摘要，同一事务复核。集合 ID 和旧 Artifact/Run pin 不变。
 
@@ -99,9 +104,9 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 ## MCP 宿主绑定
 
-Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可按当前认证上下文选择 Graph 实例。`resolveCapabilityGraphContext` 单独返回适用性所需的 `facts` 和可选 `notes`，供目录预选、计划解析和资源绑定共用。Host 可提供 `initialCapabilityIds` 及任务所需的 `initialDocuments`，远端材料由 `readDocumentUrl` 对精确 URL 授权读取并校验固定版本。没有外部依赖的工作流可独立使用 Author。
+Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可按当前认证上下文选择 Graph 实例。`resolveCapabilityGraphContext({ collectionId, requestContext, signal })` 根据当前获授权的集合返回适用性所需的 `facts` 和可选 `notes`，供本机独立匹配以及 Author 的目录预选、计划解析和资源绑定使用。Host 可提供 `initialCapabilityIds` 及任务所需的 `initialDocuments`，远端材料由 `readDocumentUrl` 对精确 URL 授权读取并校验固定版本。没有外部依赖的工作流可独立使用 Author。
 
-对非原生 MCP 消费者，`flowkit_collection` 和协商的 Skills 发现按 `pageSize` 分页，使用 `nextCursor` 获取下一页。默认最多枚举 10000 条 metadata，可用 `maxMetadataEntries` 调整，每页还受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询取得目录，只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以避免全量正文装配。启用本机原生发现后，由指定工作区的 Codex 目录裁定发现和来源。
+优先使用 Host 已有的原生 Skill 发现；对于远程或独立 MCP 消费者，使用现有 MCP SDK 的标准 Resources 和协商的 Skills 扩展读取同一批准库，不提供 FlowKit 自定义目录工具。Skills 扩展按协议使用 `pageSize` 和 `nextCursor`；省略 cursor 或显式传 `0` 从头枚举，后续必须使用服务返回的不透明游标。游标绑定本次可见的精确库存，集合或版本变化后须重新枚举。默认最多枚举 10000 条 metadata（包含集合主入口），可用 `maxMetadataEntries` 调整，返回值受 `maxResourceBytes` 限制。内置 Store 从 metadata 查询读取目录，标准 Resources 列表不读取业务正文，Skills 扩展只为选中页读取批准版本正文。自定义 Store 应提供 `readCollectionMetadata` 以及真实 collection.id/name/rootSkill。原生工作区是否启用不决定其他 MCP 连接的资源能力；每次读取仍经当前 Host 授权。
 
 `@devcodex-labs/flowkit/mcp` 提供 `createFlowkitMcpServer`、`connectFlowkitStdio` 和 `createFlowkitHttpHandler`。Host 为每个连接或请求绑定项目 namespace、可访问集合、同一 Author 服务和批准版本存储。每次工具或资源操作均调用 Host 授权函数。
 
@@ -113,9 +118,23 @@ Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可�
 
 `flowkit_review_candidate` 返回的 `rejection.actions` 使用相同的两种动作。Host 将动作的 `kind`、`candidateHash` 及当轮材料绑定到新的 `inputRef`，再调用 `flowkit_prepare_workflow`。客户端继续使用现有工具参数，候选变化后需要按当前草稿重新生成引用。
 
-工具覆盖起草、编译候选、查看差异、批准发布、丢弃候选、集合操作和运行。运行回调使用当前授权以及已批准 Artifact。Resources 使用包含 namespace、集合、Skill 和版本摘要的 URI。正文按需读取并受单次字节预算限制。
+工具覆盖起草、编译候选、查看差异、批准发布、丢弃候选、集合操作和运行。Resources 的集合主入口 URI 使用 namespace、集合 ID、根正文 SHA-256、名称；业务 Skill URI 使用 namespace、集合 ID、Skill ID、候选 SHA-256、名称。列表只展示当前批准的根正文。内置 Store 保留被替换的已批准根正文，原 URI 仍按当前读取权限返回原字节。自定义 Store 可以实现 `readCollectionRootVersion(collectionId, rootHash, name)` 提供这项历史读取能力。业务历史版本也按精确身份和当前权限读取，正文受单次字节预算限制。
 
-支持当前 MCP Skills 扩展的客户端可以分页查询 Skill metadata，并校验资源内容。普通客户端使用 Tools/Resources。工作流和专业 Skill 共用原来的两层集合及批准身份。
+<a id="mcp-approved-run"></a>
+
+### 执行和恢复已批准的 Run
+
+Host 在 `createMcpOptions` 的 bindings 中提供 `runWorkflow` 或 `resumeWorkflow`，并按当前请求主体校验授权。调用 `flowkit_run_workflow` 传集合 ID、Skill ID、批准的 `candidateHash` 和 Host 签发的 `executionRef`。若 Host 提供恢复绑定，调用 `flowkit_resume_workflow_run` 时还需原 `runId`。恢复绑定按当前授权将这些引用解析到原 Program、策略和存储，再调用 Interactive `resume`。MCP 核对返回的 `runId`。客户端根据 Host 返回的 Run 状态处理等待、暂停或终态。
+
+| 操作 | 受信入口 |
+| --- | --- |
+| 查询状态及待办 | `resume` 可返回原 Run 的公开帧。Host 也可用获授权的 `readRunView` 提供只读视图 |
+| 人工决定或执行结果 | Host 核验实际主体与请求身份，再用 Interactive `complete` 提交。人工决定校验评审摘要，写操作回执关联账本 |
+| 取消与未知写入对账 | Host 以 `run:cancel` 权限调用 `cancelInteractiveRun` 封锁新派发。已派发写入由具备相应权限的主体通过操作账本对账 |
+
+业务结果提交、取消和对账由受信 Host 接在其自己的操作入口上。客户 MCP 连接的能力以该服务发布的工具和当前授权为准。Interactive SDK 的参数和回执见 [Interactive 契约](/reference/interactive)。
+
+支持当前 MCP Skills 扩展的客户端可通过协议发现并校验资源内容。支持 Resources 的客户端可直接读取批准的主入口或业务 Skill。只支持 Tools 的客户端使用 Host 已授权提供的准确目标引用，不假定其自动拥有原生 Skill 或 Resources 能力，也不通过自建目录绕过授权。主入口、工作流和专业 Skill 共用平级集合及批准身份。
 
 正式批准集合的执行入口要求 Host 提供适用安全策略的解析器。确实无适用策略时由 Host 明确返回空数组。参考 API 适配器需要经准备的必需专业 Skill 正文。仅有身份信息时应先加载正文，或使用 Host 已验证的原生 Skill 挂载入口。
 

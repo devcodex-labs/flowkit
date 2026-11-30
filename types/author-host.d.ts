@@ -1,6 +1,8 @@
 import type { AgentExecutionResult, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
 
+/** Host-authenticated request grants. Namespace, principal and workspace are stable operation identity;
+ * session and authorization snapshot identify the current connection/grants, not a new operation. */
 export interface AuthorRequestContext {
   namespace: string; principalId: string; sessionId: string; workspaceId: string; authorizedCollections: string[];
   authorizationSnapshotRef: string;
@@ -63,9 +65,11 @@ export interface AuthorHostOptions {
   defaults?: AuthorChoices;
   /** Compile the initial Standard Plan from its validated node options. */
   useNodeOptionsForNewDrafts?: boolean;
+  /** Ordinary policy and shared baseline for material-based turns; omitted maxRequests defaults to 24/168 respectively. */
   budgetPolicy?: Partial<AuthorBudgetPolicy>;
-  /** Optional finite budget for material-based turns that dispatch multiple document tasks. */
+  /** Explicit finite overrides of the material-based policy. Undefined inherits; null and unknown fields are rejected. */
   documentBudgetPolicy?: Partial<AuthorBudgetPolicy>;
+  /** Finite required capacities. maxDrafts limits nonterminal drafts, not retained history; physical outstanding turns are counted independently. maxPendingCandidates defaults to 16. Unknown fields and null are rejected. */
   capacity: { maxPhysicalExecutions: number; maxPendingCandidates?: number; maxDrafts: number; maxDraftBytes: number;
     maxRetainedDraftBytes: number; maxReceiptBytes: number; maxTurnsPerDraft: number };
   retention?: { policyRef: string; idempotencyRetentionMs: number };
@@ -75,7 +79,10 @@ export interface AuthorHostOptions {
     compareAndSetMapping(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
       expected: AuthorDiscoveryMapping | null; next: AuthorDiscoveryMapping | null; operationId: string }): Promise<unknown>;
     observeMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
-      mapping: AuthorDiscoveryMapping; files: string[] }): Promise<boolean>;
+      mapping: AuthorDiscoveryMapping; files: string[]; withdrawn?: { name: string; previousMapping?: AuthorDiscoveryMapping | null } }): Promise<boolean>;
+    /** Only a trusted, exact withdrawal receipt may explain an empty mapping during a later CAS. */
+    confirmWithdrawnMapping?(scope: { namespace: string; collectionId: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
+      expected: AuthorDiscoveryMapping }): Promise<boolean>;
     /** Host must keep new Run admission closed for this generation through cleanup. */
     readReferences?(scope: { namespace: string; collectionId: string; generationId: string; discoveryRoot: string; requestContext: AuthorRequestContext; signal?: AbortSignal }):
       Promise<{ generationId: string; evidenceRef: string; referenced: boolean; closedForNewRuns: boolean }>;
@@ -95,6 +102,8 @@ export interface AuthorHostOptions {
         sessionId?: string; authorSessionId?: string; workspaceId?: string; authorWorkspaceId?: string }>;
     verifyApproval(binding: { approvalRef: string; candidateHash?: string; requestContext: AuthorRequestContext; [key: string]: unknown }):
       Promise<{ approved: boolean; subjectId: string; approvalId: string }>;
+    /** Verify the exact reviewed candidate and explicit approval in the Host's own approval system. */
+    verifyProfessionalPublication?(binding: AuthorProfessionalPublicationBinding): boolean | Promise<boolean>;
     verifySettlement?(binding: { draftId: string; turnId: string; attemptId: string; evidenceRef: string; resultHash: string | null; [key: string]: unknown }):
       Promise<{ verified: boolean; draftId: string; turnId: string; attemptId: string; evidenceRef: string;
         physicalDone: boolean; noEffect?: boolean; resultHash?: string | null }>;
@@ -112,7 +121,7 @@ export interface AuthorHostOptions {
       documents?: { text: string; evidence: { capabilityId: string; documentId: string; revision: string; contentHash: string;
         source: { type: 'url'; url: string } | { type: 'file'; path: string } } }[];
     } | undefined>;
-  resolveCapabilityGraphContext?(context: { requestContext: AuthorRequestContext; signal: AbortSignal }):
+  resolveCapabilityGraphContext?(context: { collectionId: string; requestContext: AuthorRequestContext; signal: AbortSignal }):
     { facts?: Record<string, string | number | boolean>; notes?: string } |
     Promise<{ facts?: Record<string, string | number | boolean>; notes?: string } | undefined> | undefined;
   initialCapabilityIds?: string[];
@@ -131,9 +140,13 @@ export interface AuthorHostOptions {
       selectCandidates?(need: { id: string; description: string },
         entries: { key: string; id: string; name: string; description: string; source: string }[]): Promise<string[] | null>;
       verifyApplicability(need: { id: string; description: string }, candidate: AuthorProfessionalSkill): Promise<boolean | null> }): Promise<{
-      complete?: boolean; denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
+      /** True only when all relevant authorized candidates were checked. A verified positive match can exist even when false. */
+      complete?: boolean;
+      /** Known relevant candidates remain unverified. Require an exact choice before using a verified match. */
+      unresolvedCandidates?: boolean;
+      denied?: boolean; occupied?: boolean; matches?: Array<{ candidate: AuthorProfessionalSkill; source: string; approved: true }> }>;
   };
-  resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope): Promise<{
+  resolveProfessionalSkill?(pin: object, context: AuthorProfessionalCatalogScope & { collectionId: string }): Promise<{
     id: string; version: string; digest: string; source?: string; approved: boolean;
     reviewMaterial?: { text: string; contentHash: string };
   } | null>;
@@ -141,6 +154,8 @@ export interface AuthorHostOptions {
 }
 export interface AuthorDiscoveryMapping {
   generationId: string; discoveryRoot: string; snapshotHash: string; manifestHash: string; operationId: string;
+  /** A collection rename projection is approved by its collection plan, not a Workflow publication. */
+  operationKind?: 'collection-rename' | 'collection-root-refresh'; projectionId?: string;
   [key: string]: unknown;
 }
 export interface AuthorTargetRef { collectionId: string; skillId: string; baseArtifactHash: string; baseVersion: string }
@@ -158,6 +173,23 @@ export interface AuthorTurnInput {
 export interface AuthorCandidateIdentity { draftId: string; candidateHash: string; previousHash: string | null }
 export interface AuthorApprovalInput extends AuthorCandidateIdentity { expectedStateVersion: number; reviewRef: string; approvalRef: string }
 export interface AuthorPublicationInput extends AuthorApprovalInput { publicationId: string }
+export interface AuthorProfessionalPublicationInput {
+  candidate: AuthorProfessionalSkill; previousHash: string | null; publicationId: string; reviewRef: string; approvalRef: string;
+}
+export interface AuthorProfessionalRetirementInput {
+  collectionId: string; skillId: string; candidateHash: string; publicationId: string; reviewRef: string; approvalRef: string;
+}
+export interface AuthorProfessionalPublicationBinding extends Omit<AuthorProfessionalPublicationInput, 'candidate'> {
+  operation: 'publish' | 'retire';
+  namespace: string; storeId: string; collectionId: string; collectionHash: string; skillId: string;
+  candidateHash: string; name: string; version: string; digest: string; requestContext: AuthorRequestContext; signal?: AbortSignal;
+}
+export interface AuthorProfessionalPublicationReceipt {
+  status: 'saved' | 'retired'; discovery: 'not-required' | 'pending' | 'active' | 'superseded';
+  discoveryError?: { code: string; message: string };
+  collectionId: string; skillId: string; version: string; publicationId: string; savedAt: string;
+  candidateHash: string; previousHash: string | null; currentActive: string | null; isCurrent: boolean;
+}
 export interface WorkflowAuthorHost {
   start(input: AuthorStartInput, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   /** An admission-only signal fences the initial authorization and transaction. */
@@ -172,10 +204,19 @@ export interface WorkflowAuthorHost {
   }>;
   recordApproval(input: AuthorApprovalInput, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   publish(input: AuthorPublicationInput, context: AuthorRequestContext, signal?: AbortSignal): Promise<{ status: string; currentActive: string | null; [key: string]: unknown }>;
+  /** Independent Professional publication. Exact replay requires current scope access. */
+  publishProfessionalSkill(input: AuthorProfessionalPublicationInput, context: AuthorRequestContext,
+    signal?: AbortSignal): Promise<AuthorProfessionalPublicationReceipt & { status: 'saved' }>;
+  /** End current discovery while retaining approved historical identities. */
+  retireProfessionalSkill(input: AuthorProfessionalRetirementInput, context: AuthorRequestContext,
+    signal?: AbortSignal): Promise<AuthorProfessionalPublicationReceipt & { status: 'retired' }>;
   settleTurn(input: { draftId: string; expectedStateVersion: number; turnId: string; evidenceRef: string; decision: 'confirm-result' | 'confirm-no-effect' | 'abandon' }, context: AuthorRequestContext, signal?: AbortSignal): Promise<{ retryRef: string | null; stateVersion: number; budget: unknown; result?: AuthorDraftView }>;
   discard(input: { draftId: string; expectedStateVersion: number; candidateHash: string | null; purgeBody?: boolean; retentionPolicyRef?: string; generationId?: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
   cancelTurn(input: { draftId: string; expectedStateVersion: number; turnId: string }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
-  createMcpOptions(context?: AuthorRequestContext, bindings?: Pick<FlowkitMcpOptions, 'resolveAuthoringInput' | 'resolveCollectionPlan' | 'runWorkflow' | 'limits'>): FlowkitMcpOptions;
-  close(options?: { mode?: 'drain' | 'cancel'; timeoutMs?: number }): Promise<{ closed: boolean; outstanding: number }>;
+  createMcpOptions(context?: AuthorRequestContext, bindings?: Pick<FlowkitMcpOptions, 'defaultCollectionId' | 'resolveAuthoringInput' | 'resolveCollectionPlan' | 'resolveProfessionalPublication' | 'runWorkflow' | 'resumeWorkflow' | 'limits'>): FlowkitMcpOptions;
+  /** Cancel/drain within an observation budget. waitFor resolves only after Host-owned store consumers settle; a rejected barrier blocks closure. */
+  close(options?: { mode?: 'drain' | 'cancel'; timeoutMs?: number; waitFor?: PromiseLike<void> }): Promise<{
+    closed: boolean; outstanding: number; hostDrains?: number; failedHostDrains?: number;
+  }>;
 }
 export function createWorkflowAuthorHost(options: AuthorHostOptions): Promise<WorkflowAuthorHost>;

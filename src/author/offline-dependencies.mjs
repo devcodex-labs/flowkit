@@ -89,6 +89,9 @@ export async function sealOfflineWorkflowDependencies({ store, target, signerPri
 
   const payload = Buffer.from(JSON.stringify({ workflow, skills, documents }));
   if (payload.length > maxPlainBytes) throw reject('The offline dependency package exceeds the byte budget');
+  // Opening the exact dependencies can take time. Recheck the recipient's
+  // current grant before any package containing those bytes can be returned.
+  if (await authorize(Object.freeze({ action: 'export', ...scope })) !== true) throw reject('The Host denied the offline dependency export');
   const secret = randomBytes(32), iv = randomBytes(12);
   try {
     const envelope = { domain, issuer, recipient, candidateHash,
@@ -161,6 +164,7 @@ export async function openOfflineWorkflowDependencies(encoded, { recipientPrivat
     if (artifactDigest(bytes) !== pin.contentHash) throw reject('An approved document changed: ' + pin.documentId);
     documents.set(key, bytes);
   }
+  if (!await access('import')) throw reject('The Host could not verify or authorize the offline dependency package');
   const issuer = artifactDigest(data.issuer);
   return Object.freeze({
     issuer,

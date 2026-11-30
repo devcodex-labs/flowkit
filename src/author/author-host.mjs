@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { during } from '../runtime/tasks.mjs';
 import { openLocalSkillStore } from './local-skill-store.mjs';
-import { startAuthorDraft } from './draft.mjs';
+import { startAuthorDraft, isTerminalDraft } from './draft.mjs';
 import { checkCandidate, reviewStandardCandidate, prepareImportedStandardSkill } from './standard-artifact.mjs';
 import { authorInput, authorTarget, authorIdentity as hash, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from './host-target.mjs';
 import { executeAuthorCore, rejectedReview } from './host-core.mjs';
@@ -26,10 +26,19 @@ const requiredId = (value, label) => {
   if (typeof value !== 'string' || !value.trim() || value.length > 256) throw new TypeError(`${label} is required`);
   return value;
 };
+// Idempotency follows the authenticated operation owner, not its connection or
+// the current authorization snapshot. Current authorization is still checked
+// for every action, including replay.
+const operationScope = (context, collectionId) => ({ namespace: context.namespace,
+  collectionId: requiredId(collectionId, 'collectionId'), principalId: requiredId(context.principalId, 'principalId'),
+  workspaceId: requiredId(context.workspaceId, 'workspaceId') });
+const matchesFingerprint = (stored, current, exactLegacy) => stored === current || stored === exactLegacy;
+
 // Multiple connections in this process share observed physical ownership, never a TTL takeover.
 const physicalExecutions = new Map();
 const NO_CHANGE = Symbol('no-change');
-const isTerminalDraft = draft => ['discarded', 'abandoned', 'saved', 'expired'].includes(draft.status);
+const countsPendingCandidate = draft => !!draft && !isTerminalDraft(draft) && !draft.bodyPurged &&
+  !!draft.candidate && !draft.savedReceipt;
 const turnDeadlineExpired = turn => turn.deadlineExpired === true || turn.failure?.code === 'FKA_DEADLINE' ||
   Date.now() >= turn.budget.deadlineMs;
 
@@ -63,11 +72,19 @@ export async function createWorkflowAuthorHost(supplied) {
     throw authorError('author-executor', 'FKA_HOST_BINDING_MISSING: independently responsive execution and guarded request ports are required');
   }
   const policy = budgetPolicy(options.budgetPolicy);
-  const documentPolicy = budgetPolicy({ ...policy, maxRequests: options.budgetPolicy?.maxRequests ?? 168,
-    ...options.documentBudgetPolicy });
+  // Explicit ordinary settings are the shared SDK baseline, except that an
+  // unspecified request count defaults to 168 for material-based turns.
+  // Validate the document override before resolving its undefined fields.
+  const documentPolicy = budgetPolicy(options.documentBudgetPolicy, {
+    ...policy, maxRequests: options.budgetPolicy?.maxRequests ?? 168 });
   const requiredCapacity = ['maxPhysicalExecutions', 'maxDrafts', 'maxDraftBytes', 'maxRetainedDraftBytes', 'maxReceiptBytes', 'maxTurnsPerDraft'];
   if (requiredCapacity.some(key => options.capacity?.[key] === undefined)) throw Object.assign(authorError('author-executor', 'Host must configure finite execution, draft and receipt capacities'), {
     missingBindings: requiredCapacity.filter(key => options.capacity?.[key] === undefined) });
+  if (typeof options.capacity !== 'object' || Array.isArray(options.capacity) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(options.capacity)) ||
+      Reflect.ownKeys(options.capacity).some(key => ![...requiredCapacity, 'maxPendingCandidates'].includes(key))) {
+    throw new TypeError('Unknown or invalid Author capacity field');
+  }
   const capacity = { maxPhysicalExecutions: positive(options.capacity?.maxPhysicalExecutions, 4, 'physical executions'),
     maxPendingCandidates: positive(options.capacity?.maxPendingCandidates, 16, 'pending candidates'),
     maxDrafts: positive(options.capacity?.maxDrafts, 256, 'drafts'),
@@ -94,6 +111,7 @@ export async function createWorkflowAuthorHost(supplied) {
   const ownerId = randomUUID();
   const flights = new Map();
   const publications = new Map();
+  const closeBarriers = new Map();
   const terminalReceiptReserve = 2048;
   function checkRetention(usage) {
     if (usage.draftBytes + usage.activeExecutionDrafts * terminalReceiptReserve > capacity.maxRetainedDraftBytes ||
@@ -101,9 +119,18 @@ export async function createWorkflowAuthorHost(supplied) {
       throw authorError('author-capacity', 'Retained draft/receipt byte capacity reached; explicit Host retention decision required');
     }
   }
-  function physicalSlotUnavailable(state, draft, activeDrafts = state.activeDrafts(capacity.maxDrafts + 1)) {
-    const physical = activeDrafts.flatMap(item => state.turns(item.id)).filter(turn => turn.physicalOutstanding);
-    return Boolean(draft.activeExecution || physical.some(turn => turn.draftId === draft.id) || physical.length >= capacity.maxPhysicalExecutions);
+  function physicalSlotUnavailable(state, draft) {
+    const physical = state.physicalUsage(draft.id);
+    return Boolean(draft.activeExecution || physical.own || physical.total >= capacity.maxPhysicalExecutions);
+  }
+  function checkCandidateAdmission(state, draft) {
+    // Enforce the quota when a draft first acquires a pending candidate, not on
+    // updates or settlement of an already admitted candidate. This also covers
+    // concurrent completions and imports without evicting any existing receipt.
+    if (countsPendingCandidate(draft) && !countsPendingCandidate(state.readDraft(draft.id)) &&
+        state.pendingCandidateCount() >= capacity.maxPendingCandidates) {
+      throw authorError('author-capacity', 'Pending candidate capacity reached');
+    }
   }
   function view(draft, state) {
     const result = select(draft, ['id', 'status', 'collectionId', 'stateVersion', 'contentRevision', 'contentHash', 'goal', 'operation',
@@ -151,6 +178,7 @@ export async function createWorkflowAuthorHost(supplied) {
     if (jsonBytes(draft) + (draft.activeExecution ? terminalReceiptReserve : 0) > capacity.maxDraftBytes) {
       throw authorError('author-capacity', 'Draft byte capacity exceeded');
     }
+    checkCandidateAdmission(state, draft);
     state.writeDraft(draft, previous);
     checkRetention(state.usage());
   }
@@ -165,9 +193,15 @@ export async function createWorkflowAuthorHost(supplied) {
       return result ?? view(draft, state);
     });
   }
-  async function authorize(action, collectionId, context, signal, details = {}) {
-    signal?.throwIfAborted();
+  function assertOpen(action) {
     if (closed || closing && !['read', 'cancel', 'settle', 'advance-commit'].includes(action) && !action.startsWith('execute-') && !action.startsWith('discovery')) throw authorError('author-closed', 'Author service is closing');
+  }
+  function assertAdmission(action, signal) {
+    signal?.throwIfAborted();
+    assertOpen(action);
+  }
+  async function authorize(action, collectionId, context, signal, details = {}) {
+    assertAdmission(action, signal);
     if (!context || context.namespace !== options.namespace || !context.principalId || !context.sessionId ||
       !context.workspaceId || !context.authorizationSnapshotRef || !Array.isArray(context.authorizedCollections) || !context.authorizedCollections.includes(collectionId) ||
       !options.collectionIds.includes(collectionId)) throw authorError('author-unauthorized', 'Current Host request does not authorize this namespace/collection');
@@ -176,7 +210,7 @@ export async function createWorkflowAuthorHost(supplied) {
     if (await options.authorization.authorize({ ...binding, ...details, action, collectionId, requestContext: clone(context), signal }) !== true) {
       throw authorError('author-unauthorized', 'Host denied the current action');
     }
-    signal?.throwIfAborted();
+    assertAdmission(action, signal);
   }
   function receiptBinding(draft) {
     return { namespace: options.namespace, storeId: meta.store_id, draftId: draft.id, collectionId: draft.collectionId,
@@ -223,20 +257,136 @@ export async function createWorkflowAuthorHost(supplied) {
     state.writeTurn(turn);
     return response;
   }
-  async function discover(draftId, publicationId, context, signal) {
-    const key = JSON.stringify([draftId, publicationId]);
+  async function trackDiscovery(key, draftId, publicationId, signal, reconcile) {
     if (publications.has(key)) return publications.get(key).promise;
+    if (closing || closed) return;
     if (publications.size >= capacity.maxPhysicalExecutions) return;
     const controller = new AbortController(), combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    const promise = discoverPublication({ store, options, draftId, publicationId, context, signal: combined, read, mutate, authorize });
+    const promise = reconcile(combined);
     publications.set(key, { controller, promise, draftId, publicationId });
     try { await promise; } finally { publications.delete(key); }
+  }
+  function discover(draftId, publicationId, context, signal) {
+    return trackDiscovery(JSON.stringify([draftId, publicationId]), draftId, publicationId, signal, combined =>
+      discoverPublication({ store, options, context, signal: combined,
+        readOperation() {
+          const draft = read(draftId);
+          return { ...draft.publications[publicationId], skillId: draft.target.skillId };
+        },
+        updateOperation(update) {
+          mutate(draftId, undefined, draft => {
+            const operation = draft.publications[publicationId];
+            update(operation);
+            if (draft.savedReceipt?.publicationId === publicationId) draft.savedReceipt = operation;
+          });
+        },
+        authorizeChange: (action, collectionId, signal, details) =>
+          authorize(action, collectionId, context, signal, { draftId, publicationId, ...details }) }));
+  }
+  async function changeProfessionalSkill(input, operation, context, signal) {
+    const { candidate, publicationId, reviewRef, approvalRef } = input;
+    const retiring = operation === 'retire';
+    const collectionId = requiredId(retiring ? input.collectionId : candidate?.manifest?.collectionId, 'collectionId');
+    const skillId = requiredId(retiring ? input.skillId : candidate.manifest.skillId, 'skillId');
+    const candidateHash = retiring ? input.candidateHash : candidate.hash;
+    const previousHash = retiring ? candidateHash : input.previousHash;
+    const action = `professional-skill-${operation}`;
+    const scope = { operation, skillId, publicationId: requiredId(publicationId, 'publicationId'), candidateHash, previousHash,
+      reviewRef: requiredId(reviewRef, 'reviewRef'), approvalRef: requiredId(approvalRef, 'approvalRef') };
+    await authorize(action, collectionId, context, signal, scope);
+    if (typeof options.authorization.verifyProfessionalPublication !== 'function') {
+      throw authorError('author-executor', 'A Professional publication approval binding is required');
+    }
+    const hasDigest = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+    if (!hasDigest(candidateHash) || previousHash !== null && !hasDigest(previousHash)) {
+      throw authorError('author-input', 'Provide exact Professional candidate and previous version hashes');
+    }
+    const key = hash(['professional-publication', operationScope(context, collectionId), publicationId]);
+    // The publish fingerprint used by existing receipts has no operation field.
+    const { operation: _operation, ...identity } = scope;
+    const fingerprint = hash(retiring ? scope : identity);
+    function readReceipt(state) {
+      const receipt = state.readProfessionalPublication(key);
+      if (receipt && receipt.fingerprint !== fingerprint) throw authorError('author-conflict', 'Publication ID has different material');
+      return receipt;
+    }
+    let saved = store.authorTransaction(readReceipt);
+    if (!saved) {
+      const target = retiring ? store.readVersion(collectionId, skillId, candidateHash) : candidate;
+      if (!target || target.manifest.kind !== 'professional' || target.manifest.format !== undefined) {
+        throw authorError('author-input', 'The target must be an owned Professional Skill');
+      }
+      checkProfessionalSkill(target);
+      const { version, name, digest } = target.manifest;
+      const collection = store.readCollectionMetadata(collectionId, { limit: 1 })?.collection;
+      if (!collection) throw authorError('author-conflict', 'Professional Skill collection is unavailable');
+      const collectionHash = hash(collection);
+      if (await options.authorization.verifyProfessionalPublication({ ...scope, namespace: options.namespace,
+        storeId: meta.store_id, collectionId, collectionHash, name, version, digest, requestContext: clone(context), signal }) !== true) {
+        throw authorError('author-approval', 'Current exact Professional Skill review and approval are required');
+      }
+      await authorize(action, collectionId, context, signal, scope);
+      assertAdmission(action, signal);
+      saved = store.authorTransaction(state => {
+        const committed = readReceipt(state);
+        if (committed) return committed;
+        const snapshot = store.readCollectionMetadata(collectionId, { limit: 10001 });
+        if (!snapshot || collectionHash !== hash(snapshot.collection)) throw authorError('author-conflict', 'Collection changed after review');
+        const active = store.readActive(collectionId, skillId);
+        const previous = active ?? (retiring ? null : store.readLatestProfessionalVersion(collectionId, skillId));
+        if ((previous?.hash ?? null) !== previousHash || previous && (previous.manifest.kind !== 'professional' ||
+            !retiring && !isNewerWorkflowVersion(version, previous.manifest.version))) {
+          throw authorError('author-conflict', 'Professional Skill changed after review or the proposed version is not newer');
+        }
+        if (!retiring && (snapshot.collection.name === name || snapshot.skills.some(item => item.manifest.skillId !== skillId && item.manifest.name === name))) {
+          throw authorError('author-conflict', 'Professional Skill name is already reserved in this collection');
+        }
+        if (!retiring && snapshot.skills.length >= 10000 && !active) throw authorError('author-capacity', 'Approved collection capacity reached');
+        publishing = { hashes: new Set([candidateHash]), reviewRef, approvalRef };
+        try {
+          if (retiring) store.retireProfessionalAtomically({ collectionId, skillId, candidateHash, reviewRef, approvalRef });
+          else store.publishAtomically({ candidate, previousHash, reviewRef, approvalRef });
+        } finally { publishing = null; }
+        const receipt = { status: retiring ? 'retired' : 'saved', namespace: options.namespace, collectionId, skillId, version,
+          publicationId, candidateHash, previousHash, savedAt: new Date().toISOString(), fingerprint,
+          discovery: options.discovery ? 'pending' : 'not-required' };
+        if (options.discovery) {
+          if (retiring) receipt.withdrawnSkillName = name;
+          receipt.sequence = state.nextPublicationSequence(collectionId);
+          receipt.operationId = hash([meta.store_id, key]);
+          receipt.collectionSnapshot = store.readCollectionMetadata(collectionId, { limit: 10001 });
+          receipt.snapshotHash = hash(receipt.collectionSnapshot);
+        }
+        state.writeProfessionalPublication(key, receipt);
+        checkRetention(state.usage());
+        return receipt;
+      });
+    }
+    if (saved.collectionSnapshot) {
+      await trackDiscovery(key, null, publicationId, signal, combined => discoverPublication({ store, options, context, signal: combined,
+        readOperation: () => store.authorTransaction(readReceipt),
+        updateOperation: update => store.authorTransaction(state => {
+          const receipt = readReceipt(state);
+          update(receipt);
+          state.writeProfessionalPublication(key, receipt);
+          checkRetention(state.usage());
+        }),
+        authorizeChange: (discoveryAction, collectionId, signal, details) =>
+          authorize(discoveryAction, collectionId, context, signal, { ...scope, ...details }) }));
+      saved = store.authorTransaction(readReceipt);
+    }
+    const currentActive = store.readActive(collectionId, skillId)?.hash ?? null;
+    const isCurrent = retiring ? currentActive === null && store.readLatestProfessionalVersion(collectionId, skillId)?.hash === candidateHash :
+      currentActive === candidateHash;
+    return { ...select(saved, ['status', 'collectionId', 'skillId', 'version', 'publicationId', 'candidateHash', 'previousHash', 'savedAt', 'discovery', 'discoveryError']),
+      discovery: saved.discovery ?? 'not-required', currentActive, isCurrent };
   }
   const host = {
     async start(input, currentRequestContext, signal) {
       await authorize('start', input.collectionId, currentRequestContext, signal, { operation: input.operation ?? 'create', targetRef: input.targetRef, target: input.target });
       requiredId(input.requestId, 'requestId');
-      let fingerprint = hash({ ...input, currentRequestContext });
+      const scope = operationScope(currentRequestContext, input.collectionId);
+      let sourceIdentity = {};
       let imported;
       if (input.operation === 'import') {
         const source = await options.resolveImportSource?.(input.importSource, { requestContext: currentRequestContext, signal });
@@ -245,17 +395,33 @@ export async function createWorkflowAuthorHost(supplied) {
           skillId: input.importSource.mode === 'migration' ? source.candidate.manifest.skillId :
             input.targetRef?.skillId ?? input.target?.skillId ?? randomUUID(), sourceRef: source.sourceRef, issuer: source.issuer },
         { verifyImport: binding => options.authorization.verifyImport?.({ ...binding, requestContext: currentRequestContext, signal }) });
-        fingerprint = hash({ ...input, currentRequestContext, sourceHash: source.candidate.hash, issuer: source.issuer });
+        sourceIdentity = { sourceHash: source.candidate.hash, issuer: source.issuer };
       }
-      return store.authorTransaction(state => {
-        const drafts = state.activeDrafts(capacity.maxDrafts + 1);
-        const replay = state.findStartRequest(input.requestId);
+      const stableFingerprint = material => hash({ ...material, operationScope: scope, ...sourceIdentity });
+      const legacyFingerprint = material => hash({ ...material, currentRequestContext, ...sourceIdentity });
+      const fingerprint = stableFingerprint(input);
+      function matchesStart(replay) {
+        const exact = material => matchesFingerprint(replay.startFingerprint, stableFingerprint(material), legacyFingerprint(material));
+        if (exact(input)) return true;
+        // Older MCP requests included the registered display name as a
+        // derived choice. Recover only a provable exact old fingerprint;
+        // never silently change the original draft or accept changed material.
+        const name = replay.choices?.collectionName;
+        if (typeof name !== 'string' || !input.choices || Object.hasOwn(input.choices, 'collectionName')) return false;
+        return exact({ ...input, choices: { ...input.choices, collectionName: name } });
+      }
+      // Authorization/import can suspend while close freezes admission.
+      assertAdmission('start', signal);
+      let replayId;
+      const created = store.authorTransaction(state => {
+        const replay = state.findStartRequest(scope, input.requestId);
         if (replay) {
           if (replay.bodyPurged) throw authorError('author-expired', 'Start requestId is expired; it cannot create a new operation');
-          if (replay.startFingerprint !== fingerprint) throw authorError('author-conflict', 'Start requestId has different material');
-          return view(replay, state);
+          if (!matchesStart(replay)) throw authorError('author-conflict', 'Start requestId has different material or an unverified legacy connection identity');
+          replayId = replay.id;
+          return null;
         }
-        if (drafts.filter(draft => !draft.bodyPurged).length >= capacity.maxDrafts) throw authorError('author-capacity', 'Retained draft capacity reached; Host retention decision required');
+        if (state.activeDraftCount() >= capacity.maxDrafts) throw authorError('author-capacity', 'Active draft capacity reached; finish or discard an active draft');
         const collection = store.readCollectionMetadata(input.collectionId, { limit: 1 })?.collection;
         const initial = startAuthorDraft(input.goal, { ...options.defaults, ...(collection ? { collectionName: collection.name } : {}), ...input.choices });
         const { previous, operation } = authorTarget(input, store);
@@ -292,10 +458,13 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         draft.contentHash = hash(content(draft));
         if (jsonBytes(draft) > capacity.maxDraftBytes) throw authorError('author-capacity', 'Draft byte capacity exceeded');
+        checkCandidateAdmission(state, draft);
         state.writeDraft(draft, null);
         checkRetention(state.usage());
         return view(draft, state);
       });
+      if (replayId !== undefined) return host.readDraft({ draftId: replayId }, currentRequestContext, signal);
+      return created;
     },
     async readDraft(input, currentRequestContext, signal) {
       const draft = read(input.draftId);
@@ -319,6 +488,7 @@ export async function createWorkflowAuthorHost(supplied) {
       const initial = read(input.draftId);
       const beforeAdmission = signal && admissionSignal ? AbortSignal.any([signal, admissionSignal]) : admissionSignal ?? signal;
       await authorize('advance', initial.collectionId, currentRequestContext, beforeAdmission, { draftId: initial.id });
+      assertAdmission('advance', beforeAdmission);
       requiredId(input.turnId, 'turnId');
       if ((input.baseline === undefined) !== (input.baselineId === undefined)) throw new TypeError('Intent baseline and ID must be supplied together');
       if (!['authoring', 'review-only', 'retry'].includes(input.kind ?? 'authoring')) throw new TypeError('Unknown Author turn kind');
@@ -334,16 +504,20 @@ export async function createWorkflowAuthorHost(supplied) {
         ...(input.confirmedConstraintIds ? { confirmedConstraintIds: input.confirmedConstraintIds } : {}),
         safetyPolicies: input.safetyPolicies ?? [] });
       const priorTurn = input.kind === 'retry' ? store.authorTransaction(state => state.readTurn(input.draftId, input.turnId)) : null;
-      const fingerprint = hash({ request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring', currentRequestContext,
-        operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity });
+      const turnMaterial = { request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring',
+        operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity };
+      const fingerprint = hash({ ...turnMaterial, operationScope: operationScope(currentRequestContext, initial.collectionId) });
+      const legacyFingerprint = hash({ ...turnMaterial, currentRequestContext });
+      const matchesTurn = stored => matchesFingerprint(stored, fingerprint, legacyFingerprint);
       let turn, replay, retryExpired;
       store.authorTransaction(state => {
         beforeAdmission?.throwIfAborted();
+        if (closing || closed) throw authorError('author-closed', 'Author service is closing');
         const draft = state.readDraft(input.draftId);
         turn = state.readTurn(draft.id, input.turnId);
         if (turn) {
           if (turn.status === 'expired') throw authorError('author-expired', 'Turn ID is expired and cannot be replayed as a new execution');
-          if (turn.fingerprint !== fingerprint) throw authorError('author-conflict', 'Turn ID has different bound material');
+          if (!matchesTurn(turn.fingerprint)) throw authorError('author-conflict', 'Turn ID has different bound material or an unverified legacy connection identity');
           if (input.kind !== 'retry' || turn.consumedRetryRefs && Object.hasOwn(turn.consumedRetryRefs, input.retryRef)) { replay = turn.result ?? view(draft, state); return; }
           assertUncommittedTurn(draft, turn);
           if (!input.retryRef || turn.retryRef !== input.retryRef || turn.retryStateVersion !== draft.stateVersion ||
@@ -382,21 +556,20 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         const ownTurns = state.turns(draft.id, capacity.maxTurnsPerDraft + 1);
         if (ownTurns.length >= capacity.maxTurnsPerDraft) throw authorError('author-capacity', 'Retained turn receipt capacity reached');
-        const all = state.activeDrafts(capacity.maxDrafts + 1);
-        if (physicalSlotUnavailable(state, draft, all) ||
+        if (physicalSlotUnavailable(state, draft) ||
           ownTurns.some(item => item.reconciliationRequired && !item.settlement)) {
           draft.pendingInputs ??= {};
           if (Object.keys(draft.pendingInputs).length >= 4 && !Object.hasOwn(draft.pendingInputs, input.turnId)) throw authorError('author-capacity', 'Pending input capacity reached');
           const old = Object.hasOwn(draft.pendingInputs, input.turnId) ? draft.pendingInputs[input.turnId] : null;
-          if (old && old.fingerprint !== fingerprint) throw authorError('author-conflict', 'Pending turn has different material');
+          if (old && !matchesTurn(old.fingerprint)) throw authorError('author-conflict', 'Pending turn has different material');
           Object.defineProperty(draft.pendingInputs, input.turnId, { value: { fingerprint, request, choices: input.choices ?? {}, target: input.target ?? null }, enumerable: true, writable: true, configurable: true });
           draft.pendingTurnIds = Object.keys(draft.pendingInputs);
           write(state, draft, draft.stateVersion);
           replay = { ...view(draft, state), outcome: 'blocked-by-inflight' }; return;
         }
-        if (draft.pendingInputs && Object.hasOwn(draft.pendingInputs, input.turnId) && draft.pendingInputs[input.turnId].fingerprint !== fingerprint) throw authorError('author-conflict', 'Pending input changed');
+        if (draft.pendingInputs && Object.hasOwn(draft.pendingInputs, input.turnId) && !matchesTurn(draft.pendingInputs[input.turnId].fingerprint)) throw authorError('author-conflict', 'Pending input changed');
         if (draft.pendingInputs) { delete draft.pendingInputs[input.turnId]; draft.pendingTurnIds = Object.keys(draft.pendingInputs); }
-        if (all.filter(item => item.candidate && !item.savedReceipt && item.status !== 'discarded').length >= capacity.maxPendingCandidates && !draft.candidate) {
+        if (state.pendingCandidateCount() >= capacity.maxPendingCandidates && !countsPendingCandidate(draft)) {
           throw authorError('author-capacity', 'Pending candidate capacity reached');
         }
         if (typeof input.input !== 'string' || !input.input.trim()) throw new TypeError('Current input is required');
@@ -462,7 +635,10 @@ export async function createWorkflowAuthorHost(supplied) {
         write(state, draft, draft.stateVersion);
       });
       if (retryExpired) throw authorError('author-settlement', 'Retry requires its unconsumed, current no-effect settlement and remaining budget');
-      if (replay) return replay;
+      if (replay) {
+        await authorize('read', initial.collectionId, currentRequestContext, beforeAdmission, { draftId: initial.id });
+        return replay;
+      }
       const controller = new AbortController();
       // Keep an awaited SDK turn alive even when a Host returns only a pending Promise.
       const deadlineController = new AbortController();
@@ -624,6 +800,7 @@ export async function createWorkflowAuthorHost(supplied) {
         approvalRef: input.approvalRef, requestContext: clone(currentRequestContext), signal });
       if (observation?.approved !== true || !observation.subjectId || !observation.approvalId) throw authorError('author-approval', 'Host did not observe explicit user approval');
       await authorize('approve', draft.collectionId, currentRequestContext, signal, { draftId: draft.id, approvalRef: input.approvalRef });
+      assertAdmission('approve', signal);
       return mutate(draft.id, input.expectedStateVersion, current => {
         if (current.contentHash !== draft.contentHash) throw authorError('author-conflict', 'Content changed during approval');
         current.approvalReceipt = { ...receiptBinding(current), reviewRef: input.reviewRef, approvalRef: input.approvalRef, observation };
@@ -651,6 +828,7 @@ export async function createWorkflowAuthorHost(supplied) {
         approvalRef: input.approvalRef, requestContext: clone(currentRequestContext), signal });
       if (observation?.approved !== true || !observation.subjectId || !observation.approvalId) throw authorError('author-approval', 'Current exact review and user approval are required');
       await authorize('publish', draft.collectionId, currentRequestContext, signal, { draftId: draft.id, approvalRef: input.approvalRef, publicationId: input.publicationId });
+      assertAdmission('publish', signal);
       try { mutate(draft.id, input.expectedStateVersion, (current, state) => {
         const binding = receiptBinding(current);
         if (current.contentHash !== draft.contentHash || current.reviewReceipt?.reviewRef !== draft.reviewReceipt.reviewRef) throw authorError('author-conflict', 'Content changed during publication approval verification');
@@ -682,7 +860,7 @@ export async function createWorkflowAuthorHost(supplied) {
           }
           store.publishAtomically({ candidate: current.candidate, ...input });
         } finally { publishing = null; }
-        const saved = { publicationId: input.publicationId, fingerprint, ...binding, status: 'saved', discovery: 'pending',
+        const saved = { publicationId: input.publicationId, fingerprint, ...binding, status: 'saved', discovery: options.discovery ? 'pending' : 'not-required',
           sequence: state.nextPublicationSequence(current.collectionId), operationId: hash([meta.store_id, current.id, input.publicationId]),
           collectionSnapshot: store.readCollectionMetadata(current.collectionId, { limit: 10001 }), savedAt: new Date().toISOString() };
         saved.snapshotHash = hash(saved.collectionSnapshot);
@@ -699,6 +877,8 @@ export async function createWorkflowAuthorHost(supplied) {
       const current = read(draft.id);
       return publicationView(current.publications[input.publicationId], store.readActive(draft.collectionId, draft.target.skillId)?.hash ?? null, current.stateVersion);
     },
+    publishProfessionalSkill: (input, context, signal) => changeProfessionalSkill(input, 'publish', context, signal),
+    retireProfessionalSkill: (input, context, signal) => changeProfessionalSkill(input, 'retire', context, signal),
     async cancelTurn(input, currentRequestContext, signal) {
       const draft = read(input.draftId); await authorize('cancel', draft.collectionId, currentRequestContext, signal, { draftId: draft.id });
       const result = mutate(draft.id, input.expectedStateVersion, (current, state) => {
@@ -775,6 +955,7 @@ export async function createWorkflowAuthorHost(supplied) {
     },
     async discard(input, currentRequestContext, signal) {
       const draft = read(input.draftId); await authorize('discard', draft.collectionId, currentRequestContext, signal, { draftId: draft.id });
+      assertAdmission('discard', signal);
       if (input.generationId) {
         if (draft.stateVersion !== input.expectedStateVersion) throw authorError('author-conflict', 'Draft stateVersion changed');
         const key = JSON.stringify([draft.id, 'cleanup', input.generationId]);
@@ -797,6 +978,7 @@ export async function createWorkflowAuthorHost(supplied) {
           options.retention.idempotencyRetentionMs < 1) throw authorError('author-executor', 'Body cleanup requires an explicit Host retention policy');
         await authorize('cleanup', draft.collectionId, currentRequestContext, signal, { draftId: draft.id, retentionPolicyRef: input.retentionPolicyRef });
       }
+      assertAdmission('discard', signal);
       return mutate(draft.id, input.expectedStateVersion, (current, state) => {
         if (current.bodyPurged) return NO_CHANGE;
         const turns = state.turns(current.id, capacity.maxTurnsPerDraft + 1);
@@ -824,9 +1006,18 @@ export async function createWorkflowAuthorHost(supplied) {
     },
     createMcpOptions(currentRequestContext, bindings = {}) {
       const requestContext = currentRequestContext && authorInput(currentRequestContext, policy.maxBytes);
-      return { namespace: options.namespace, collectionIds: [...options.collectionIds], authorHost: publicHost,
+      // Connection discovery must not enumerate collections from another
+      // connection's broader grants. The unbound internal SDK view retains
+      // the service inventory; each bound request still rechecks authorization.
+      const collectionIds = requestContext === undefined ? [...options.collectionIds] :
+        options.collectionIds.filter(id => requestContext?.namespace === options.namespace &&
+          Array.isArray(requestContext.authorizedCollections) && requestContext.authorizedCollections.includes(id));
+      return { namespace: options.namespace, collectionIds, defaultCollectionId: bindings.defaultCollectionId, authorHost: publicHost,
         requestContext, store, resolveAuthoringInput: bindings.resolveAuthoringInput ?? options.resolveAuthoringInput,
-        resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, limits: bindings.limits,
+        resolveCollectionPlan: bindings.resolveCollectionPlan, runWorkflow: bindings.runWorkflow, resumeWorkflow: bindings.resumeWorkflow,
+        limits: bindings.limits,
+        ...(typeof options.authorization.verifyProfessionalPublication === 'function' &&
+          typeof bindings.resolveProfessionalPublication === 'function' ? { resolveProfessionalPublication: bindings.resolveProfessionalPublication } : {}),
         queueAuthoringTurn(input, context, admissionSignal) {
           return new Promise((resolve, reject) => {
             host.advanceTurn(authorInput(input, policy.maxBytes), authorInput(context, policy.maxBytes), undefined,
@@ -841,13 +1032,24 @@ export async function createWorkflowAuthorHost(supplied) {
           const { verifiedCollectionPlan } = await import('./collections.mjs');
           const verified = verifiedCollectionPlan(plan);
           await authorize('collection-plan', plan.destination.id, context ?? requestContext, signal, { plan: verified.plan, planHash: verified.planHash, approvalRef });
+          assertAdmission('collection-plan', signal);
           collectionChange = { planHash: verified.planHash, approvalRef };
           try { return store.applyCollectionPlan(plan, approvalRef); } finally { collectionChange = null; }
         } };
     },
-    async close({ mode = 'drain', timeoutMs = 5000 } = {}) {
+    async close({ mode = 'drain', timeoutMs = 5000, waitFor } = {}) {
       if (closed) return { closed: true, outstanding: 0 };
       if (!['drain', 'cancel'].includes(mode)) throw new TypeError('Choose drain or cancel');
+      const deadline = performance.now() + positive(timeoutMs, 5000, 'close timeout');
+      if (waitFor !== undefined) {
+        if (typeof waitFor?.then !== 'function') throw new TypeError('Host close waitFor must be a promise');
+        if (!closeBarriers.has(waitFor)) {
+          const barrier = { status: 'pending' };
+          closeBarriers.set(waitFor, barrier);
+          Promise.resolve(waitFor).then(() => { barrier.status = 'fulfilled'; },
+            cause => { barrier.status = 'failed'; barrier.cause = cause; });
+        }
+      }
       closing = true;
       if (mode === 'cancel') for (const flight of flights.values()) {
         mutate(flight.draftId, undefined, (draft, state) => {
@@ -859,11 +1061,20 @@ export async function createWorkflowAuthorHost(supplied) {
         flight.controller.abort(authorError('author-cancelled', 'Author Host closing'));
       }
       if (mode === 'cancel') for (const job of publications.values()) job.controller.abort(authorError('author-cancelled', 'Author discovery closing'));
-      const deadline = Date.now() + positive(timeoutMs, 5000, 'close timeout');
-      while ((flights.size || publications.size) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-      if (flights.size || publications.size) return { closed: false, outstanding: flights.size + publications.size,
-        executions: [...flights.values()].map(({ draftId, turnId, attemptId, cleanupError }) => ({ draftId, turnId, attemptId, cleanupError })),
-        publications: [...publications.values()].map(({ draftId, publicationId }) => ({ draftId, publicationId })) };
+      const barriers = () => [...closeBarriers.values()].filter(item => item.status !== 'fulfilled');
+      const outstanding = () => flights.size + publications.size + barriers().length;
+      while (!closed && outstanding() && performance.now() < deadline) {
+        if (barriers().some(item => item.status === 'failed')) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(10, Math.max(1, deadline - performance.now()))));
+      }
+      if (closed) return { closed: true, outstanding: 0 };
+      if (outstanding()) {
+        const pending = barriers();
+        return { closed: false, outstanding: outstanding(),
+          executions: [...flights.values()].map(({ draftId, turnId, attemptId, cleanupError }) => ({ draftId, turnId, attemptId, cleanupError })),
+          publications: [...publications.values()].map(({ draftId, publicationId }) => ({ draftId, publicationId })),
+          ...(pending.length ? { hostDrains: pending.length, failedHostDrains: pending.filter(item => item.status === 'failed').length } : {}) };
+      }
       store.close(); closed = true;
       return { closed: true, outstanding: 0 };
     }

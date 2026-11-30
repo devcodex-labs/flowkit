@@ -1,8 +1,15 @@
 import type { AgentTaskV2, PreparedAgentTask, AgentExecutionResult, HostPreparationContext, TaskJsonObject, FlowkitOptions, Runtime, RunResult } from './index.js';
 import type { InteractiveFrameV1, InteractiveOperationController, InteractiveOptionsV1, InteractiveRuntimeV1, TrustedHostContextV1 } from './interactive.js';
-import type { AuthorCandidate, AuthorProfessionalSkill, HostExecutionContract } from './author-host.js';
+import type { AuthorCandidate, AuthorProfessionalCollection, AuthorProfessionalSkill, HostExecutionContract } from './author-host.js';
 export { createWorkflowAuthorHost } from './author-host.js';
 export type { AuthorHostOptions, WorkflowAuthorHost, AuthorRequestContext, AuthorDraftView, AuthorTurnInput, AuthorCandidate, AuthorBudgetPolicy, AuthorReviewRejection } from './author-host.js';
+/** Build the exact Professional candidate to review before a trusted Host publishes it. */
+export function prepareProfessionalSkill(collection: AuthorProfessionalCollection, input: { id: string; name: string;
+  version: string; description: string; body: string; resources?: Record<string, string> }): AuthorProfessionalSkill;
+export function planCollectionRootRefresh(snapshot: {
+  collection: AuthorProfessionalCollection & { description: string; rootSkill: string }; skills: readonly unknown[];
+}): { operation: 'refresh-root'; sourceId: string; expectedSnapshotHash: string;
+  destination: AuthorProfessionalCollection & { description: string; rootSkill: string } };
 
 export interface ApprovedWorkflowTarget { collectionId: string; skillId: string; candidateHash: string; skillDirectory: string; executionRef: string }
 export interface ApprovedWorkflowScope {

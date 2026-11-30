@@ -9,8 +9,11 @@ import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
-import { createFlowkitHttpHandler } from '../../src/mcp.mjs';
+import { createFlowkitHttpHandler, createFlowkitMcpServer } from '../../src/mcp.mjs';
 import { fixtureOptions } from './mcp-fixture.mjs';
+import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
+import { authorIdentity } from '../../src/author/host-target.mjs';
+import { planCollectionRename } from '../../src/author/collections.mjs';
 
 async function directory(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'flowkit-mcp-'));
@@ -24,7 +27,8 @@ async function directory(t) {
 
 async function assertClient(client, extended = false) {
   const tools = await client.listTools();
-  assert.equal(tools.tools.length, 8);
+  assert.equal(tools.tools.length, 7);
+  assert.ok(!tools.tools.some(tool => tool.name === 'flowkit_collection'));
   assert.ok(tools.tools.some(tool => tool.name === 'flowkit_start_workflow'));
   const result = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
     collectionId: 'test-collection', requestId: 'fixture-start', operation: 'create', goal: 'Create a review workflow'
@@ -34,11 +38,16 @@ async function assertClient(client, extended = false) {
   assert.equal(draft.status, 'draft');
   assert.equal(draft.choices.collectionName, 'fixture-flows');
   assert.equal(draft.questions[0].recommended, 'standard');
-  const denied = await client.callTool({ name: 'flowkit_collection', arguments: { collectionId: 'another-team' } });
-  assert.equal(denied.isError, true);
   const resources = await client.listResources();
-  assert.equal(resources.resources.length, 1);
-  const uri = resources.resources[0].uri;
+  assert.equal(resources.resources.length, 2);
+  const root = resources.resources.find(resource => resource.name === 'fixture-flows');
+  const main = await client.readResource({ uri: root.uri });
+  assert.match(main.contents[0].text, /flowkit_start_workflow/);
+  assert.doesNotMatch(main.contents[0].text, /flowkit-workflow-author/);
+  assert.equal(root.uri.split('/').at(-3), artifactDigest(main.contents[0].text).slice(7));
+  await assert.rejects(client.readResource({ uri: root.uri.replace('test-collection', 'another-team') }));
+  await assert.rejects(client.readResource({ uri: root.uri.replace(artifactDigest(main.contents[0].text).slice(7), '0'.repeat(64)) }));
+  const uri = resources.resources.find(resource => resource.name === 'fixture-review').uri;
   const read = await client.readResource({ uri });
   assert.match(read.contents[0].text, /Review test output/);
   await assert.rejects(client.readResource({ uri: uri.replace('test-project', 'unrelated-project') }));
@@ -48,14 +57,33 @@ async function assertClient(client, extended = false) {
     const skills = new SkillsClient(client);
     assert.equal(skills.supported, true);
     const catalog = await skills.list();
-    assert.equal(catalog.skills.length, 1);
-    assert.equal(catalog.skills[0].frontmatter.name, 'fixture-review');
-    const file = await skills.read(catalog.skills[0], 'references/check.md');
+    assert.equal(catalog.skills.length, 2);
+    const mainEntry = catalog.skills.find(skill => skill.frontmatter.name === 'fixture-flows');
+    const mainBody = await skills.read(mainEntry, 'SKILL.md');
+    assert.equal(mainBody.verified, true);
+    assert.equal(mainBody.text, main.contents[0].text);
+    const professional = catalog.skills.find(skill => skill.frontmatter.name === 'fixture-review');
+    const file = await skills.read(professional, 'references/check.md');
     assert.equal(file.verified, true);
     assert.equal(file.text, 'Inspect the terminal.');
   }
   return draft;
 }
+
+test('MCP limit configuration rejects misspelled fields and null without silently choosing defaults', async () => {
+  const options = { namespace: 'test-project', collectionIds: ['test-collection'], authorize: () => true };
+  for (const limits of [null, [], 'invalid', { pageSze: 1 }, { maxMetadataEntry: 1 }]) {
+    assert.throws(() => createFlowkitMcpServer({ ...options, limits }), /MCP limit field/);
+  }
+  for (const limits of [{ pageSize: null }, { maxResourceBytes: null }, { maxResponseBytes: null },
+    { maxMetadataEntries: null }, { pageSize: 0 }, { maxMetadataEntries: 1.5 }]) {
+    assert.throws(() => createFlowkitMcpServer({ ...options, limits }), /positive integers/);
+  }
+  assert.throws(() => createFlowkitMcpServer({ ...options, limits: { maxResponseBytes: 1 } }), /fit an error code/);
+  const server = createFlowkitMcpServer({ ...options, limits: { pageSize: 1, maxResourceBytes: 1024,
+    maxResponseBytes: 1024, maxMetadataEntries: undefined } });
+  await server.close();
+});
 
 test('real MCP stdio client reaches the same Author and scoped approved Skill resources', async t => {
   const { dir, close } = await directory(t);
@@ -69,6 +97,14 @@ test('real MCP stdio client reaches the same Author and scoped approved Skill re
   const prepared = await client.callTool({ name: 'flowkit_prepare_workflow', arguments: { collectionId: 'test-collection', inputRef: 'fixture-input-' + draft.id } });
   assert.equal(prepared.isError, undefined, JSON.stringify(prepared));
   assert.equal(JSON.parse(prepared.content[0].text).status, 'candidate-ready');
+  const startTool = (await client.listTools()).tools.find(item => item.name === 'flowkit_start_workflow');
+  assert.ok(Object.hasOwn(startTool.inputSchema.properties, 'includeSource'));
+  const withSource = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
+    collectionId: 'test-collection', requestId: 'fixture-start-with-source', operation: 'create',
+    goal: 'Create a review workflow retaining the source', includeSource: true
+  } });
+  assert.equal(withSource.isError, undefined, JSON.stringify(withSource));
+  assert.equal(JSON.parse(withSource.content[0].text).choices.includeSource, true);
 });
 
 test('stdio reports a write awaiting reconciliation and does not duplicate it after reopening', async t => {
@@ -190,7 +226,7 @@ test('HTTP cancellation prevents unadmitted Author work and leaves admitted work
   };
   const materialEntered = Promise.withResolvers(), releaseMaterial = Promise.withResolvers();
   let holdMaterial = true, longMaterial = false;
-  fixture.options.workflowUi = { defaultCollectionId: 'test-collection', present: draft => draft,
+  fixture.options.workflowUi = { present: draft => draft,
     async authoringMaterials({ input }, _context, signal) {
       if (holdMaterial) {
         materialEntered.resolve(signal);
@@ -286,7 +322,7 @@ test('HTTP disconnect reaches an in-flight standalone Capability Graph lookup', 
   const fixture = await fixtureOptions(path.join(dir, 'graph-wait.sqlite'));
   close.push(fixture.close);
   const entered = Promise.withResolvers(), release = Promise.withResolvers(), stopped = Promise.withResolvers();
-  fixture.options.workflowUi = { defaultCollectionId: 'test-collection', async matchCapability(_input, _context, signal) {
+  fixture.options.workflowUi = { async matchCapability(_input, _context, signal) {
     entered.resolve(signal);
     await release.promise;
     stopped.resolve(signal.aborted);
@@ -398,7 +434,8 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.equal(executed.isError,undefined);
   assert.equal(JSON.parse(executed.content[0].text).terminal,'done');
   const allResources = await client.listResources();
-  assert.equal(allResources.resources.length, 2);
+  assert.equal(allResources.resources.length, 3);
+  assert.ok(allResources.resources.some(resource => resource.uri.includes(candidate.hash.slice(7))));
   const collectionAuthorization=fixture.options.authorize;
   let checks=0;
   fixture.options.authorize=async()=>{if(++checks===2)fixture.revoke();return true;};
@@ -407,8 +444,8 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.ok(!receiptDenied.content[0].text.includes(candidate.hash));
   fixture.options.authorize=collectionAuthorization;
   fixture.revoke();
-  const denied = await client.callTool({ name: 'flowkit_collection', arguments: { collectionId: 'test-collection' } });
-  assert.equal(denied.isError, true);
+  await assert.rejects(client.listResources());
+  for (const { uri } of allResources.resources) await assert.rejects(client.readResource({ uri }));
 });
 
 test('I3 S26/S27/S46/S68/S87/S108/S109: distinct HTTP subjects use one durable service and never inherit previous request authority', async t => {
@@ -424,6 +461,10 @@ test('I3 S26/S27/S46/S68/S87/S108/S109: distinct HTTP subjects use one durable s
     const client = new Client({ name: identity, version: '1' }); clients.push(client); close.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: identity } } }));
   }
+  const authorizedResources = (await clients[0].listResources()).resources;
+  assert.equal(authorizedResources.length, 2);
+  await assert.rejects(clients[1].listResources());
+  for (const { uri } of authorizedResources) await assert.rejects(clients[1].readResource({ uri }));
   const started = await clients[0].callTool({ name: 'flowkit_start_workflow', arguments: { collectionId: 'test-collection', requestId: 'subject', operation: 'create', goal: 'Inspect' } });
   const draft = JSON.parse(started.content[0].text);
   const prepared = await clients[0].callTool({ name: 'flowkit_prepare_workflow', arguments: { collectionId: 'test-collection', inputRef: 'fixture-input-' + draft.id } });
@@ -461,4 +502,140 @@ test('I3 S106: disconnecting HTTP stops the request waiter while the shared inde
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+});
+
+
+// The two collections are registered and published in one real SQLite service,
+// not merely two draft labels. The model port remains a controlled fixture.
+test('one HTTP MCP service selects authorized collections and isolates same-name published Skills', async t => {
+  const { dir, close } = await directory(t);
+  const file = path.join(dir, 'multi-collection.sqlite');
+  const first = 'test-collection', second = 'other-collection';
+  const fixture = await fixtureOptions(file, first, 'test-project', [{ id: second, name: 'other-flows' }]);
+  close.push(fixture.close);
+  const scopes = { A: [first], B: [second], Both: [first, second], Ambiguous: [first, second],
+    RevokedDefault: [second], Ui: [first, second] };
+  let exports = 0, matched;
+  const handler = createFlowkitHttpHandler(req => {
+    const key = req.headers.authorization;
+    if (!Object.hasOwn(scopes, key)) return null;
+    const context = { ...fixture.requestContext, sessionId: key, authorizedCollections: scopes[key] };
+    const options = fixture.optionsFor(context);
+    if (['Both', 'RevokedDefault', 'Ui'].includes(key)) options.defaultCollectionId = first;
+    if (key === 'Ui') options.workflowUi = {
+      present: draft => draft, review: result => result,
+      async export(input) { exports++; return { collectionId: input.collectionId }; },
+      async add() { throw new Error('Not used'); },
+      async matchCapability(input) { matched = input; return input; }
+    };
+    return options;
+  });
+  const http = createServer(handler);
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  close.push(() => new Promise(resolve => http.close(resolve)));
+  const url = new URL('http://127.0.0.1:' + http.address().port + '/mcp');
+  const clients = {};
+  for (const key of Object.keys(scopes)) {
+    const client = clients[key] = new Client({ name: key, version: '1' });
+    close.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: key } } }));
+  }
+  async function call(client, name, args) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  async function denied(client, name, args) {
+    await client.callTool({ name, arguments: args }).then(result => assert.equal(result.isError, true),
+      error => assert.ok(error instanceof Error));
+  }
+  const a = clients.A, b = clients.B, both = clients.Both;
+  const ar = (await a.listResources()).resources, br = (await b.listResources()).resources;
+  assert.equal(ar.length, 2); assert.equal(br.length, 2);
+  const professional = resources => resources.find(item => item.name === 'fixture-review').uri;
+  assert.match((await a.readResource({ uri: professional(ar) })).contents[0].text, /Review test output/);
+  assert.match((await b.readResource({ uri: professional(br) })).contents[0].text, /Review other collection output/);
+  await assert.rejects(a.readResource({ uri: professional(br) }));
+  await assert.rejects(b.readResource({ uri: professional(ar) }));
+  assert.equal((await both.listResources()).resources.length, 4);
+
+  const start = { requestId: 'same-request', operation: 'create', goal: 'Inspect', executionMode: 'standard' };
+  const draftA = await call(a, 'flowkit_start_workflow', start);
+  const draftB = await call(b, 'flowkit_start_workflow', start);
+  assert.equal(draftA.collectionId, first); assert.equal(draftB.collectionId, second);
+  assert.notEqual(draftA.id, draftB.id);
+  assert.equal((await call(both, 'flowkit_start_workflow', start)).id, draftA.id);
+  assert.equal((await call(both, 'flowkit_start_workflow', { ...start, collectionId: second })).id, draftB.id);
+  await denied(clients.Ambiguous, 'flowkit_start_workflow', start);
+  await denied(clients.RevokedDefault, 'flowkit_start_workflow', start);
+  assert.equal((await call(clients.RevokedDefault, 'flowkit_start_workflow', { ...start, collectionId: second })).id, draftB.id);
+  await denied(a, 'flowkit_start_workflow', { ...start, collectionId: second });
+  await denied(both, 'flowkit_prepare_workflow', { collectionId: first, inputRef: 'fixture-input-' + draftB.id });
+
+  const readyA = await call(a, 'flowkit_prepare_workflow', { inputRef: 'fixture-input-' + draftA.id });
+  const readyB = await call(b, 'flowkit_prepare_workflow', { inputRef: 'fixture-input-' + draftB.id });
+  const published = [];
+  for (const [client, ready, collectionId, approvalRef] of [
+    [a, readyA, first, 'approved-a'], [b, readyB, second, 'approved-b']
+  ]) {
+    assert.equal(ready.status, 'candidate-ready');
+    assert.equal(ready.candidate.manifest.collectionId, collectionId);
+    assert.equal(ready.candidate.manifest.name, 'test-workflow');
+    const identity = { draftId: ready.id, candidateHash: ready.candidate.hash, previousHash: null };
+    const reviewed = await call(client, 'flowkit_review_candidate', identity);
+    fixture.approve(approvalRef, ready.candidate.hash);
+    const receipt = await call(client, 'flowkit_publish_candidate', { ...identity, expectedStateVersion: ready.stateVersion,
+      publicationId: 'same-publication', reviewRef: reviewed.receipt.reviewRef, approvalRef });
+    assert.equal(receipt.status, 'saved');
+    assert.equal(receipt.candidateHash, ready.candidate.hash);
+    const replay = await call(client, 'flowkit_review_candidate', { ...identity, publicationId: 'same-publication' });
+    assert.equal(replay.candidateHash, ready.candidate.hash);
+    const executed = await call(client, 'flowkit_run_workflow', { skillId: ready.target.skillId,
+      candidateHash: ready.candidate.hash, executionRef: 'fixture-execution' });
+    assert.equal(executed.terminal, 'done');
+    published.push(identity);
+  }
+  assert.notEqual(readyA.candidate.hash, readyB.candidate.hash);
+  assert.equal(fixture.options.store.readVersion(first, readyB.target.skillId, readyB.candidate.hash), null);
+  assert.equal(fixture.options.store.readVersion(second, readyA.target.skillId, readyA.candidate.hash), null);
+  assert.equal((await a.listResources()).resources.length, 3);
+  assert.equal((await b.listResources()).resources.length, 3);
+  assert.equal((await both.listResources()).resources.length, 6);
+  await denied(a, 'flowkit_review_candidate', { ...published[1], collectionId: second, publicationId: 'same-publication' });
+  await denied(both, 'flowkit_review_candidate', { ...published[1], collectionId: first, publicationId: 'same-publication' });
+  await denied(clients.Ui, 'flowkit_export_workflow', { collectionId: first, draftId: readyB.id, candidateHash: readyB.candidate.hash });
+  assert.equal(exports, 0);
+  assert.equal((await call(clients.Ui, 'flowkit_export_workflow', { collectionId: second, draftId: readyB.id,
+    candidateHash: readyB.candidate.hash })).collectionId, second);
+  assert.equal(exports, 1);
+  await call(clients.Ui, 'flowkit_match_capability', { collectionId: second, goal: 'Inspect' });
+  assert.deepEqual(matched, { collectionId: second, goal: 'Inspect' });
+
+  // The former MCP adapter supplied collectionName as a derived choice.
+  // Persist that exact old request before renaming the real collection.
+  const oldStart = { ...start, requestId: 'old-name-request' };
+  const oldDraft = await fixture.authorHost.start({ collectionId: first, requestId: oldStart.requestId,
+    operation: oldStart.operation, goal: oldStart.goal,
+    choices: { collectionName: 'fixture-flows', executionMode: oldStart.executionMode } }, fixture.requestContext);
+  const snapshot = fixture.options.store.readCollectionMetadata(first, { limit: 10001 });
+  const rename = planCollectionRename({ id: first, name: 'renamed-flows' },
+    [snapshot.collection, fixture.options.store.readCollectionMetadata(second, { limit: 1 }).collection], {
+      directoryOwner: () => null,
+      previewMigration: () => ({ expectedSnapshotHash: authorIdentity(snapshot), hostMapping: null,
+        workflowReferences: [], mcpResources: [] })
+    });
+  await fixture.authorHost.createMcpOptions(fixture.requestContext).applyCollectionPlan(rename, 'reviewed-rename', fixture.requestContext);
+  const replay = await call(a, 'flowkit_start_workflow', start);
+  assert.equal(replay.id, draftA.id);
+  assert.equal(replay.status, 'saved');
+  assert.equal(replay.candidate.hash, readyA.candidate.hash);
+  assert.equal((await call(a, 'flowkit_start_workflow', oldStart)).id, oldDraft.id);
+  await denied(a, 'flowkit_start_workflow', { ...oldStart, goal: 'Changed goal' });
+  const afterRename = await call(a, 'flowkit_start_workflow', { ...start, requestId: 'after-rename' });
+  assert.equal(afterRename.collectionId, first);
+  assert.equal(afterRename.choices.collectionName, 'renamed-flows');
+  assert.equal(fixture.options.store.readVersion(first, readyA.target.skillId, readyA.candidate.hash).hash, readyA.candidate.hash);
+  assert.equal(fixture.options.store.readCollectionMetadata(second, { limit: 1 }).collection.name, 'other-flows');
+  assert.ok((await a.listResources()).resources.some(item => item.name === 'renamed-flows'));
 });

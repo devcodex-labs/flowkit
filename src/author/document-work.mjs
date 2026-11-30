@@ -200,8 +200,13 @@ export function authorDocumentWork({ context, request, runModel, readStep, saveS
     },
     async plan(input, instruction, catalog) {
       const { authorizedRequest, effectiveIntent, planDiagnostics, baselineEvidence } = input;
+      // These are the documents already selected and read under the current
+      // Host grant. Including the bytes and pins also keys each stage receipt.
+      const graphDocuments = input.catalogSnapshot?.documents;
+      const graphEvidence = graphDocuments?.length ? { graphDocuments } : {};
       const { value: outline } = await stage('outline', 'plan', outlineInstructions, {
         authorizedRequest, effectiveIntent, planDiagnostics: planDiagnostics ?? [], baselineEvidence: baselineEvidence ?? null,
+        ...graphEvidence,
         ...(catalog?.length ? { hostExecutionContracts: catalog } : {})
       }, value =>
         Array.isArray(value?.nodes) && value.nodes.length > 0 && value.nodes.length <= 500 &&
@@ -221,6 +226,7 @@ export function authorDocumentWork({ context, request, runModel, readStep, saveS
         const ids = new Set(batch.map(item => item.id));
         const { value } = await stage('coverage', batch[0].id, coverageInstructions, {
           authorizedRequest, requirements: batch, outline: outline.nodes, contract: outline.contract ?? null,
+          ...graphEvidence,
           ...(catalog?.length ? { hostExecutionContracts: catalog } : {})
         }, value => Array.isArray(value?.coverage) && value.coverage.length === ids.size &&
           new Set(value.coverage.map(row => row?.intentId)).size === ids.size && value.coverage.every(row =>
@@ -235,6 +241,7 @@ export function authorDocumentWork({ context, request, runModel, readStep, saveS
         const ids = new Set(selected.map(node => node.id));
         const { value } = await stage('fragment', selected[0].id, fragmentInstructions, {
           authorizedRequest, guide: input.catalogSnapshot?.generalDocumentation ?? null, instruction,
+          ...graphEvidence,
           entryNodeId: outline.entryNodeId, contract: outline.contract ?? null,
           ...(catalog?.length ? { hostExecutionContracts: catalog } : {}),
           outline: outline.nodes, selected

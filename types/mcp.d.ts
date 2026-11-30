@@ -1,8 +1,11 @@
-import type { AuthorDraftView, AuthorProfessionalSkill, AuthorRequestContext, AuthorTurnInput, WorkflowAuthorHost } from './author-host.js';
+import type { AuthorDraftView, AuthorProfessionalPublicationInput, AuthorProfessionalRetirementInput, AuthorProfessionalSkill, AuthorRequestContext, AuthorTurnInput, WorkflowAuthorHost } from './author-host.js';
 /** A Host-owned approved artifact store. */
+interface CollectionEntry { id: string; name: string; rootSkill: string }
 interface Store {
-  readCollectionMetadata?(collectionId:string,options?:{limit:number}):{collection:{name:string};skills:Array<Omit<Candidate,'files'>>}|null;
-  readCollection(collectionId: string): { collection: { name: string }; skills: Candidate[] } | null;
+  readCollectionMetadata?(collectionId:string,options?:{limit:number}):{collection:CollectionEntry;skills:Array<Omit<Candidate,'files'>>}|null;
+  readCollection(collectionId: string): { collection: CollectionEntry; skills: Candidate[] } | null;
+  /** Read a superseded approved root by its exact body hash and name. Listing still uses the current root. */
+  readCollectionRootVersion?(collectionId: string, rootHash: string, name: string): CollectionEntry | null;
   readVersion(collectionId: string, skillId: string, hash: string): Candidate | null;
   readProfessionalVersion?(collectionId: string, skillId: string, version: string): AuthorProfessionalSkill | null;
   applyCollectionPlan(plan: { destination: { id: string } }, approvalRef: string): unknown;
@@ -19,6 +22,8 @@ export type FlowkitMaterialSource = (FlowkitAuthoringMaterial & { kind: 'text' }
 export interface FlowkitMcpOptions {
   namespace: string;
   collectionIds: string[];
+  /** Trusted Host selection. Omission permits an implicit choice only for a sole authorized collection. */
+  defaultCollectionId?: string;
   store?: Store;
   authorHost?: WorkflowAuthorHost;
   requestContext?: AuthorRequestContext;
@@ -27,15 +32,20 @@ export interface FlowkitMcpOptions {
   resolveCollectionPlan?(scope: { namespace: string; collectionId: string; planRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }):
     Promise<{ destination: { id: string } }>;
   applyCollectionPlan?(plan: { destination: { id: string } }, approvalRef: string, context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
+  /** Resolve an opaque Host-issued reference to an exact reviewed Professional publication. */
+  resolveProfessionalPublication?(scope: { operation: 'publish' | 'retire'; namespace: string; collectionId: string; publicationRef: string;
+    requestContext: AuthorRequestContext; signal: AbortSignal }): AuthorProfessionalPublicationInput | AuthorProfessionalRetirementInput | null |
+    Promise<AuthorProfessionalPublicationInput | AuthorProfessionalRetirementInput | null>;
   runWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<unknown>;
+  /** Authorize the current subject and continue the persisted Run on its original approved Program and Host policy. */
+  resumeWorkflow?(scope: { namespace: string; collectionId: string; skillId: string; candidateHash: string; runId: string;
+    executionRef: string; requestContext: AuthorRequestContext; signal: AbortSignal }): Promise<{ runId: string }>;
   queueAuthoringTurn?(input: AuthorTurnInput, context: AuthorRequestContext, admissionSignal?: AbortSignal): Promise<AuthorDraftView>;
-  nativeSkillDiscovery?: boolean;
   workflowUi?: {
-    defaultCollectionId: string;
     present(draft: AuthorDraftView, context?: AuthorRequestContext): unknown;
     recover?(input: { draftId: string; expectedStateVersion: number }, context: AuthorRequestContext, signal?: AbortSignal): Promise<AuthorDraftView>;
     review(result: Awaited<ReturnType<WorkflowAuthorHost['reviewCandidate']>>): unknown;
-    matchCapability?(input: { goal: string }, context: AuthorRequestContext, signal: AbortSignal): Promise<unknown>;
+    matchCapability?(input: { collectionId: string; goal: string }, context: AuthorRequestContext, signal: AbortSignal): Promise<unknown>;
     authoringMaterials?(scope: { input: AuthorTurnInput; sources?: FlowkitMaterialSource[]; draft: AuthorDraftView },
       context: AuthorRequestContext, signal: AbortSignal): Promise<AuthorTurnInput>;
     design?(input: { collectionId: string; requestId: string; title: string; resumeToken?: string } &
@@ -47,9 +57,10 @@ export interface FlowkitMcpOptions {
     export(input: { collectionId: string; draftId: string; candidateHash: string } &
       ({ layoutRevision?: string; exportReceipt?: never } | { layoutRevision?: never; exportReceipt: string }),
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
-    add(input: { collectionId: string; requestId: string; sourceRef: string; candidateHash?: string; approvalRef?: string; destination?: 'flowkit' | 'codex' },
+    add(input: { collectionId: string; requestId: string; sourceRef: string; candidateHash?: string },
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
   };
+  /** Omitted fields use defaults; unknown fields, null and nonpositive limits are rejected. */
   limits?: { pageSize?: number; maxResourceBytes?: number; maxResponseBytes?: number;maxMetadataEntries?:number };
 }
 export interface FlowkitMcpServer {

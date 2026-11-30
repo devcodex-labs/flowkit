@@ -71,51 +71,116 @@ export async function resolveTrustedProfessionalPin(store, pin, { collectionId, 
   return { logicalId: skillId, resolvedVersion: version, digest, source: pin.source, files: { ...candidate.files } };
 }
 
-/** Search the authorized collection’s second layer. Read a body only after its metadata matched. */
-export async function planProfessionalSkills(collection, node, host, { maxPages, maxBodies }) {
-  if (node.professionalNeeds.length === 0) return { reuse: [], unmatched: [], conflicts: [] };
-  if (!Number.isSafeInteger(maxPages) || maxPages < 1 || !Number.isSafeInteger(maxBodies) || maxBodies < 1) {
-    throw new TypeError('Discovery requires Host-supplied page and body budgets');
-  }
-  const reuse = new Map();
-  const matches = new Map(node.professionalNeeds.map(need => [need.id, []]));
-  if (matches.size !== node.professionalNeeds.length) throw new TypeError('Professional needs must have unique IDs');
-  const seenCursors = new Set();
-  let cursor = null;
-  let bodies = 0;
-  for (let page = 0; page < maxPages; page++) {
-    const result = await host.listProfessionalMetadata({ collectionId: collection.id, cursor });
-    for (const item of result.items) {
-      if (item.collectionId !== collection.id || item.kind !== 'professional' || resourceFolders.has(item.name)) continue;
-      const scope = collectionSkill(collection, item);
-      if (item.path !== `${scope.directory}/SKILL.md` || !isSemVer(item.version) ||
-        typeof item.digest !== 'string' || item.digest.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(item.digest)) continue;
-      const relevant = node.professionalNeeds.filter(need => host.matchesMetadata(need, item) === true);
-      if (!relevant.length) continue;
-      if (bodies === maxBodies) throw new Error('Professional Skill discovery exhausted its body budget');
-      bodies++;
-      const body = await host.readProfessionalSkill({ ...scope, version: item.version, digest: item.digest });
-      for (const need of relevant) {
-        if (await host.confirmApplicability(need, body, item) === true) matches.get(need.id).push(item);
-      }
-    }
-    cursor = result.nextCursor;
-    if (cursor === null) {
-      const unmatched = [];
-      const conflicts = [];
-      for (const need of node.professionalNeeds) {
-        const items = matches.get(need.id);
-        if (items.length === 0) unmatched.push(need);
-        else if (items.length > 1) conflicts.push({ need, candidates: items.map(({ id, name, version }) => ({ id, name, version })) });
-        else {
-          const { id, version, digest } = items[0];
-          reuse.set(id, { nodeId: node.id, id, version, digest });
+/** Parse only an explicit exact source/ID/version/content pin, not a display name. */
+export function professionalSelection(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const pin = JSON.parse(value);
+    return Array.isArray(pin) && pin.length === 4 && pin.every(part => typeof part === 'string' && part.length > 0) &&
+      /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,159}$/.test(pin[0]) && !/\s/.test(pin[1]) &&
+      isSemVer(pin[2]) && /^sha256:[a-f0-9]{64}$/.test(pin[3]) ? pin : null;
+  } catch { return null; }
+}
+
+export const professionalMatchKey = ({ source, candidate: { manifest } }) =>
+  JSON.stringify([source, manifest.skillId, manifest.version, manifest.digest]);
+
+const normalizePurpose = value => typeof value === 'string'
+  ? value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() : '';
+
+export function matchesProfessionalMetadata(need, entry) {
+  return entry.id === need.id || entry.name === need.id ||
+    normalizePurpose(entry.description) === normalizePurpose(need.description);
+}
+
+/** Match already authorized metadata. Read only selected bodies; the caller's guarded
+ * ports own the real request/byte/time budget. Positive matches do not prove absence
+ * or uniqueness throughout the inventory. No pagination, directory scan or cache. */
+export async function matchProfessionalCandidates(need, entries, { selection, selectCandidates, verifyApplicability,
+  readCandidate, signal, inventoryComplete = true, occupied = false, unresolvedCandidates = false }) {
+  const indexed = new Map(entries.map(entry => [JSON.stringify([entry.source, entry.id]), entry]));
+  const matches = [], checked = new Set();
+  let uncertain = indexed.size !== entries.length;
+  const result = () => ({
+    complete: inventoryComplete && !uncertain && !unresolvedCandidates && checked.size === entries.length,
+    ...(uncertain || unresolvedCandidates ? { unresolvedCandidates: true } : {}),
+    occupied, matches
+  });
+  if (uncertain) return result();
+  const pin = selection === undefined ? null : professionalSelection(selection);
+  if (selection !== undefined && !pin) return { ...result(), complete: false };
+  async function inspect(keys) {
+    for (const key of keys) {
+      if (checked.has(key)) continue;
+      signal?.throwIfAborted();
+      checked.add(key);
+      const entry = indexed.get(key);
+      try {
+        const candidate = await readCandidate(entry);
+        if (!candidate || candidate.manifest.skillId !== entry.id || candidate.manifest.name !== entry.name) {
+          uncertain = true; continue;
         }
+        checkProfessionalSkill(candidate);
+        const match = { candidate, source: entry.source, approved: true };
+        if (pin && professionalMatchKey(match) !== JSON.stringify(pin)) { uncertain = true; continue; }
+        const applicable = await verifyApplicability(need, candidate, entry);
+        signal?.throwIfAborted();
+        if (applicable === true) matches.push(match);
+        else if (applicable !== false) uncertain = true;
+      } catch (error) {
+        if (signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+        uncertain = true;
+        if (error?.code === 'FKA_BUDGET_EXHAUSTED' || error?.code === 'FKA_DEADLINE') return;
       }
-      return { reuse: [...reuse.values()], unmatched, conflicts };
     }
-    if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) throw new Error('Invalid Professional Skill discovery cursor');
-    seenCursors.add(cursor);
   }
-  throw new Error('Professional Skill discovery exhausted its page budget');
+  if (pin) {
+    const key = JSON.stringify(pin.slice(0, 2));
+    if (indexed.has(key)) await inspect([key]);
+    return { ...result(), complete: false }; // A targeted read is not an absence proof.
+  }
+  const exact = [...indexed].filter(([, entry]) => matchesProfessionalMetadata(need, entry)).map(([key]) => key);
+  await inspect(exact);
+  if (uncertain) return result();
+  const remaining = [...indexed].filter(([key]) => !checked.has(key));
+  if (!remaining.length) return result();
+  // A positive exact match usually finishes the search. If the catalog named
+  // unreadable alternatives, let the existing selector assess their purpose.
+  const hasMatch = matches.length > 0;
+  if (hasMatch && (!selectCandidates || !remaining.some(([, entry]) => entry.unavailable))) return result();
+  let selected;
+  try {
+    const [firstKey, firstEntry] = remaining[0];
+    selected = remaining.length === 1 && !firstEntry.unavailable ? [firstKey] : await selectCandidates?.(need,
+      remaining.map(([key, { id, name, description, source }]) => ({ key, id, name, description, source })));
+  } catch (error) {
+    if (signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+    uncertain = hasMatch;
+    return { ...result(), complete: false };
+  }
+  signal?.throwIfAborted();
+  if (!Array.isArray(selected) || selected.some(key => !indexed.has(key))) {
+    uncertain = hasMatch;
+    return { ...result(), complete: false };
+  }
+  await inspect([...new Set(selected)]);
+  return result();
+}
+
+/** Only independent authorized results contribute matches. Absence requires every
+ * relevant source to finish; an explicitly denied source contributes no candidates. */
+export function mergeProfessionalSearchResults(results) {
+  const valid = results.filter(result => result && result.denied !== true && Array.isArray(result.matches));
+  const matches = new Map(), conflicts = new Set();
+  for (const result of valid) for (const match of result.matches) {
+    const key = professionalMatchKey(match);
+    if (matches.has(key) && matches.get(key).candidate.hash !== match.candidate.hash) conflicts.add(key);
+    else matches.set(key, match);
+  }
+  for (const key of conflicts) matches.delete(key);
+  const unresolvedCandidates = conflicts.size > 0 || valid.some(result => result.unresolvedCandidates === true);
+  return { complete: results.length > 0 && valid.length === results.length && !unresolvedCandidates && valid.every(result => result.complete === true),
+    ...(unresolvedCandidates ? { unresolvedCandidates: true } : {}),
+    occupied: results.some(result => result?.occupied === true),
+    denied: results.length > 0 && results.every(result => result?.denied === true), matches: [...matches.values()] };
 }
