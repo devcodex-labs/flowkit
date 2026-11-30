@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,7 +14,7 @@ import { buildCodexMarketplace } from '../../scripts/build-codex-plugin.mjs';
 import { exportTrust, newExportKey, publicDelivery, readPortableExport } from '../../scripts/local-mcp-artifacts.mjs';
 import { createLocalCodexSkills } from '../../scripts/local-codex-skills.mjs';
 import { localOperationKey, selectLocalJournalKey, runModelInSlot, startLocalMcp } from '../../scripts/run-local-mcp.mjs';
-import { localModel } from '../../scripts/local-mcp-model.mjs';
+import { localModel, localModelResponseBytes } from '../../scripts/local-mcp-model.mjs';
 import { defaultLayout, readWorkflowPageData } from '../../scripts/workflow-viewer.mjs';
 import { generateLayout } from '../../scripts/workflow-viewer/auto-layout.mjs';
 import { runArtifact } from '../../src/runtime/run.mjs';
@@ -427,7 +428,7 @@ test('the local model deadline covers the formal Intent response body', async ()
 
 test('direct local model response-body timeouts are attributed to the model, including through Graph', async () => {
   const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
-  const graph = await createLocalCapabilityGraph(1000);
+  const graph = await createLocalCapabilityGraph(1000, 15);
   const keepAlive = setTimeout(() => {}, 200);
   try {
     const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', timeoutMs: 15,
@@ -447,6 +448,80 @@ test('direct local model response-body timeouts are attributed to the model, inc
     clearTimeout(keepAlive);
     await graph.registry.close();
   }
+});
+
+test('local Responses HTTP transport releases rejected, cancelled and oversized bodies without replaying POST', { timeout: 10000 }, async t => {
+  const nativeFetch = globalThis.fetch;
+  let scenario, entered, closed, posts;
+  const reset = name => {
+    scenario = name;
+    entered = Promise.withResolvers();
+    closed = Promise.withResolvers();
+    posts = 0;
+  };
+  const wire = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    wire.push({ method: req.method, bytes: Buffer.concat(chunks).length, length: Number(req.headers['content-length']) });
+    posts++;
+    res.once('close', closed.resolve);
+    res.setHeader('content-type', 'application/json');
+    if (scenario === '421' && posts === 1) return res.writeHead(421).end();
+    if (scenario === '503' || scenario === 'raw-503') {
+      res.writeHead(503);
+      res.write('{"error":');
+    } else if (scenario === 'oversize') {
+      res.write(Buffer.alloc(localModelResponseBytes + 1, 32));
+    } else if (scenario === 'cancel') {
+      res.write('{"status":');
+    } else {
+      const content = scenario === 'refusal' ? [{ type: 'refusal' }] : [{ type: 'output_text', text: '{}' }];
+      return res.end(JSON.stringify({ status: 'completed', id: 'fixture', output: [{ type: 'message', content }] }));
+    }
+    entered.resolve();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  t.mock.method(globalThis, 'fetch', (_url, init) =>
+    nativeFetch('http://127.0.0.1:' + server.address().port + '/responses', init));
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic' });
+  const input = { title: 'Fixture', materials: [], section: {} };
+  const parent = new AbortController();
+
+  reset('421');
+  await assert.rejects(model.planDesign({ ...input, signal: parent.signal }), /HTTP 421/);
+  await closed.promise;
+  assert.equal(posts, 1);
+  for (const [name, expected] of [['503', /HTTP 503/], ['oversize', { code: 'FKA_DESIGN_RESPONSE_LIMIT' }],
+    ['refusal', { code: 'FKA_DESIGN_RESPONSE_REFUSED' }]]) {
+    reset(name);
+    await assert.rejects(model.planDesign({ ...input, signal: parent.signal }), expected);
+    await closed.promise;
+    assert.equal(parent.signal.aborted, false);
+    assert.equal(posts, 1);
+  }
+  reset('raw-503');
+  const raw = await model.execution.request({ input: [{ role: 'user', content: 'Inspect' }] }, { signal: parent.signal });
+  assert.equal(raw.status, 503);
+  assert.equal((await raw.body.getReader().read()).done, true);
+  await closed.promise;
+  assert.equal(posts, 1);
+
+  reset('cancel');
+  const cancelled = model.planDesign({ ...input, signal: parent.signal });
+  const reason = new Error('Fixture parent cancelled');
+  const rejection = assert.rejects(cancelled, error => error === reason);
+  await entered.promise;
+  parent.abort(reason);
+  await rejection;
+  await closed.promise;
+  assert.equal(posts, 1);
+  assert.ok(wire.every(({ method, bytes, length }) => method === 'POST' && bytes === length));
 });
 
 test('the independent Author receives exact Host-resolved native Skill text as review evidence', async () => {

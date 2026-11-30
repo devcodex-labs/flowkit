@@ -19,7 +19,7 @@ import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
 import { canExportPortable, commitDelivery, deliveryMatches, deliveryNames, escapeHtml, exportTrust, newExportKey, publicDelivery,
   readPortableExport } from './local-mcp-artifacts.mjs';
-import { localModel } from './local-mcp-model.mjs';
+import { localModel, localModelResponseBytes } from './local-mcp-model.mjs';
 import { createLocalCodexSkills } from './local-codex-skills.mjs';
 import { createLocalCapabilityGraph } from './local-capability-graph.mjs';
 import { defaultLayout, viewerHash, workflowPage, workflowRunArtifacts, workflowRunPage, workflowRunProgress, workflowTracePage } from './workflow-viewer.mjs';
@@ -1086,7 +1086,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       },
       budgetPolicy: { durationMs: config.authorTurnDurationMs, maxRequests: 8,
         // The internal compile port returns a candidate with Program, Mermaid and GraphSnapshot.
-        maxResponseBytes: 1024 * 1024 },
+        maxResponseBytes: localModelResponseBytes },
       documentBudgetPolicy: { maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
       execution: model.execution,
       resolveImportSource({ sourceRef }) {
