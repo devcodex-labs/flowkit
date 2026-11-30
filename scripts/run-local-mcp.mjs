@@ -940,7 +940,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       collection: ({ collectionId: scope, requestContext }) => granted(scope, requestContext)
         ? registeredCollection(scope) ?? null : null,
       async search(scope) {
-        const { id, description, collection, selection, signal, requestContext, reuseVerifiedLocalSearch } = scope;
+        const { id, description, node, collection, selection, signal, requestContext, reuseVerifiedLocalSearch } = scope;
         const pin = professionalSelection(selection);
         const collectionId = pin && localSourceId(pin[0]) || collection.id;
         if (!granted(collection.id, requestContext) || !granted(collectionId, requestContext)) return { denied: true };
@@ -966,7 +966,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             manifest.skillId === id || manifest.name === id) || !!binding.store.readLatestProfessionalVersion(collectionId, id);
           entries = snapshot.skills.filter(({ manifest }) => manifest.kind === 'professional').map(toEntry);
         }
-        const search = () => matchProfessionalCandidates({ id, description }, entries, { ...scope, inventoryComplete, occupied,
+        const search = () => matchProfessionalCandidates({ id, description, node }, entries, { ...scope, inventoryComplete, occupied,
           readCandidate(entry) {
             const candidate = binding.store.readActive(collectionId, entry.id);
             return candidate?.hash === entry.hash ? candidate : null;

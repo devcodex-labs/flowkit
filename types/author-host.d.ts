@@ -1,5 +1,6 @@
 import type { AgentExecutionResult, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
+import type { DescriptionRef, JsonSchemaObject, JsonValue, ObjectSchema } from './dsl.js';
 
 /** Host-authenticated request grants. Namespace, principal and workspace are stable operation identity;
  * session and authorization snapshot identify the current connection/grants, not a new operation. */
@@ -30,6 +31,23 @@ export interface AuthorProfessionalSkill {
 }
 export interface AuthorProfessionalCatalogScope {
   requestContext: AuthorRequestContext; signal: AbortSignal;
+}
+/** Review material for a reusable runtime procedure. Roles and constraints do not grant permissions. */
+export interface AuthorProfessionalNeed {
+  readonly id: string;
+  readonly description: string;
+  readonly node: {
+    readonly duty?: string;
+    readonly description?: string | readonly string[];
+    readonly descriptionRefs?: readonly DescriptionRef[];
+    readonly requiredRole?: Readonly<{ id: string; label: string }>;
+    readonly inputs: readonly string[];
+    /** Workflow-entry declarations for matching input names. Earlier steps may change runtime values. */
+    readonly workflowInput?: Readonly<{ properties: Readonly<Record<string, JsonSchemaObject>>; required: readonly string[] }>;
+    readonly output?: ObjectSchema;
+    readonly constraints?: ReadonlyArray<Readonly<{ id: string; statement: string;
+      kind: 'must' | 'must_not' | 'precondition' | 'should'; expression?: JsonValue }>>;
+  };
 }
 export interface AuthorProfessionalCollection { id: string; name: string; directory: string }
 export interface AuthorReviewRejection {
@@ -135,11 +153,11 @@ export interface AuthorHostOptions {
     Promise<{ bytes: Uint8Array; evidence: object } | null>;
   professionalSkillCatalog?: {
     collection(scope: AuthorProfessionalCatalogScope & { collectionId: string }): AuthorProfessionalCollection | null | Promise<AuthorProfessionalCollection | null>;
-    search(scope: AuthorProfessionalCatalogScope & { id: string; description: string; collection: AuthorProfessionalCollection;
+    search(scope: AuthorProfessionalCatalogScope & AuthorProfessionalNeed & { collection: AuthorProfessionalCollection;
       selection?: string;
-      selectCandidates?(need: { id: string; description: string },
+      selectCandidates?(need: AuthorProfessionalNeed,
         entries: { key: string; id: string; name: string; description: string; source: string }[]): Promise<string[] | null>;
-      verifyApplicability(need: { id: string; description: string }, candidate: AuthorProfessionalSkill): Promise<boolean | null> }): Promise<{
+      verifyApplicability(need: AuthorProfessionalNeed, candidate: AuthorProfessionalSkill): Promise<boolean | null> }): Promise<{
       /** True only when all relevant authorized candidates were checked. A verified positive match can exist even when false. */
       complete?: boolean;
       /** Known relevant candidates remain unverified. Require an exact choice before using a verified match. */

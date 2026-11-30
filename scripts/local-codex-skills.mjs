@@ -404,7 +404,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
     },
     reconcile,
     async search(scope) {
-      const { id, description, signal } = scope;
+      const { id, description, node, signal } = scope;
       const collection = await resolveCollection(scopeId(scope));
       if (!collection) return { denied: true, complete: false, matches: [] };
       try {
@@ -414,7 +414,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           const resolved = await resolveExact({ source, id: skillId, version, digest }, { ...scope, signal });
           if (resolved.status !== 'resolved') return { complete: false, matches: [], denied: resolved.status === 'denied' };
           const candidate = resolved.value.candidate;
-          return matchProfessionalCandidates({ id, description }, [{ source, id: skillId,
+          return matchProfessionalCandidates({ id, description, node }, [{ source, id: skillId,
             name: candidate.manifest.name, description: candidate.manifest.description }], { ...scope,
             inventoryComplete: false, readCandidate: () => candidate });
         }
@@ -443,7 +443,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           entries.set(JSON.stringify([source, entry.name]), { id: entry.name, name: entry.name,
             description: entry.description, source, entry, file, unavailable: !file });
         }
-        const result = await matchProfessionalCandidates({ id, description }, [...entries.values()], { ...scope,
+        const result = await matchProfessionalCandidates({ id, description, node }, [...entries.values()], { ...scope,
           inventoryComplete, occupied, unresolvedCandidates,
           readCandidate: ({ entry, file }) => file && nativeCandidate(entry, file, collection, signal) });
         for (const match of result.matches) {
