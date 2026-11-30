@@ -47,9 +47,8 @@ export async function createLocalCapabilityGraph(resourceReadTimeoutMs, modelTim
         }
       } });
       try {
-        // Graph 2.1.1 requires a finite matching window and caps it at 600 seconds.
         return await graph.match({ input, ...(context === undefined ? {} : { context }) }, {
-          signal, ...(modelTimeoutMs === undefined ? {} : { timeoutMs: Math.min(modelTimeoutMs, 600_000) })
+          signal, ...(modelTimeoutMs === undefined ? {} : { timeoutMs: modelTimeoutMs })
         });
       } finally {
         await graph.close();

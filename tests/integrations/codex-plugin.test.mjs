@@ -517,10 +517,10 @@ test('R8-01 Professional Skill model accepts only complete, unrefused text', asy
 
 test('Graph phase deadline and parent cancellation do not release a real model slot early', { timeout: 10000 }, async t => {
   const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
-  const graph = await createLocalCapabilityGraph(1000);
+  const graph = await createLocalCapabilityGraph(1000, 60_000);
   const nativeTimer = globalThis.setTimeout;
   let expire;
-  // The actual Graph 2.1.1 SDK creates its own 60-second matching timer.
+  // The Graph SDK must schedule the explicitly configured matching timer.
   // Capture that callback and expire it after dispatch rather than sleep a minute.
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
     if (ms > 59000 && ms <= 60000) expire = () => callback(...args);
@@ -578,11 +578,12 @@ test('Graph phase deadline and parent cancellation do not release a real model s
 
 test('local Graph uses the public SDK match timeout for an explicit Host model policy', async t => {
   const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
-  const graph = await createLocalCapabilityGraph(1000, 12_345);
+  const duration = 2_147_483_647;
+  const graph = await createLocalCapabilityGraph(1000, duration);
   const nativeTimer = globalThis.setTimeout;
   let expire;
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
-    if (ms > 12_000 && ms <= 12_345) expire = () => callback(...args);
+    if (ms > duration - 1000 && ms <= duration) expire = () => callback(...args);
     return nativeTimer(callback, ms, ...args);
   });
   try {
@@ -593,6 +594,36 @@ test('local Graph uses the public SDK match timeout for an explicit Host model p
     } });
     await assert.rejects(result, { code: 'CG_MODEL_TIMEOUT' });
     await assert.rejects(graph.registry.match({ input: 'Draft a workflow' }, { timeoutMs: 0 }), { code: 'CG_INPUT_INVALID' });
+  } finally { await graph.registry.close(); }
+});
+
+test('the installed Graph SDK completes a local match past the old default and still honors cancellation', async t => {
+  const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
+  const graph = await createLocalCapabilityGraph(1000);
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const scheduled = [];
+  const nativeTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    scheduled.push(ms);
+    return nativeTimer(callback, ms, ...args);
+  });
+  try {
+    const matched = await graph.match('Draft a workflow', { request: (_body, { signal }) => {
+      now += 61_000;
+      assert.equal(signal.aborted, false);
+      return { decision: 'selected', ids: ['flowkit::define-workflow'] };
+    } });
+    assert.equal(matched.status, 'matched');
+    assert.ok(matched.graph.nodes.some(node => node.capability.documents.some(doc => doc.id === 'flowkit-doc-authoring')));
+    assert.deepEqual(scheduled, []);
+    const parent = new AbortController();
+    await assert.rejects(graph.match('Draft a workflow', { signal: parent.signal, request: (_body, { signal }) => {
+      parent.abort();
+      assert.equal(signal.reason.code, 'CG_MODEL_CANCELLED');
+      signal.throwIfAborted();
+    } }), { code: 'CG_MODEL_CANCELLED' });
+    assert.deepEqual(scheduled, []);
   } finally { await graph.registry.close(); }
 });
 
