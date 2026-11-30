@@ -629,6 +629,59 @@ test('approved collection generation exposes a two-layer tree and preserves prev
   assert.throws(() => store.applyCollectionPlan(migrate, 'rename'), /changed after review/);
 });
 
+test('R8-03 an approved Standard Run rechecks authorization before Verification and Human callbacks', async t => {
+  const workflow = `import { defineWorkflow, action, verification, human, terminal } from '@devcodex-labs/flowkit/dsl';
+export default defineWorkflow({ id: 'gated', name: 'Gated', version: '1.0.0', nodes: [
+  action('prepare', { name: 'Prepare', action: 'prepare', next: 'check' }),
+  verification('check', { name: 'Verify', verifier: 'verify', onSuccess: 'approve', onFailure: 'failed' }),
+  human('approve', { name: 'Approve', onApprove: 'done', onReject: 'approve', onDecline: 'failed', maxRevisions: 1 }),
+  terminal('done', { name: 'Done', status: 'succeeded' }),
+  terminal('failed', { name: 'Failed', status: 'failed' })
+] });`;
+  const { dir, options } = await fixture(t, workflow);
+  const { candidate, diagnostics } = await prepareStandardSkill(options);
+  assert.ok(candidate, JSON.stringify(diagnostics));
+  await writeFile(path.join(dir, 'workflow.js'), candidate.files['workflow.js']);
+  const store = openLocalSkillStore(path.join(dir, 'approved.sqlite'), request => request.candidateHash === candidate.hash);
+  try {
+    await publishStandardSkill(candidate, { reviewRef: 'review', approvalRef: 'approve', previousHash: null }, store);
+    const target = { collectionId: options.collectionId, skillId: options.skillId, candidateHash: candidate.hash,
+      skillDirectory: dir, executionRef: 'run' };
+    for (const [revokedAfter, expectedCalls] of [
+      ['prepare', ['prepare']], ['verify', ['prepare', 'verify']], [null, ['prepare', 'verify', 'approve']]
+    ]) {
+      await t.test(revokedAfter ? `revoked after ${revokedAfter}` : 'allowed throughout', async () => {
+        let granted = true;
+        const calls = [];
+        const dispatch = name => {
+          calls.push(name);
+          if (name === revokedAfter) granted = false;
+        };
+        const runtime = { isControlSignal,
+          async runAction(name) { assert.equal(this, runtime); dispatch(name); },
+          async runVerification(verifier) { assert.equal(this, runtime); dispatch(verifier); return true; },
+          async runHuman(name) {
+            assert.equal(this, runtime);
+            assert.equal(name, 'Approve');
+            dispatch('approve');
+            return { decision: 'approve' };
+          } };
+        const outcome = await runApprovedCollectionWorkflow(store, target,
+          { hostProfile, authorizeExecution: () => granted, resolveApplicableSafetyPolicies: () => [], runtime })
+          .then(result => ({ result }), error => ({ error }));
+        assert.deepEqual(calls, expectedCalls);
+        if (revokedAfter) assert.match(outcome.error?.message ?? '', /Current Host no longer authorizes the approved Workflow Skill/);
+        else {
+          assert.ifError(outcome.error);
+          assert.equal(outcome.result.terminal, 'done');
+        }
+      });
+    }
+  } finally {
+    store.close();
+  }
+});
+
 test('an approved Run refuses resource version or digest drift before delegating to the model', async t => {
   const agent = source.replace('defineWorkflow, action, terminal', 'defineWorkflow, node, terminal')
     .replace("action('work', { name: 'Work', action: 'inspect', next: 'done' })",
@@ -752,6 +805,40 @@ test('Professional matching reads selected bodies, separates positive evidence f
   assert.deepEqual(limited.matches, []);
   assert.equal((await matchProfessionalCandidates(need, [], { ...ports, inventoryComplete: false })).complete, false);
   assert.equal((await matchProfessionalCandidates(need, [], ports)).complete, true);
+});
+
+test('Professional matching without a selector keeps known unreadable alternatives unresolved', async () => {
+  const { destination: collection } = planNewCollection({ name: 'team' }, [], () => null);
+  const source = 'collection:' + collection.id;
+  const need = { id: 'inspect', description: 'Inspect one record' };
+  const exact = { ...need, name: need.id, source };
+  const alternative = { id: 'review', name: 'review', description: 'Check evidence for a record', source, unavailable: true };
+  const candidate = prepareProfessionalSkill(collection, { ...exact, version: '1.0.0', body: 'Inspect the record.' });
+  const ports = { readCandidate(entry) {
+    assert.equal(entry, exact, 'No alternative body is read without a selection');
+    return candidate;
+  }, verifyApplicability: () => true };
+
+  const result = await matchProfessionalCandidates(need, [exact, alternative], ports);
+  assert.deepEqual(result.matches, [{ candidate, source, approved: true }]);
+  assert.equal(result.complete, false);
+  assert.equal(result.unresolvedCandidates, true);
+
+  const selection = professionalMatchKey(result.matches[0]);
+  const selected = await matchProfessionalCandidates(need, [exact, alternative], { ...ports, selection });
+  assert.deepEqual(selected.matches, result.matches);
+  assert.equal(selected.unresolvedCandidates, undefined);
+  assert.equal(selected.complete, false);
+
+  const readable = await matchProfessionalCandidates(need, [exact, { ...alternative, unavailable: false }], ports);
+  assert.equal(readable.unresolvedCandidates, undefined);
+  assert.deepEqual(readable.matches, result.matches);
+  assert.equal(readable.complete, false);
+
+  const shortlisted = await matchProfessionalCandidates(need, [exact, alternative], { ...ports, selectCandidates: () => [] });
+  assert.equal(shortlisted.unresolvedCandidates, undefined);
+  assert.deepEqual(shortlisted.matches, result.matches);
+  assert.equal(shortlisted.complete, false);
 });
 
 test('independent Professional sources retain verified matches without claiming incomplete inventory is absent', () => {

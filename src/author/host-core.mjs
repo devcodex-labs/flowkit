@@ -546,7 +546,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           const collection = catalog && await ports.read({ skillCollection: draft.collectionId }, () =>
             catalog.collection({ collectionId: draft.collectionId, requestContext, signal }));
           proposal = await bindProfessionalNeeds(proposal, { catalog: collection && catalog, collection,
-            requestContext, signal, read: ports.read, drafts: skillDrafts,
+            requestContext, signal, constraints: planningIntent.constraints, read: ports.read, drafts: skillDrafts,
             selectionFor(nodeId, needId) {
               const questionId = `skill-${nodeId}-${needId}`, input = turn.request.input.trim();
               const pending = draft.questions.filter(item => item.id.startsWith('skill-'));
@@ -637,7 +637,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       const selected = [];
       const pending = new Map();
       for (const pin of professionalSkills) {
-        const draftSkill = [...skillDrafts.values(), ...(draft.resources?.skillDrafts ?? [])].find(({ manifest }) =>
+        const draftSkill = [...Array.from(skillDrafts.values(), item => item.candidate), ...(draft.resources?.skillDrafts ?? [])].find(({ manifest }) =>
           'collection:' + manifest.collectionId === pin.source && manifest.skillId === pin.id &&
           manifest.version === pin.version && manifest.digest === pin.digest);
         if (draftSkill) {

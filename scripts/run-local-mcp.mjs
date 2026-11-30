@@ -350,7 +350,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     function nativeProjectionOperation(id, receipt) {
       if (receipt?.operationKind !== undefined) {
         const op = get('native-rename-projection:' + receipt.operationId);
-        if (!op || !['applied', 'pending', 'active'].includes(op.status) || op.collectionId !== id ||
+        // A superseded receipt can still prove ownership for exact withdrawal.
+        if (!op || !['applied', 'pending', 'active', 'superseded'].includes(op.status) || op.collectionId !== id ||
             op.namespace !== namespace || typeof op.approvalRef !== 'string' || !op.approvalRef.trim() ||
             op.operationId !== receipt.operationId || op.projectionId !== receipt.projectionId ||
             op.snapshotHash !== receipt.snapshotHash || op.generation?.generationId !== receipt.generationId ||
@@ -371,9 +372,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           op.plannedGeneration?.complete !== receipt.discoveryRoot || op.collectionSnapshot?.collection?.id !== id) return null;
       return op;
     }
-    const allowNativeProjection = (id, receipt) => nativeEnabled && granted(id) &&
-      !!nativeProjectionOperation(id, receipt) &&
-      authorIdentity(binding.store.readCollectionMetadata(id, { limit: 10001 })) === receipt.snapshotHash;
+    function allowNativeProjection(id, receipt) {
+      if (!nativeEnabled || !granted(id)) return false;
+      const op = nativeProjectionOperation(id, receipt);
+      return !!op && (receipt.operationKind !== undefined ? !staleNativeRename(op) :
+        authorIdentity(binding.store.readCollectionMetadata(id, { limit: 10001 })) === receipt.snapshotHash);
+    }
     const nativeAdapter = nativeWorkspace === undefined ? undefined : await createLocalCodexSkills({
       workspace: nativeWorkspace, root: nativeRoot, collection: collectionPlan.destination,
       collectionIds: nativeEnabled ? collectionIds : [], knownCollectionIds: knownNativeIds,
@@ -399,24 +403,57 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
     });
     if (!dependencies.modelBinding && provider === 'codex') modelWorkspace = await mkdtemp(path.join(tmpdir(), 'flowkit-local-model-'));
-    async function saveNativeRename(intent) {
-      put('native-rename-intent:' + intent.collectionId, intent);
-      put('native-rename-projection:' + intent.operationId, intent);
+    function saveNativeRename(intent, initial = false) {
+      const currentKey = 'native-rename-intent:' + intent.collectionId;
+      const operationKey = 'native-rename-projection:' + intent.operationId;
+      const previous = get(operationKey);
+      if (previous?.status === 'active' && intent.status === 'pending') return previous;
+      // Repair a split write without reviving the terminal receipt or replacing a newer operation.
+      const saved = previous?.status === 'superseded' ? previous : intent;
+      if (saved !== previous) put(operationKey, saved);
+      if (initial || get(currentKey)?.operationId === intent.operationId) put(currentKey, saved);
+      return saved;
+    }
+    function staleNativeRename(intent) {
+      const current = get('native-rename-intent:' + intent.collectionId);
+      return current?.operationId !== intent.operationId || current.status === 'superseded' ||
+        get('native-rename-projection:' + intent.operationId)?.status === 'superseded' ||
+        authorIdentity(binding.store.readCollectionMetadata(intent.collectionId, { limit: 10001 })) !== intent.snapshotHash;
+    }
+    function supersedeNativeRename(intent) {
+      const saved = get('native-rename-projection:' + intent.operationId) ?? intent;
+      return saveNativeRename({ ...saved, status: 'superseded', appliedBeforeSuperseded: ['applied', 'pending', 'active'].includes(saved.status) });
+    }
+    function previouslyAppliedNativeRename(intent) {
+      return ['applied', 'pending', 'active'].includes(intent?.status) ||
+        intent?.status === 'superseded' && (intent.appliedBeforeSuperseded === true || !!intent.generation);
+    }
+    function historicalNativeRename(collectionId, planHash, approvalRef) {
+      const row = data.prepare(`SELECT value FROM local_mcp WHERE key GLOB 'native-rename-projection:*'
+        AND json_extract(value, '$.collectionId') = ? AND json_extract(value, '$.planHash') = ?
+        AND json_extract(value, '$.approvalRef') = ?
+        AND (json_extract(value, '$.status') IN ('applied', 'pending', 'active') OR
+          json_extract(value, '$.status') = 'superseded' AND
+          (json_extract(value, '$.appliedBeforeSuperseded') = 1 OR json_type(value, '$.generation') = 'object'))
+        LIMIT 1`).get(collectionId, planHash, approvalRef);
+      return row && JSON.parse(row.value);
+    }
+    function nativeRenameError(status, cause) {
+      const superseded = status === 'superseded';
+      return Object.assign(new Error(superseded ? 'Collection change was saved; its Native projection was superseded' :
+        'Collection change is saved; Codex has not confirmed its Native projection', { cause }),
+      { code: superseded ? 'FKA_DISCOVERY_SUPERSEDED' : 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
     }
     async function projectNativeRename(intent, requestContext = context, signal) {
       const id = intent.collectionId;
       assertGranted(id, requestContext);
-      const metadata = binding.store.readCollectionMetadata(id, { limit: 10001 });
-      if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
-        intent.status = 'superseded';
-        await saveNativeRename(intent);
-        return;
-      }
+      if (staleNativeRename(intent)) return supersedeNativeRename(intent);
       const snapshot = binding.store.readCollection(id);
       const generated = await stageCollectionForDiscovery(binding.store, id, nativeRoot,
         { snapshot, plan: intent.plannedGeneration, signal });
+      if (staleNativeRename(intent)) return supersedeNativeRename(intent);
       intent = { ...intent, status: 'pending', generation: generated };
-      await saveNativeRename(intent);
+      saveNativeRename(intent);
       await reconcileNative([id]);
       const scope = { namespace, collectionId: id, requestContext, signal };
       let mapping = await nativeAdapter.discovery.readMapping(scope);
@@ -434,23 +471,30 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           throw new Error('The previous Native mapping has no exact authorized withdrawal receipt');
         }
         await binding.authorize({ action: 'discovery-switch', collectionId: id, requestContext, signal }, requestContext);
+        if (staleNativeRename(intent)) return supersedeNativeRename(intent);
         await nativeAdapter.discovery.compareAndSetMapping({ ...scope, expected: null, next, operationId: intent.operationId });
         mapping = await nativeAdapter.discovery.readMapping(scope);
       }
+      if (staleNativeRename(intent)) return supersedeNativeRename(intent);
       if (!matches(mapping)) throw new Error('Native collection mapping CAS/readback did not confirm');
-      if (nativeAdapter.discovery.observeMapping && await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
-        files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) !== true) {
-        return intent;
-      }
-      intent = { ...intent, status: 'active', generation: generated, mappingReceipt: mapping };
-      await saveNativeRename(intent);
-      return intent;
+      const observed = !nativeAdapter.discovery.observeMapping || await nativeAdapter.discovery.observeMapping({ ...scope, mapping,
+        files: Object.keys(intent.plannedGeneration.files).filter(file => file.endsWith('/SKILL.md')) }) === true;
+      if (staleNativeRename(intent)) return supersedeNativeRename(intent);
+      if (!observed) return intent;
+      return saveNativeRename({ ...intent, status: 'active', mappingReceipt: mapping });
     }
     async function confirmNativeRename(intent, requestContext, signal) {
-      if ((await projectNativeRename(intent, requestContext, signal))?.status === 'pending') {
-        throw Object.assign(new Error('Collection change is saved; Codex has not observed its Native projection'),
-          { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+      assertGranted(intent.collectionId, requestContext);
+      signal?.throwIfAborted();
+      let status;
+      try {
+        status = (await projectNativeRename(intent, requestContext, signal)).status;
+      } catch (error) {
+        status = staleNativeRename(intent) ? supersedeNativeRename(intent).status : 'pending';
+        throw nativeRenameError(status, error);
       }
+      if (staleNativeRename(intent)) status = supersedeNativeRename(intent).status;
+      if (status !== 'active') throw nativeRenameError(status);
     }
     async function resumeNativeRenameProjections() {
       if (!nativeEnabled || !nativeAdapter) return;
@@ -461,17 +505,16 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         const currentHash = current && authorIdentity(current);
         if (intent.status === 'authorized' && currentHash === intent.previousSnapshotHash) {
           intent.status = 'not-applied';
-          await saveNativeRename(intent);
+          saveNativeRename(intent);
           continue;
         }
         if (currentHash !== intent.snapshotHash) {
-          intent.status = 'superseded';
-          await saveNativeRename(intent);
+          supersedeNativeRename(intent);
           continue;
         }
         if (intent.status === 'authorized') {
           intent.status = 'applied';
-          await saveNativeRename(intent);
+          saveNativeRename(intent);
         }
         await projectNativeRename(intent, context);
       }
@@ -897,7 +940,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       collection: ({ collectionId: scope, requestContext }) => granted(scope, requestContext)
         ? registeredCollection(scope) ?? null : null,
       async search(scope) {
-        const { id, description, collection, selection, signal, requestContext } = scope;
+        const { id, description, node, collection, selection, signal, requestContext, reuseVerifiedLocalSearch } = scope;
         const pin = professionalSelection(selection);
         const collectionId = pin && localSourceId(pin[0]) || collection.id;
         if (!granted(collection.id, requestContext) || !granted(collectionId, requestContext)) return { denied: true };
@@ -905,7 +948,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         if (!sourceCollection) return { denied: true };
         const skillSource = 'collection:' + collectionId;
         const toEntry = ({ manifest, hash }) => ({ ...manifest, hash, id: manifest.skillId, source: skillSource });
-        let entries, inventoryComplete, occupied;
+        let entries, inventoryComplete, occupied, snapshot;
         if (pin && pin[0] === skillSource) {
           const selected = binding.store.readActive(collectionId, pin[1]);
           entries = selected?.manifest.kind === 'professional' ? [toEntry(selected)] : [];
@@ -914,7 +957,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         } else {
           // Filter before limiting: unrelated Workflow assets do not consume
           // the Professional inventory; possible name/ID collisions still count.
-          const snapshot = binding.store.readCollectionMetadata(collectionId, {
+          snapshot = binding.store.readCollectionMetadata(collectionId, {
             limit: 10001, includeProfessionalDescription: true, professionalNeedId: id
           });
           if (!snapshot) return { complete: false, matches: [] };
@@ -923,7 +966,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             manifest.skillId === id || manifest.name === id) || !!binding.store.readLatestProfessionalVersion(collectionId, id);
           entries = snapshot.skills.filter(({ manifest }) => manifest.kind === 'professional').map(toEntry);
         }
-        return matchProfessionalCandidates({ id, description }, entries, { ...scope, inventoryComplete, occupied,
+        const search = () => matchProfessionalCandidates({ id, description, node }, entries, { ...scope, inventoryComplete, occupied,
           readCandidate(entry) {
             const candidate = binding.store.readActive(collectionId, entry.id);
             return candidate?.hash === entry.hash ? candidate : null;
@@ -935,11 +978,17 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               await scope.verifyApplicability(need, candidate);
           }
         });
+        // Fresh collection authorization and inventory remain the authority for every lookup.
+        if (!pin && inventoryComplete && !dependencies.confirmProfessionalSkill && reuseVerifiedLocalSearch) {
+          return reuseVerifiedLocalSearch(authorIdentity([snapshot, occupied]), search);
+        }
+        return search();
       }
     };
     const professionalSkillCatalog = {
       collection: localProfessionalSkills.collection,
       async search(scope) {
+        const { reuseVerifiedLocalSearch: _reuseVerifiedLocalSearch, ...externalScope } = scope;
         const pin = professionalSelection(scope.selection);
         // A selected owned pin is resolved only through its authority, never
         // through an external catalog returning a stale copy.
@@ -949,7 +998,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           if (!catalog) return;
           scope.signal?.throwIfAborted();
           try {
-            let result = await catalog.search(scope);
+            let result = await catalog.search(catalog === localProfessionalSkills ? scope : externalScope);
             if (external && Array.isArray(result?.matches)) {
               result = { ...result, matches: result.matches.filter(match => !ownedCollection(localSourceId(match.source))) };
             }
@@ -1040,6 +1089,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                   existing.previousSnapshotHash === verified.plan.expectedSnapshotHash &&
                   ['authorized', 'applied', 'pending', 'active'].includes(existing.status)) return true;
               const previousMapping = await nativeAdapter.discovery.readMapping({ namespace, collectionId: target, requestContext, signal });
+              if (authorIdentity(binding.store.readCollectionMetadata(target, { limit: 10001 })) !== verified.plan.expectedSnapshotHash) return false;
               const currentSnapshot = binding.store.readCollection(target);
               if (!currentSnapshot) return false;
               const projectedSnapshot = { ...currentSnapshot, collection: verified.plan.destination };
@@ -1049,10 +1099,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               const operationId = randomUUID();
               const plannedGeneration = planCollectionGeneration(projectedSnapshot, nativeRoot, { namespace,
                 operationKind, projectionId, operationId, generationId: randomUUID(), snapshotHash });
-              await saveNativeRename({ schemaVersion: 1, status: 'authorized', collectionId: target, namespace,
+              saveNativeRename({ schemaVersion: 1, status: 'authorized', collectionId: target, namespace,
                 plan: verified.plan, planHash: verified.planHash, approvalRef,
                 previousSnapshotHash: verified.plan.expectedSnapshotHash, snapshotHash, previousMapping: previousMapping ?? null,
-                projectionId, operationId, plannedGeneration });
+                projectionId, operationId, plannedGeneration }, true);
             }
             return true;
           }
@@ -1108,33 +1158,33 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const apply = binding.applyCollectionPlan;
       binding = { ...binding, async applyCollectionPlan(plan, approvalRef, requestContext, signal) {
         const verified = verifiedCollectionPlan(plan);
+        const id = verified.plan.destination.id;
         if (projectionKind(verified.plan.operation)) {
-          const prior = get('native-rename-intent:' + verified.plan.destination.id);
-          const current = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
-          if (prior?.planHash === verified.planHash && prior.approvalRef === approvalRef &&
-              current && authorIdentity(current) === prior.snapshotHash && ['applied', 'pending', 'active'].includes(prior.status)) {
-            await confirmNativeRename(prior, requestContext ?? context, signal);
-            return current.collection;
+          assertGranted(id, requestContext ?? context);
+          const prior = get('native-rename-intent:' + id);
+          const replay = prior?.planHash === verified.planHash && prior.approvalRef === approvalRef && previouslyAppliedNativeRename(prior)
+            ? prior : historicalNativeRename(id, verified.planHash, approvalRef);
+          if (replay) {
+            await confirmNativeRename(replay, requestContext ?? context, signal);
+            return replay.plan.destination;
           }
         }
         const saved = await apply(plan, approvalRef, requestContext, signal);
         if (projectionKind(verified.plan.operation) && nativeEnabled) {
+          const intent = get('native-rename-intent:' + id);
           try {
-            const intent = get('native-rename-intent:' + verified.plan.destination.id);
             if (!intent || intent.planHash !== verified.planHash || intent.approvalRef !== approvalRef) {
               throw new Error('The approved Native collection change is unavailable');
             }
-            const metadata = binding.store.readCollectionMetadata(verified.plan.destination.id, { limit: 10001 });
-            if (!metadata || authorIdentity(metadata) !== intent.snapshotHash) {
-              throw new Error('The approved collection change differs from its prepared snapshot');
-            }
             intent.status = 'applied';
-            await saveNativeRename(intent);
-            await reconcileNative([verified.plan.destination.id]);
+            saveNativeRename(intent);
+            await reconcileNative([id]);
             await confirmNativeRename(intent, requestContext ?? context, signal);
           } catch (error) {
-            throw Object.assign(new Error('Collection change is saved; Native projection requires reconciliation', { cause: error }),
-              { code: 'FKA_DISCOVERY_PENDING', sideEffectStatus: 'known', retryable: false });
+            if (['FKA_DISCOVERY_SUPERSEDED', 'FKA_DISCOVERY_PENDING'].includes(error.code)) throw error;
+            const status = intent?.planHash === verified.planHash && intent.approvalRef === approvalRef && staleNativeRename(intent)
+              ? supersedeNativeRename(intent).status : 'pending';
+            throw nativeRenameError(status, error);
           }
         }
         return saved;

@@ -220,67 +220,84 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
       const ownershipOnly = { verifyEntry: false };
       const eligible = (id, receipt) => authorized.has(id) && allowProjection(id, receipt);
       const remaining = [];
-      let withdrawalFailure;
+      const failures = [];
       const recordFailure = error => {
         signal?.throwIfAborted();
-        withdrawalFailure ??= error;
+        failures.push(error);
+      };
+      const withdrawLink = async (id, link, expected) => {
+        if (!expected) return;
+        signal?.throwIfAborted();
+        const actual = await readLink(link, id, ownershipOnly);
+        if (!actual) return;
+        if (actual.target !== expected.target) throw new Error('Native projection changed during withdrawal: ' + id);
+        signal?.throwIfAborted();
+        await unlink(link);
       };
       const withdraw = async ({ id, active, backup, current, previous }) => {
         put(suspendedKey(id), (current ?? previous).receipt);
-        if (current) await unlink(active);
-        if (previous) await unlink(backup);
+        await withdrawLink(id, active, current).catch(recordFailure);
+        await withdrawLink(id, backup, previous).catch(recordFailure);
       };
       // Complete independent withdrawals before a damaged projection can stop startup.
       for (const id of ids) {
         if (!known.has(id)) throw new Error('Unknown native mapping identity');
         signal?.throwIfAborted();
         const { active, backup } = paths(id);
+        const beforeRead = failures.length;
         const current = await readLink(active, id, ownershipOnly).catch(recordFailure);
         const previous = await readLink(backup, id, ownershipOnly).catch(recordFailure);
         const candidate = current ?? previous;
-        const mapping = { id, active, backup, current, previous };
+        const mapping = { id, active, backup, current, previous, ownershipUncertain: failures.length !== beforeRead };
         try {
           if (candidate && !await eligible(id, candidate.receipt)) await withdraw(mapping);
           else remaining.push(mapping);
         } catch (error) { recordFailure(error); }
       }
-      if (withdrawalFailure) throw withdrawalFailure;
       for (const mapping of remaining) {
         signal?.throwIfAborted();
-        const { id, current, previous, active, backup } = mapping;
+        const { id, current, previous, active, backup, ownershipUncertain } = mapping;
         const candidate = current ?? previous;
         const suspended = suspendedKey(id);
-        // Even an already active link or a crash-recovery backup must match
-        // the complete immutable generation, not just the receipt and root
-        // SKILL.md path. The Host reuses its existing generation verifier.
-        if (candidate && restore) {
-          try { await restore(id, candidate.receipt, signal); }
-          catch (cause) {
-            if (signal?.aborted) throw cause;
-            // The link ownership was proved above. Preserve the modified
-            // generation for reconciliation and do not admit native callers.
-            await withdraw(mapping);
-            throw Object.assign(new Error('Native projection requires reconciliation; retained its generation and withdrew the owned link', { cause }),
-              { code: 'FKA_DISCOVERY_PENDING' });
+        try {
+          // The Host verifier checks all bytes of the immutable generation.
+          if (candidate) {
+            try {
+              if (restore) await restore(id, candidate.receipt, signal);
+              else await projectionTarget(id, candidate.receipt);
+            } catch (cause) {
+              recordFailure(Object.assign(new Error('Native projection requires reconciliation for ' + id, { cause }),
+                { code: 'FKA_DISCOVERY_PENDING' }));
+              await withdraw(mapping);
+              continue;
+            }
           }
-        } else if (candidate) {
-          await projectionTarget(id, candidate.receipt);
-        }
-        if (current) {
-          if (previous) await unlink(backup);
-          if (get(suspended)) put(suspended, null);
-          continue;
-        }
-        if (previous) {
-          await rename(backup, active);
-          if (get(suspended)) put(suspended, null);
-          continue;
-        }
-        const receipt = get(suspended);
-        if (receipt && restore && await eligible(id, receipt)) {
-          await restore(id, receipt, signal);
-          if (!await switchMapping(id, null, receipt, signal)) throw new Error('Native projection changed during restoration');
-        }
+          // Uncertain link ownership blocks promotion and clearing recovery state for this collection.
+          if (ownershipUncertain) continue;
+          if (candidate) {
+            if (current) await withdrawLink(id, backup, previous);
+            else {
+              const pending = await readLink(backup, id, ownershipOnly);
+              if (pending?.target !== previous.target || await optionalStat(active)) {
+                throw new Error('Native projection changed during restoration: ' + id);
+              }
+              signal?.throwIfAborted();
+              await rename(backup, active);
+            }
+            if (get(suspended)) put(suspended, null);
+          } else {
+            const receipt = get(suspended);
+            if (receipt && restore && await eligible(id, receipt)) {
+              await restore(id, receipt, signal);
+              if (!await switchMapping(id, null, receipt, signal)) throw new Error('Native projection changed during restoration');
+            }
+          }
+        } catch (error) { recordFailure(error); }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) {
+        throw Object.assign(new AggregateError(failures, 'Native projection requires reconciliation\n' +
+          failures.map(error => error?.message ?? String(error)).join('\n')), { code: 'FKA_DISCOVERY_PENDING' });
       }
     });
   }
@@ -387,7 +404,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
     },
     reconcile,
     async search(scope) {
-      const { id, description, signal } = scope;
+      const { id, description, node, signal } = scope;
       const collection = await resolveCollection(scopeId(scope));
       if (!collection) return { denied: true, complete: false, matches: [] };
       try {
@@ -397,7 +414,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           const resolved = await resolveExact({ source, id: skillId, version, digest }, { ...scope, signal });
           if (resolved.status !== 'resolved') return { complete: false, matches: [], denied: resolved.status === 'denied' };
           const candidate = resolved.value.candidate;
-          return matchProfessionalCandidates({ id, description }, [{ source, id: skillId,
+          return matchProfessionalCandidates({ id, description, node }, [{ source, id: skillId,
             name: candidate.manifest.name, description: candidate.manifest.description }], { ...scope,
             inventoryComplete: false, readCandidate: () => candidate });
         }
@@ -426,7 +443,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           entries.set(JSON.stringify([source, entry.name]), { id: entry.name, name: entry.name,
             description: entry.description, source, entry, file, unavailable: !file });
         }
-        const result = await matchProfessionalCandidates({ id, description }, [...entries.values()], { ...scope,
+        const result = await matchProfessionalCandidates({ id, description, node }, [...entries.values()], { ...scope,
           inventoryComplete, occupied, unresolvedCandidates,
           readCandidate: ({ entry, file }) => file && nativeCandidate(entry, file, collection, signal) });
         for (const match of result.matches) {

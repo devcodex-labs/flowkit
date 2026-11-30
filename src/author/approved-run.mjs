@@ -92,6 +92,27 @@ async function approvedProgram({ manifest, workflowFile }) {
   return { bytes, identity: { ...program.interactiveProgram.identity, artifactHash: program.artifactHash } };
 }
 
+function runtimeWithBindings(runtime, overrides, allow) {
+  return new Proxy({}, {
+    get(_holder, key) {
+      if (Object.hasOwn(overrides, key)) return overrides[key];
+      const method = Reflect.get(runtime, key, runtime);
+      if (typeof method !== 'function') return method;
+      if (!allow || !guardedMethods.has(key)) return method.bind(runtime);
+      return async (...args) => {
+        if (!await allow()) throw new Error('Current Host no longer authorizes the approved Workflow Skill');
+        return method.apply(runtime, args);
+      };
+    }
+  });
+}
+
+const guardedMethods = new Set(['runAction', 'runAgent', 'runAgentTask', 'runVerification', 'runHuman']);
+
+function replaceImplementation({ id, version, mode }, implementation) {
+  return { id, version, mode, implementation };
+}
+
 function bindInteractive(approved, candidateHash, { runtime, interactive }) {
   const stage = interactiveStageForMode(approved.manifest.mode);
   if (!stage || !interactive?.programRegistry || interactive.policy?.capabilityStage !== stage) {
@@ -121,20 +142,24 @@ function bindInteractive(approved, candidateHash, { runtime, interactive }) {
       return true;
     }
   });
+  const overrides = {};
   const prepare = runtime.prepareAgentTask;
-  if (prepare && approved.hasSourcedPins) runtime = { ...runtime, prepareAgentTask: { ...prepare,
-    implementation: approved.prepareWithPins(prepare.implementation) } };
+  if (prepare && approved.hasSourcedPins && typeof prepare.implementation === 'function') {
+    overrides.prepareAgentTask = replaceImplementation(prepare, approved.prepareWithPins(prepare.implementation.bind(prepare)));
+  }
   const authorize = runtime.authorizeAgentTask;
-  if (authorize) runtime = { ...runtime, authorizeAgentTask: { ...authorize, async implementation(prepared, context) {
-    approved.checkPreparedSkills(prepared.task.node.id, prepared.skills);
-    try { await approved.checkSources(context.signal, prepared.task.node.id); }
-    catch (error) {
-      if (error.code !== 'FKA_DEPENDENCY_UNAVAILABLE') throw error;
-      return false;
-    }
-    return authorize.implementation(prepared, context);
-  } } };
-  return { runtime, options: { ...interactive, auth, policy } };
+  if (authorize && typeof authorize.implementation === 'function') {
+    overrides.authorizeAgentTask = replaceImplementation(authorize, async (prepared, context) => {
+      approved.checkPreparedSkills(prepared.task.node.id, prepared.skills);
+      try { await approved.checkSources(context.signal, prepared.task.node.id); }
+      catch (error) {
+        if (error.code !== 'FKA_DEPENDENCY_UNAVAILABLE') throw error;
+        return false;
+      }
+      return authorize.implementation(prepared, context);
+    });
+  }
+  return { runtime: runtimeWithBindings(runtime, overrides), options: { ...interactive, auth, policy } };
 }
 
 /** Rebind the same approved workflow to a versioned Interactive Host before continuing an existing Run. */
@@ -148,7 +173,7 @@ export async function runApprovedCollectionWorkflow(store, target, host, state, 
   const approved = await approvedWorkflow(store, target, host);
   const { manifest, workflowFile, checkPreparedSkills, policyPins } = approved;
   const { candidateHash } = target;
-  let { runtime, interactive } = host;
+  const { runtime, interactive } = host;
   const stage = interactiveStageForMode(manifest.mode);
   if (stage && (stage !== 'P0-A' || interactive?.programRegistry)) {
     const bound = bindInteractive(approved, candidateHash, host);
@@ -156,38 +181,27 @@ export async function runApprovedCollectionWorkflow(store, target, host, state, 
     const reference = await interactive.programRegistry.putImmutable(bytes, identity);
     return startInteractive(reference, bound.runtime, state, bound.options);
   }
+  const overrides = {};
   if (approved.hasSourcedPins) {
-    runtime = { ...runtime, prepareAgentTask: approved.prepareWithPins(runtime.prepareAgentTask?.bind(runtime)) };
+    overrides.prepareAgentTask = approved.prepareWithPins(runtime.prepareAgentTask?.bind(runtime));
   }
   if (stage) {
     const { bytes, identity: programIdentity } = await approvedProgram(approved);
     if (!interactive?.store || typeof runtime.authorizeAgentTask !== 'function') {
       throw new Error('Approved Interactive execution requires Host persistence and task authorization');
     }
-    const pinnedRuntime = {...runtime,async authorizeAgentTask(prepared,context) {
+    overrides.authorizeAgentTask = async (prepared, context) => {
       if (!await approved.allowed()) return false;
       checkPreparedSkills(prepared.task.node.id,prepared.skills);
       await approved.checkSources(context.signal, prepared.task.node.id);
       return runtime.authorizeAgentTask(prepared,context);
-    }};
-    const api = createInteractiveCoordinator({store:interactive.store,runtime:pinnedRuntime,
+    };
+    const api = createInteractiveCoordinator({store:interactive.store,runtime:runtimeWithBindings(runtime, overrides),
       policy:{...interactive.policy,approvedSkillHash:candidateHash,...policyPins}});
     return api.start({programBytes:bytes,programIdentity,state,startKey:interactive.startKey,runId:interactive.runId});
   }
-  const guardedMethods = new Set(['runAction', 'runAgent', 'runAgentTask']);
-  const originalRuntime = runtime;
-  runtime = new Proxy({}, {
-    get(_holder, key) {
-      const method = Reflect.get(originalRuntime, key, originalRuntime);
-      if (typeof method !== 'function') return method;
-      if (!guardedMethods.has(key)) return method.bind(originalRuntime);
-      return async (...args) => {
-        if (!await approved.allowed()) throw new Error('Current Host no longer authorizes the approved Workflow Skill');
-        return method.apply(originalRuntime, args);
-      };
-    }
-  });
-  return runVerifiedArtifact(workflowFile, manifest.artifactHash, runtime, state, options, async (nodeId, skills) => {
+  const pinnedRuntime = runtimeWithBindings(runtime, overrides, approved.allowed);
+  return runVerifiedArtifact(workflowFile, manifest.artifactHash, pinnedRuntime, state, options, async (nodeId, skills) => {
     if (!await approved.allowed()) throw new Error('Current Host no longer authorizes the approved Workflow Skill');
     checkPreparedSkills(nodeId, skills);
   });

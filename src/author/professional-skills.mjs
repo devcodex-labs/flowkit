@@ -147,7 +147,13 @@ export async function matchProfessionalCandidates(need, entries, { selection, se
   // A positive exact match usually finishes the search. If the catalog named
   // unreadable alternatives, let the existing selector assess their purpose.
   const hasMatch = matches.length > 0;
-  if (hasMatch && (!selectCandidates || !remaining.some(([, entry]) => entry.unavailable))) return result();
+  if (hasMatch) {
+    if (!remaining.some(([, entry]) => entry.unavailable)) return result();
+    if (!selectCandidates) {
+      uncertain = true;
+      return result();
+    }
+  }
   let selected;
   try {
     const [firstKey, firstEntry] = remaining[0];

@@ -2,7 +2,7 @@ import type { AgentTaskV2, PreparedAgentTask, AgentExecutionResult, HostPreparat
 import type { InteractiveFrameV1, InteractiveOperationController, InteractiveOptionsV1, InteractiveRuntimeV1, TrustedHostContextV1 } from './interactive.js';
 import type { AuthorCandidate, AuthorProfessionalCollection, AuthorProfessionalSkill, HostExecutionContract } from './author-host.js';
 export { createWorkflowAuthorHost } from './author-host.js';
-export type { AuthorHostOptions, WorkflowAuthorHost, AuthorRequestContext, AuthorDraftView, AuthorTurnInput, AuthorCandidate, AuthorBudgetPolicy, AuthorReviewRejection } from './author-host.js';
+export type { AuthorHostOptions, WorkflowAuthorHost, AuthorRequestContext, AuthorDraftView, AuthorTurnInput, AuthorCandidate, AuthorBudgetPolicy, AuthorReviewRejection, AuthorProfessionalNeed } from './author-host.js';
 /** Build the exact Professional candidate to review before a trusted Host publishes it. */
 export function prepareProfessionalSkill(collection: AuthorProfessionalCollection, input: { id: string; name: string;
   version: string; description: string; body: string; resources?: Record<string, string> }): AuthorProfessionalSkill;
