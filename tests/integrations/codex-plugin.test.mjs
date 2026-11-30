@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,6 +23,7 @@ import { bindProfessionalNeeds } from '../../src/author/workflow-professional-bi
 import { prepareProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
 import { planCollectionRename, planCollectionRootRefresh, planNewCollection } from '../../src/author/collections.mjs';
+import { materializeCollectionGeneration, planCollectionGeneration } from '../../src/author/generation.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { flowkitProvider } from '../../src/integrations/capability-graph.mjs';
 import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runApprovedCollectionWorkflow, sealOfflineWorkflowDependencies } from '../../src/host.mjs';
@@ -382,6 +383,45 @@ test('the independent Author receives exact Host-resolved native Skill text as r
   const result = await model.execution.request({ flowkitProfessionalSkillReview: { need, text: skillText } });
   assert.deepEqual(result, { applicable: true });
   assert.equal(delivered.text, skillText);
+});
+
+test('R8-01 Professional Skill model accepts only complete, unrefused text', async t => {
+  const text = value => ({ type: 'output_text', text: JSON.stringify(value) });
+  const message = (...content) => [{ type: 'message', content }];
+  const need = { id: 'review', description: 'Review the record' };
+  let respond;
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', fetcher: () => respond() });
+  for (const [phase, request, value] of [
+    ['review', { flowkitProfessionalSkillReview: { need, text: 'Review a record' } }, { applicable: true }],
+    ['selection', { flowkitProfessionalSkillSelection: { need, entries: [{ key: 'exact' }] } }, { keys: ['exact'] }],
+    ['draft', { flowkitProfessionalSkill: need }, { body: 'Compare the record to the policy.' }]
+  ]) {
+    for (const status of ['incomplete', 'failed', 'cancelled', 'queued', 'in_progress', 'unknown', undefined]) {
+      await t.test(`${phase}: ${status ?? 'missing status'}`, async () => {
+        respond = () => Response.json({ status, output: message(text(value)) });
+        assert.equal(await model.execution.request(request), null);
+      });
+    }
+    const refusal = { type: 'refusal', refusal: 'Cannot comply' };
+    for (const [label, output, expected] of [
+      ['completed', message(text(value)), value],
+      ['mixed refusal', [...message(text(value)), ...message(refusal)], null],
+      ['refusal only', message(refusal), null],
+      ['missing output', undefined, null],
+      ['blank text', message({ type: 'output_text', text: ' ' }), null],
+      ['malformed JSON', message({ type: 'output_text', text: '{' }), null],
+      ['oversized text', message(text('x'.repeat(48 * 1024))), null]
+    ]) {
+      await t.test(`${phase}: ${label}`, async () => {
+        respond = () => Response.json({ status: 'completed', output });
+        assert.deepEqual(await model.execution.request(request), expected);
+      });
+    }
+    respond = () => new Response(null, { status: 503 });
+    await assert.rejects(model.execution.request(request), /Professional Skill provider returned HTTP 503/);
+    respond = () => new Response(null);
+    await assert.rejects(model.execution.request(request), SyntaxError);
+  }
 });
 
 test('Graph phase deadline and parent cancellation do not release a real model slot early', { timeout: 10000 }, async t => {
@@ -783,6 +823,78 @@ test('native discovery distinguishes an exact directory mapping from observation
     'The same catalog error still prevents proving that no reusable Skill exists');
   errors.push({ path: path.join(child, 'SKILL.md'), message: 'Invalid approved Skill' });
   assert.equal(await restored.discovery.observeMapping({ mapping, files }), false);
+});
+
+test('R8-05 native reconciliation withdraws every independently verified damaged or revoked projection', async t => {
+  const workspace = await ownedDirectory(t);
+  const root = path.join(workspace, 'generated');
+  await mkdir(root);
+  const receipts = new Map();
+  const ids = ['damaged-a', 'damaged-b', 'revoked', 'healthy', 'foreign'];
+  const collections = new Map(ids.map(id => [id, { ...planNewCollection({ name: id }, [], () => null).destination, id }]));
+  const projections = new Map();
+  const agents = path.join(workspace, '.agents');
+  const nativeSkills = path.join(agents, 'skills');
+  const linkName = id => 'flowkit-' + artifactDigest(id).slice(7, 27);
+  const active = id => path.join(nativeSkills, linkName(id));
+  const backup = id => path.join(agents, linkName(id) + '.previous');
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  const create = collectionIds => createLocalCodexSkills({ workspace, root, collection: collections.get('healthy'),
+    collectionIds, knownCollectionIds: ids, resolveCollection: id => collections.get(id),
+    get: key => receipts.get(key), put: (key, value) => receipts.set(key, value) });
+  const initial = await create(ids);
+  for (const id of ids.filter(id => id !== 'foreign')) {
+    const collection = collections.get(id);
+    const skill = prepareProfessionalSkill(collection, { id: 'check', name: 'check', version: '1.0.0',
+      description: 'Check a record', body: 'Compare it with the exact approved record.' });
+    const snapshot = { collection, skills: [skill] };
+    const plan = planCollectionGeneration(snapshot, root, { namespace: 'fixture', publicationId: id,
+      operationId: id, generationId: randomUUID(), snapshotHash: authorIdentity(snapshot) });
+    const receipt = await materializeCollectionGeneration(snapshot, root, plan);
+    assert.equal(await initial.discovery.compareAndSetMapping({ collectionId: id, expected: null, next: receipt }), true);
+    const file = path.join(receipt.directory, 'skills', 'check', 'SKILL.md');
+    projections.set(id, { snapshot, plan, receipt, file, original: await readFile(file, 'utf8') });
+  }
+  const { file: damagedA, original: originalA } = projections.get('damaged-a');
+  const { file: damagedB, original: originalB, receipt: receiptB } = projections.get('damaged-b');
+  await writeFile(damagedA, originalA + '\nModified A');
+  await rename(damagedB, damagedB + '.missing');
+  await symlink(receiptB.directory, backup('damaged-b'), type);
+  const native = await create(['damaged-a', 'damaged-b', 'healthy']);
+  const restore = (id, receipt, signal) => {
+    const projection = projections.get(id);
+    assert.deepEqual(receipt, projection.receipt);
+    return materializeCollectionGeneration(projection.snapshot, root, projection.plan, signal);
+  };
+  const errorOf = () => native.reconcile({ restore }).then(() => assert.fail('Expected reconciliation to fail'), error => error);
+  const errors = await errorOf();
+  for (const id of ['revoked', 'damaged-a', 'damaged-b']) {
+    await assert.rejects(lstat(active(id)), { code: 'ENOENT' }, `${id} must be withdrawn before reporting failure`);
+    assert.equal(await realpath(projections.get(id).receipt.discoveryRoot), projections.get(id).receipt.discoveryRoot);
+  }
+  await assert.rejects(lstat(backup('damaged-b')), { code: 'ENOENT' });
+  assert.equal(await realpath(active('healthy')), projections.get('healthy').receipt.directory);
+  assert.equal(await readFile(damagedA, 'utf8'), originalA + '\nModified A');
+  assert.equal(await readFile(damagedB + '.missing', 'utf8'), originalB);
+  assert.ok(errors instanceof AggregateError);
+  assert.equal(errors.code, 'FKA_DISCOVERY_PENDING');
+  assert.equal(errors.errors.length, 2);
+  assert.match(errors.errors[0].message, /damaged-a/);
+  assert.match(errors.errors[1].message, /damaged-b/);
+
+  await writeFile(damagedA, originalA);
+  await rename(damagedB + '.missing', damagedB);
+  const unmanaged = path.join(nativeSkills, 'user-skill');
+  await mkdir(unmanaged);
+  await writeFile(path.join(unmanaged, 'SKILL.md'), 'User-managed Skill');
+  await symlink(unmanaged, active('foreign'), type);
+  const ownershipError = await errorOf();
+  assert.match(ownershipError.message, /not owned by this collection/);
+  assert.equal(await realpath(active('foreign')), unmanaged);
+  assert.equal(await readFile(path.join(unmanaged, 'SKILL.md'), 'utf8'), 'User-managed Skill');
+  assert.equal(await realpath(active('damaged-a')), projections.get('damaged-a').receipt.directory);
+  assert.equal(await realpath(active('damaged-b')), receiptB.directory);
+  await assert.rejects(lstat(active('revoked')), { code: 'ENOENT' });
 });
 
 test('approved Professional Skills are reused from the owned store even when the native catalog is unavailable', async t => {

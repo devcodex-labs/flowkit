@@ -199,8 +199,12 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
         { role: 'user', content: JSON.stringify(body.flowkitProfessionalSkillSelection ?? body.flowkitProfessionalSkillReview ?? body.flowkitProfessionalSkill) }],
       { text: { format: { type: 'json_object' } }, max_output_tokens: 4096 }, signal, false, collectJsonResponse);
       if (!response.ok) throw new Error('Professional Skill provider returned HTTP ' + response.status);
-      const value = result.output?.flatMap(item => item.type === 'message' ? item.content ?? [] : [])
-        .filter(item => item.type === 'output_text').map(item => item.text).join('');
+      if (result?.status !== 'completed') return null;
+      const content = (Array.isArray(result.output) ? result.output : [])
+        .flatMap(item => item?.type === 'message' && Array.isArray(item.content) ? item.content : []);
+      if (content.some(item => item?.type === 'refusal')) return null;
+      const value = content.filter(item => item?.type === 'output_text' && typeof item.text === 'string')
+        .map(item => item.text).join('');
       if (!value || Buffer.byteLength(value) > 48 * 1024) return null;
       try { return JSON.parse(jsonText(value)); } catch { return null; }
     }

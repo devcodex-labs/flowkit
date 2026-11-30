@@ -174,7 +174,7 @@ export async function runApprovedCollectionWorkflow(store, target, host, state, 
       policy:{...interactive.policy,approvedSkillHash:candidateHash,...policyPins}});
     return api.start({programBytes:bytes,programIdentity,state,startKey:interactive.startKey,runId:interactive.runId});
   }
-  const guardedMethods = new Set(['runAction', 'runAgent', 'runAgentTask']);
+  const guardedMethods = new Set(['runAction', 'runAgent', 'runAgentTask', 'runVerification', 'runHuman']);
   const originalRuntime = runtime;
   runtime = new Proxy({}, {
     get(_holder, key) {
