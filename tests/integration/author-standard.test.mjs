@@ -807,6 +807,40 @@ test('Professional matching reads selected bodies, separates positive evidence f
   assert.equal((await matchProfessionalCandidates(need, [], ports)).complete, true);
 });
 
+test('Professional matching without a selector keeps known unreadable alternatives unresolved', async () => {
+  const { destination: collection } = planNewCollection({ name: 'team' }, [], () => null);
+  const source = 'collection:' + collection.id;
+  const need = { id: 'inspect', description: 'Inspect one record' };
+  const exact = { ...need, name: need.id, source };
+  const alternative = { id: 'review', name: 'review', description: 'Check evidence for a record', source, unavailable: true };
+  const candidate = prepareProfessionalSkill(collection, { ...exact, version: '1.0.0', body: 'Inspect the record.' });
+  const ports = { readCandidate(entry) {
+    assert.equal(entry, exact, 'No alternative body is read without a selection');
+    return candidate;
+  }, verifyApplicability: () => true };
+
+  const result = await matchProfessionalCandidates(need, [exact, alternative], ports);
+  assert.deepEqual(result.matches, [{ candidate, source, approved: true }]);
+  assert.equal(result.complete, false);
+  assert.equal(result.unresolvedCandidates, true);
+
+  const selection = professionalMatchKey(result.matches[0]);
+  const selected = await matchProfessionalCandidates(need, [exact, alternative], { ...ports, selection });
+  assert.deepEqual(selected.matches, result.matches);
+  assert.equal(selected.unresolvedCandidates, undefined);
+  assert.equal(selected.complete, false);
+
+  const readable = await matchProfessionalCandidates(need, [exact, { ...alternative, unavailable: false }], ports);
+  assert.equal(readable.unresolvedCandidates, undefined);
+  assert.deepEqual(readable.matches, result.matches);
+  assert.equal(readable.complete, false);
+
+  const shortlisted = await matchProfessionalCandidates(need, [exact, alternative], { ...ports, selectCandidates: () => [] });
+  assert.equal(shortlisted.unresolvedCandidates, undefined);
+  assert.deepEqual(shortlisted.matches, result.matches);
+  assert.equal(shortlisted.complete, false);
+});
+
 test('independent Professional sources retain verified matches without claiming incomplete inventory is absent', () => {
   const { destination: collection } = planNewCollection({ name: 'team' }, [], () => null);
   const candidate = prepareProfessionalSkill(collection, { id: 'review', name: 'review', description: 'Review changes',

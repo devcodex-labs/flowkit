@@ -3179,8 +3179,11 @@ test('approved guide refresh changes the same two collections and recovers a pen
         return approvalRef === 'approve-' + plan.destination.id;
       },
       resolveProfessionalPublication: ({ publicationRef }) => publications.get(publicationRef),
-      verifyProfessionalPublication: ({ publicationId, candidateHash, approvalRef }) =>
-        publications.get(publicationId)?.candidate.hash === candidateHash && approvalRef === 'skill-approval',
+      verifyProfessionalPublication: ({ operation, publicationId, candidateHash, approvalRef }) => {
+        const publication = publications.get(publicationId);
+        const expected = operation === 'retire' ? publication?.candidateHash : publication?.candidate?.hash;
+        return candidateHash === expected && approvalRef === 'skill-approval';
+      },
       async readNativeSkillCatalog() {
         if (catalogUnavailable) throw new Error('Fixture Native catalog unavailable');
         const skills = [];
@@ -3322,6 +3325,40 @@ test('approved guide refresh changes the same two collections and recovers a pen
     assert.equal(await readFile(rootPath(winner), 'utf8'), winner.rootSkill);
     assert.equal((await apply(racingId, 'winning-rename')).name, winner.name);
     t.diagnostic(JSON.stringify({ racedRename: error.code, replay: replay.error.code, publication: 'active', winner: winner.name }));
+
+    const original = reader.readCollectionMetadata(racingId, { limit: 10001 });
+    const temporary = prepareProfessionalSkill(winner, { id: 'temporary-review', name: 'temporary-review',
+      description: 'Inspect a synthetic record', version: '1.0.0', body: 'Inspect the record.' });
+    publications.set('split-write-publish', { publicationId: 'split-write-publish', previousHash: null,
+      candidate: temporary, reviewRef: 'skill-review', approvalRef: 'skill-approval' });
+    publications.set('split-write-retire', { publicationId: 'split-write-retire', collectionId: racingId,
+      skillId: temporary.manifest.skillId, candidateHash: temporary.hash, reviewRef: 'skill-review', approvalRef: 'skill-approval' });
+    assert.equal((await call('flowkit_publish_professional_skill', { collectionId: racingId, publicationRef: 'split-write-publish' })).discovery, 'active');
+
+    const journal = new DatabaseSync(path.join(dataDir, 'local-mcp.sqlite'));
+    try {
+      const pointer = () => JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get('native-rename-intent:' + racingId).value);
+      const receipt = id => JSON.parse(journal.prepare('SELECT value FROM local_mcp WHERE key=?').get('native-rename-projection:' + id).value);
+      const { operationId } = pointer();
+      journal.exec(`CREATE TRIGGER fixture_split_superseded_write BEFORE INSERT ON local_mcp
+        WHEN NEW.key GLOB 'native-rename-intent:*' AND json_extract(NEW.value, '$.status') = 'superseded'
+        BEGIN SELECT RAISE(ABORT, 'fixture second put fault'); END;`);
+      try {
+        await apply(racingId, 'winning-rename', undefined, true);
+        assert.equal(receipt(operationId).status, 'superseded');
+        assert.equal(pointer().status, 'active');
+        await stop();
+      } finally { journal.exec('DROP TRIGGER fixture_split_superseded_write'); }
+      await connect();
+      assert.equal(pointer().status, 'superseded');
+      assert.equal(pointer().operationId, operationId);
+      assert.equal((await call('flowkit_retire_professional_skill', { collectionId: racingId, publicationRef: 'split-write-retire' })).discovery, 'active');
+      assert.equal(authorIdentity(reader.readCollectionMetadata(racingId, { limit: 10001 })), authorIdentity(original));
+      const active = await realpath(rootPath(winner));
+      await stop(); await connect();
+      assert.equal(await realpath(rootPath(winner)), active);
+      assert.equal((await apply(racingId, 'winning-rename', undefined, true)).error.code, 'FKA_DISCOVERY_SUPERSEDED');
+    } finally { journal.close(); }
   } finally { reader.close(); }
   await stop(); await connect(false);
   const currentResources = (await client.listResources()).resources;

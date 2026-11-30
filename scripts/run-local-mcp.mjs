@@ -407,14 +407,17 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const currentKey = 'native-rename-intent:' + intent.collectionId;
       const operationKey = 'native-rename-projection:' + intent.operationId;
       const previous = get(operationKey);
-      if (previous?.status === 'superseded' || previous?.status === 'active' && intent.status === 'pending') return previous;
-      put(operationKey, intent);
-      if (initial || get(currentKey)?.operationId === intent.operationId) put(currentKey, intent);
-      return intent;
+      if (previous?.status === 'active' && intent.status === 'pending') return previous;
+      // Repair a split write without reviving the terminal receipt or replacing a newer operation.
+      const saved = previous?.status === 'superseded' ? previous : intent;
+      if (saved !== previous) put(operationKey, saved);
+      if (initial || get(currentKey)?.operationId === intent.operationId) put(currentKey, saved);
+      return saved;
     }
     function staleNativeRename(intent) {
       const current = get('native-rename-intent:' + intent.collectionId);
       return current?.operationId !== intent.operationId || current.status === 'superseded' ||
+        get('native-rename-projection:' + intent.operationId)?.status === 'superseded' ||
         authorIdentity(binding.store.readCollectionMetadata(intent.collectionId, { limit: 10001 })) !== intent.snapshotHash;
     }
     function supersedeNativeRename(intent) {
