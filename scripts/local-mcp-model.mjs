@@ -4,7 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Intent, IntentError } from '@devcodex/intent-runtime';
+import { Agent } from 'undici';
 import { createApiAgentAdapter } from '../dist/host.mjs';
+
+// Scoped to model requests. Keep connection establishment and resource-read limits.
+const modelDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+const modelFetch = (url, init) => fetch(url, { ...init, dispatcher: modelDispatcher });
 
 const intentScope = [
   'Interpret the requested workflow. Preserve explicit business steps, constraints, failure routes, callback identities, caller inputs and outputs.',
@@ -120,17 +125,20 @@ async function collectJsonResponse(response) {
   return { response, result: response.ok ? await response.json() : undefined };
 }
 
-export function localModel({ provider, model, apiKey, workspace, timeoutMs = 90000, maxTotalTokens = 64000, fetcher = fetch }) {
+export function localModel({ provider, model, apiKey, workspace, timeoutMs, maxTotalTokens = 64000, fetcher = modelFetch }) {
   if (!['codex','openai'].includes(provider)) throw new Error('Choose the codex or openai Author provider');
   if (provider === 'openai' && (!apiKey || !model)) throw new Error('Configure OPENAI_API_KEY and the local Author model');
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {
+    throw new TypeError('Local model timeout must be a positive integer within the timer range');
+  }
   const selectedModel = model || 'codex-default';
   const observed = new Map();
 
   async function complete(input, options, signal, captureTrace = false, consume, onDesignTimeout, isDesign = false, outputSchema) {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const timeout = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+    signal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout ?? new AbortController().signal;
     const notify = () => { if (signal.reason === timeout.reason) onDesignTimeout?.(); };
-    if (onDesignTimeout) signal.addEventListener('abort', notify, { once: true });
+    if (timeout && onDesignTimeout) signal.addEventListener('abort', notify, { once: true });
     try {
       signal.throwIfAborted();
       const response = provider === 'codex'
@@ -145,13 +153,13 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
       return result;
     } catch (cause) {
       // Direct model calls consume the body here to preserve timeout attribution after headers.
-      if (timeout.aborted && signal.reason === timeout.reason) {
+      if (timeout?.aborted && signal.reason === timeout.reason) {
         throw Object.assign(new Error(isDesign ? 'Design model request timed out' : 'Host model request timed out', { cause }),
           { code: isDesign ? 'FKA_DESIGN_MODEL_TIMEOUT' : 'FKA_AUTHOR_MODEL_TIMEOUT' });
       }
       throw cause;
     } finally {
-      if (onDesignTimeout) signal.removeEventListener('abort', notify);
+      if (timeout && onDesignTimeout) signal.removeEventListener('abort', notify);
     }
   }
 

@@ -9,7 +9,7 @@ export interface AuthorRequestContext {
   authorizationSnapshotRef: string;
 }
 export interface AuthorBudgetPolicy {
-  durationMs: number; maxRequests: number; maxToolCalls: number; maxIoCalls: number; maxBytes: number; maxResponseBytes: number;
+  durationMs?: number; maxRequests: number; maxToolCalls: number; maxIoCalls: number; maxBytes: number; maxResponseBytes: number;
 }
 export interface AuthorPortContext { signal: AbortSignal; requestContext: AuthorRequestContext; [key: string]: unknown }
 export interface AuthorGuardedPorts {

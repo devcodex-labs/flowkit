@@ -24,21 +24,24 @@ export const positive = (value, fallback, name) => {
 };
 
 export function budgetPolicy(options = {}, inherited = {}) {
-  const defaults = { durationMs: 300000, maxRequests: 24, maxToolCalls: 32,
+  const defaults = { durationMs: undefined, maxRequests: 24, maxToolCalls: 32,
     maxIoCalls: 96, maxBytes: 16 * 1024 * 1024, maxResponseBytes: 262144, ...inherited };
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       ![Object.prototype, null].includes(Object.getPrototypeOf(options)) ||
       Reflect.ownKeys(options).some(key => !Object.hasOwn(defaults, key))) {
     throw new TypeError('Unknown Author budget field');
   }
-  const policy = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) =>
-    [key, positive(options[key], fallback, key)]));
-  if (policy.durationMs > 2147483647) throw new TypeError('Turn duration exceeds the supported finite timer range');
+  const { durationMs: inheritedDuration, ...limits } = defaults;
+  const policy = Object.fromEntries(Object.entries(limits).map(([key, fallback]) => [key, positive(options[key], fallback, key)]));
+  if (options.durationMs !== undefined || inheritedDuration !== undefined) {
+    policy.durationMs = positive(options.durationMs, inheritedDuration, 'durationMs');
+    if (policy.durationMs > 2147483647) throw new TypeError('Turn duration exceeds the supported finite timer range');
+  }
   return policy;
 }
 
 export function newTurnBudget(policy) {
-  return { deadlineMs: Date.now() + policy.durationMs, limits: policy,
+  return { ...(policy.durationMs === undefined ? {} : { deadlineMs: Date.now() + policy.durationMs }), limits: policy,
     used: { requests: 0, toolCalls: 0, ioCalls: 0, bytes: 0 }, repairs: [], reservations: {}, toolOperations: {} };
 }
 
@@ -49,7 +52,9 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
   const guarded = (promise, kind) => promise.catch(error => { dispatchFailure ??= { error, kind }; throw error; });
   function check(turn) {
     signal.throwIfAborted();
-    if (Date.now() >= turn.budget.deadlineMs) throw authorError('author-deadline', 'Turn deadline exhausted');
+    if (turn.budget.deadlineMs !== undefined && Date.now() >= turn.budget.deadlineMs) {
+      throw authorError('author-deadline', 'Turn deadline exhausted');
+    }
     if (turn.executionToken === null || turn.status !== 'running') throw authorError('author-fenced', 'Turn execution was fenced');
   }
   async function call(kind, input, operation, supplied = {}) {

@@ -40,7 +40,7 @@ const NO_CHANGE = Symbol('no-change');
 const countsPendingCandidate = draft => !!draft && !isTerminalDraft(draft) && !draft.bodyPurged &&
   !!draft.candidate && !draft.savedReceipt;
 const turnDeadlineExpired = turn => turn.deadlineExpired === true || turn.failure?.code === 'FKA_DEADLINE' ||
-  Date.now() >= turn.budget.deadlineMs;
+  (turn.budget.deadlineMs !== undefined && Date.now() >= turn.budget.deadlineMs);
 
 function activeReviewRejection(draft) {
   if (!draft.candidate) return;
@@ -640,12 +640,18 @@ export async function createWorkflowAuthorHost(supplied) {
         return replay;
       }
       const controller = new AbortController();
-      // Keep an awaited SDK turn alive even when a Host returns only a pending Promise.
-      const deadlineController = new AbortController();
-      const deadlineTimer = setTimeout(() => deadlineController.abort(authorError('author-deadline', 'Turn deadline exhausted')),
-        Math.max(1, turn.budget.deadlineMs - Date.now()));
-      const combined = signal ? AbortSignal.any([signal, controller.signal, deadlineController.signal]) :
-        AbortSignal.any([controller.signal, deadlineController.signal]);
+      const signals = signal ? [signal, controller.signal] : [controller.signal];
+      const deadlineError = turn.budget.deadlineMs === undefined ? undefined : authorError('author-deadline', 'Turn deadline exhausted');
+      let deadlineTimer;
+      if (deadlineError) {
+        const deadlineController = new AbortController();
+        const remaining = turn.budget.deadlineMs - Date.now();
+        // Keep an explicitly timed SDK turn alive even if its Host only returns a pending Promise.
+        if (remaining <= 0) deadlineController.abort(deadlineError);
+        else deadlineTimer = setTimeout(() => deadlineController.abort(deadlineError), remaining);
+        signals.push(deadlineController.signal);
+      }
+      const combined = signals.length === 1 ? controller.signal : AbortSignal.any(signals);
       const flight = { controller, pending: new Set(), done: false, draftId: input.draftId, turnId: input.turnId,
         attemptId: turn.attemptId, token: turn.executionToken };
       const key = JSON.stringify([input.draftId, input.turnId]); flights.set(key, flight);
@@ -741,7 +747,7 @@ export async function createWorkflowAuthorHost(supplied) {
         const recordFailure = compact => mutate(input.draftId, undefined, (draft, state) => {
           const current = state.readTurn(draft.id, turn.turnId);
           if (current.attemptId !== flight.attemptId || current.result) return NO_CHANGE;
-          const deadline = combined.aborted ? combined.reason === deadlineController.signal.reason :
+          const deadline = combined.aborted ? combined.reason === deadlineError :
             error.code === 'FKA_DEADLINE' || turnDeadlineExpired(current);
           if (deadline || turnDeadlineExpired(current)) current.deadlineExpired = true;
           const code = deadline ? 'FKA_DEADLINE' : String(error.code ?? 'author-execution').slice(0, 64);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -30,6 +30,59 @@ import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runAppr
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 
 const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
+
+test('local Codex provider accepts a completed CLI turn beyond the former request deadline', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const executable = path.join(root, process.platform === 'win32' ? 'codex.exe' : 'codex');
+  await copyFile(process.execPath, executable);
+  // The fixture executable is Node. It runs its first CLI argument as a script,
+  // while production still uses the normal spawn, stdin and JSONL exit protocol.
+  await writeFile(path.join(root, 'exec'), `
+    const fs = require('node:fs');
+    process.stdin.resume();
+    process.stdin.once('end', () => {
+      fs.writeFileSync('started', '');
+      const timer = setInterval(() => {
+        if (!fs.existsSync('complete')) return;
+        clearInterval(timer);
+        console.log(JSON.stringify({type:'thread.started',thread_id:'test'}));
+        console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{}'}}));
+        console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:10,output_tokens:1}}));
+      }, 5);
+    });
+  `);
+  const cwd = process.cwd(), originalPath = process.env.PATH;
+  const timeouts = [];
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 90_000) return nativeTimeout(ms);
+    const controller = new AbortController();
+    timeouts.push(controller);
+    return controller.signal;
+  });
+  try {
+    process.chdir(root);
+    process.env.PATH = root + path.delimiter + originalPath;
+    const model = localModel({ provider: 'codex', workspace: root });
+    const pending = model.requestForExecution({ input: [{ role: 'user', content: 'Fixture' }] }, {});
+    void pending.catch(() => {});
+    for (;;) {
+      try { await lstat('started'); break; }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        await Promise.race([new Promise(resolve => setTimeout(resolve, 5)), pending]);
+      }
+    }
+    for (const timer of timeouts) timer.abort(new DOMException('Former request deadline elapsed', 'TimeoutError'));
+    await writeFile('complete', '');
+    const result = await (await pending).json();
+    assert.equal(result.id, 'codex:test');
+    assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 1 });
+  } finally {
+    process.env.PATH = originalPath;
+    process.chdir(cwd);
+  }
+});
 
 // Acceptance observes approved versions through the existing standard resource
 // inventory, not a FlowKit-specific directory query tool.
@@ -118,7 +171,7 @@ test('local service rejects unknown and invalid configuration before creating da
 test('local Author default and all-turn override budgets are persisted by the actual MCP entry', async t => {
   const root = await ownedDirectory(t);
   const credential = 'test-effective-local-budget-credential';
-  for (const [index, durationMs, expected] of [[0, undefined, [240000, 900000]], [1, 120000, [120000, 120000]]]) {
+  for (const [index, durationMs, expected] of [[0, undefined, [undefined, undefined]], [1, 120000, [120000, 120000]]]) {
     const dataDir = path.join(root, 'state-' + index);
     const modelBinding = monthlyTimesheetModel();
     modelBinding.execution.request = async () => { throw new Error('Controlled stop after admission'); };
@@ -1494,6 +1547,42 @@ async function finishedDesign(request) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
+
+test('local Design without a Host deadline completes beyond the former Design turn limit', async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'design-no-deadline-fixture';
+  const modelBinding = monthlyTimesheetModel();
+  const timers = [];
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms < 239_000 || ms > 240_000) return nativeTimeout(ms);
+    const timer = new AbortController();
+    timers.push(timer);
+    return timer.signal;
+  });
+  modelBinding.planDesign = async ({ materials }) => {
+    for (const timer of timers) timer.abort(new DOMException('Former Design deadline elapsed', 'TimeoutError'));
+    const [source] = materials;
+    return { status: 'completed', provider: 'test', model: 'test', requestId: 'fixture-design',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read source', description: 'Inspect the selected source.',
+        sources: [source.id] }], edges: [], unresolved: [],
+      coverage: [{ source: source.id, status: 'represented', reason: 'Inspected the source' }] } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  const client = new Client({ name: 'design-no-deadline-fixture', version: '1.0.0' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const input = { requestId: 'design', title: 'Design', materials: [{ id: 'source', title: 'Source', content: 'Inspect the source.' }] };
+    const response = await finishedDesign(() => client.callTool({ name: 'flowkit_create_design_diagram', arguments: input }));
+    assert.ok(!response.isError, JSON.stringify(response));
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.status, 'ready', JSON.stringify(result));
+    assert.equal(result.files.length, 1);
+  } finally { await client.close(); await service.close(); }
+});
 
 for (const scope of ['model', 'turn']) {
   test('project design preserves the ' + scope + ' timeout and resumes each attempt at most once', async t => {

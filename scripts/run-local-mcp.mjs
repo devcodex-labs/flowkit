@@ -9,7 +9,7 @@ import { createWorkflowAuthorHost } from '../dist/host.mjs';
 import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalSearchResults, professionalSelection, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
-import { during } from '../src/runtime/tasks.mjs';
+import { during, taskDeadlineSignal } from '../src/runtime/tasks.mjs';
 import { planNewCollection, verifiedCollectionPlan } from '../src/author/collections.mjs';
 import { planCollectionGeneration } from '../src/author/generation.mjs';
 import { stageCollectionForDiscovery } from '../src/author/collection-layout.mjs';
@@ -713,7 +713,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         // Keep physical ownership until the operation (including the Codex child) actually settles.
         if (!designRequests.has(key)) {
           let { attempt } = record;
-          if (attempt?.status === 'running' && (attempt.observed || attempt.deadlineMs <= Date.now())) {
+          if (attempt?.status === 'running' && (attempt.observed ||
+              (attempt.deadlineMs !== undefined && attempt.deadlineMs <= Date.now()))) {
             // An expired attempt may have been left behind by an abrupt process exit.
             attempt = { ...attempt, ...(attempt.observed ?? { status: 'timed-out', error: designTurnTimeout }) };
             put(key, { ...record, attempt });
@@ -733,14 +734,13 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           if (designRequests.size >= capacity.maxPhysicalExecutions) throw new Error('Design Author capacity is busy');
           signal?.throwIfAborted();
           layoutAbort.signal.throwIfAborted();
-          const durationMs = config.designTurnDurationMs ?? 240_000;
-          attempt ??= { id: randomUUID(), status: 'running', deadlineMs: Date.now() + durationMs };
+          const durationMs = config.designTurnDurationMs;
+          attempt ??= { id: randomUUID(), status: 'running',
+            ...(durationMs === undefined ? {} : { deadlineMs: Date.now() + durationMs }) };
           put(key, { ...record, attempt });
-          const remaining = attempt.deadlineMs - Date.now();
-          const expiresAt = performance.now() + remaining;
-          const deadline = remaining > 0 ? AbortSignal.timeout(remaining) :
-            AbortSignal.abort(new DOMException(designTurnTimeout.message, 'TimeoutError'));
-          const workSignal = AbortSignal.any([deadline, layoutAbort.signal]);
+          const expiresAt = attempt.deadlineMs === undefined ? undefined : performance.now() + attempt.deadlineMs - Date.now();
+          const deadline = attempt.deadlineMs === undefined ? undefined : taskDeadlineSignal(attempt.deadlineMs);
+          const workSignal = deadline ? AbortSignal.any([layoutAbort.signal, deadline]) : layoutAbort.signal;
           const job = { outcome: undefined, publishing: false, pending: undefined };
           function observe(status, error) {
             if (job.publishing || job.outcome) return;
@@ -749,7 +749,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             put(key, { ...get(key), attempt });
           }
           const observeHostAbort = () => {
-            if (deadline.aborted && workSignal.reason === deadline.reason) observe('timed-out', designTurnTimeout);
+            if (deadline?.aborted && workSignal.reason === deadline.reason) observe('timed-out', designTurnTimeout);
             else if (layoutAbort.signal.aborted) observe('interrupted', designInterrupted);
           };
           workSignal.addEventListener('abort', observeHostAbort, { once: true });
@@ -781,7 +781,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               function arrange(graph) {
                 if (!model.planLayout || workSignal.aborted) return;
                 if (!layoutSignal) {
-                  const layoutMs = Math.max(0, Math.min(60_000, Math.floor((expiresAt - performance.now()) / 2)));
+                  const layoutMs = expiresAt === undefined ? 60_000 :
+                    Math.max(0, Math.min(60_000, Math.floor((expiresAt - performance.now()) / 2)));
                   if (!layoutMs) return;
                   layoutSignal = AbortSignal.any([workSignal, AbortSignal.timeout(layoutMs)]);
                 }
@@ -836,7 +837,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             workSignal.throwIfAborted();
             await commitDelivery(exportDir, value.directory, files, value.hashes, designNames(value), () => {
               workSignal.throwIfAborted();
-              if (Date.now() >= attempt.deadlineMs) {
+              if (attempt.deadlineMs !== undefined && Date.now() >= attempt.deadlineMs) {
                 observe('timed-out', designTurnTimeout);
                 throw new Error(designTurnTimeout.message);
               }
@@ -858,7 +859,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             let outcome = job.outcome;
             if (!outcome && error?.code === 'FKA_DESIGN_MODEL_TIMEOUT') {
               outcome = { status: 'timed-out', error: designModelTimeout };
-            } else if (!outcome && deadline.aborted && workSignal.reason === deadline.reason) {
+            } else if (!outcome && deadline?.aborted && workSignal.reason === deadline.reason) {
               outcome = { status: 'timed-out', error: designTurnTimeout };
             } else if (!outcome && layoutAbort.signal.aborted && workSignal.reason === layoutAbort.signal.reason) {
               outcome = { status: 'interrupted', error: designInterrupted };
@@ -1057,12 +1058,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         return { id: exact.logicalId, version: exact.resolvedVersion, digest: exact.digest, source: exact.source, approved: true,
           ...(requested.source.startsWith('codex-skill:') ? { reviewMaterial: { text, contentHash: artifactDigest(text) } } : {}) };
       },
-      // The existing local authorTurnDurationMs is an explicit all-Author-turn override.
-      // Without it, normal and material-based turns keep their independent defaults.
-      budgetPolicy: { durationMs: config.authorTurnDurationMs ?? 240000, maxRequests: 8,
+      budgetPolicy: { durationMs: config.authorTurnDurationMs, maxRequests: 8,
         // The internal compile port returns a candidate with Program, Mermaid and GraphSnapshot.
         maxResponseBytes: 1024 * 1024 },
-      documentBudgetPolicy: { durationMs: config.authorTurnDurationMs ?? 900000, maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
+      documentBudgetPolicy: { maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
       execution: model.execution,
       resolveImportSource({ sourceRef }) {
         const source = trustedImport(sourceRef);
