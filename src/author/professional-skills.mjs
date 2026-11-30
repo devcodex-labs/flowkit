@@ -150,7 +150,8 @@ export async function matchProfessionalCandidates(need, entries, { selection, se
   if (hasMatch && (!selectCandidates || !remaining.some(([, entry]) => entry.unavailable))) return result();
   let selected;
   try {
-    selected = !hasMatch && remaining.length === 1 ? [remaining[0][0]] : await selectCandidates?.(need,
+    const [firstKey, firstEntry] = remaining[0];
+    selected = remaining.length === 1 && !firstEntry.unavailable ? [firstKey] : await selectCandidates?.(need,
       remaining.map(([key, { id, name, description, source }]) => ({ key, id, name, description, source })));
   } catch (error) {
     if (signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;

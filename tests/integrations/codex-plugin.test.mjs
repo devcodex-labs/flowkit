@@ -624,7 +624,7 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   const collection = { id: 'team', name: 'team-workflows', directory: 'team-workflows' };
   const entries = [];
   const receipts = new Map();
-  let errors = [];
+  let errors = [], catalogSubset;
   async function addSkill(name, description, body) {
     const folder = path.join(root, '.agents', 'skills', name);
     await mkdir(folder, { recursive: true });
@@ -637,7 +637,7 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   await addSkill('release-guard', description, body);
   const native = await createLocalCodexSkills({ workspace: root, root: path.join(root, 'generated'),
     collection, get: key => receipts.get(key), put: (key, value) => receipts.set(key, value),
-    readCatalog: async () => ({ skills: entries, errors }) });
+    readCatalog: async () => ({ skills: catalogSubset ?? entries, errors }) });
   const calls = [];
   async function verifyApplicability(_need, candidate) {
     calls.push(candidate.manifest.skillId);
@@ -693,6 +693,20 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   const unrelated = await bindProfessionalNeeds(samePurposeProposal, { ...scope, selectCandidates: () => [] });
   assert.deepEqual(unrelated.unresolvedIssues, []);
   assert.equal(unrelated.resourceRequirements[0].id, pin.id);
+  catalogSubset = [alternate];
+  let shortlisted = false;
+  const unrelatedCatalog = await native.search({ ...need, verifyApplicability, selectCandidates: (_need, [entry]) => {
+    shortlisted = true;
+    assert.equal(entry.id, alternate.name);
+    return [];
+  } });
+  assert.equal(shortlisted, true, 'Apply purpose selection even to a lone unreadable candidate');
+  assert.equal(unrelatedCatalog.complete, false);
+  assert.equal(unrelatedCatalog.unresolvedCandidates, undefined);
+  const relatedCatalog = await native.search({ ...need, verifyApplicability,
+    selectCandidates: (_need, [entry]) => [entry.key] });
+  assert.equal(relatedCatalog.unresolvedCandidates, true);
+  catalogSubset = undefined;
   const explicit = await bindProfessionalNeeds(samePurposeProposal, { ...scope, selectionFor: () => selectedPin });
   assert.deepEqual(explicit.unresolvedIssues, []);
   assert.equal(explicit.resourceRequirements[0].id, pin.id);
