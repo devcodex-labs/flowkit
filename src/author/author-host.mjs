@@ -56,6 +56,9 @@ function assertUncommittedTurn(draft, turn, decision) {
   if (turn.result || (isTerminalDraft(draft) && !reconcilingAbandonment)) {
     throw authorError('author-settlement', 'Committed turns and terminal drafts cannot be settled or retried');
   }
+  if (decision === 'confirm-result' && turn.cancelledAtVersion !== undefined) {
+    throw authorError('author-settlement', 'A cancelled Author attempt cannot promote a result');
+  }
 }
 
 /** Create one namespace-owned Author service. Host clients, credentials and permissions stay Host-owned. */
@@ -156,9 +159,13 @@ export async function createWorkflowAuthorHost(supplied) {
     const turns = state ? state.turns(draft.id, capacity.maxTurnsPerDraft + 1) :
       store.authorTransaction(state => state.turns(draft.id, capacity.maxTurnsPerDraft + 1));
     result.physicalOutstanding = turns.filter(turn => turn.physicalOutstanding).map(turn => ({ turnId: turn.turnId, attemptId: turn.attemptId }));
-    if (draft.status === 'running' && turns.some(turn => turn.status === 'running' && turn.ownerId !== ownerId &&
-      !physicalExecutions.has(JSON.stringify([meta.store_id, draft.id, turn.turnId])))) {
-      result.status = 'reconciliation-required'; result.reconciliationRequired = true;
+    if (['running', 'cancelled'].includes(draft.status)) {
+      const interrupted = turns.find(turn => turn.physicalOutstanding && turn.status === draft.status && turn.ownerId !== ownerId &&
+        !physicalExecutions.has(JSON.stringify([meta.store_id, draft.id, turn.turnId])));
+      if (interrupted) {
+        result.status = 'reconciliation-required';
+        result.reconciliationRequired = true;
+      }
     }
     if (draft.resources) result.resources = { ...select(draft.resources, ['ready', 'gap', 'options', 'hostProfile', 'safetyPolicies', 'catalogIdentity']),
       documents: draft.resources.documents?.map(item => item.evidence ?? item) ?? [],
@@ -539,7 +546,7 @@ export async function createWorkflowAuthorHost(supplied) {
           turn.consumedRetryRefs ??= {}; turn.consumedRetryRefs[input.retryRef] = attemptId;
           turn.attemptId = attemptId; turn.ownerId = ownerId; turn.executionToken = randomUUID(); turn.status = 'running'; turn.physicalOutstanding = true;
           turn.settlementReserveBytes = terminalReceiptReserve;
-          turn.retryRef = null; delete turn.result; delete turn.failure;
+          turn.retryRef = null; delete turn.result; delete turn.failure; delete turn.cancelledAtVersion;
           delete turn.preparedResult; delete turn.preparedResultHash; delete draft.recoveryRef;
           draft.activeExecution = turn.executionToken; draft.status = 'running';
           draft.reviewReceipt = null; draft.approvalReceipt = null;
@@ -756,7 +763,8 @@ export async function createWorkflowAuthorHost(supplied) {
           const observed = Object.values(current.budget.reservations);
           const unknownWrite = observed.some(item => item.sideEffectStatus === 'unknown');
           const knownWrite = observed.some(item => item.sideEffectStatus === 'known');
-          current.reconciliationRequired = unknownWrite || knownWrite || !!current.preparedResult || error.code === 'FKA_RECONCILIATION_REQUIRED';
+          current.reconciliationRequired = unknownWrite || knownWrite ||
+            (current.cancelledAtVersion === undefined && !!current.preparedResult) || error.code === 'FKA_RECONCILIATION_REQUIRED';
           if (current.reconciliationRequired) draft.reconciliationRequired = true;
           if (draft.activeExecution === turn.executionToken) {
             draft.activeExecution = null; draft.status = current.reconciliationRequired ? 'reconciliation-required' : deadline ? 'needs-revision' : combined.aborted ? 'cancelled' : (error.outcome ??
@@ -887,14 +895,32 @@ export async function createWorkflowAuthorHost(supplied) {
     retireProfessionalSkill: (input, context, signal) => changeProfessionalSkill(input, 'retire', context, signal),
     async cancelTurn(input, currentRequestContext, signal) {
       const draft = read(input.draftId); await authorize('cancel', draft.collectionId, currentRequestContext, signal, { draftId: draft.id });
-      const result = mutate(draft.id, input.expectedStateVersion, (current, state) => {
+      if (!Number.isSafeInteger(input.expectedStateVersion) || input.expectedStateVersion < 1) throw authorError('author-input', 'An exact draft stateVersion is required');
+      let flight;
+      const result = mutate(draft.id, undefined, (current, state) => {
         const turn = state.readTurn(draft.id, input.turnId);
         if (!turn) throw authorError('author-turn-missing', 'Turn is unknown');
+        if (turn.cancelledAtVersion === input.expectedStateVersion) return NO_CHANGE;
+        if (current.stateVersion !== input.expectedStateVersion) throw authorError('author-conflict', 'Draft stateVersion changed');
         if (turn.result || turn.status === 'cancelled' && turn.executionToken === null) return NO_CHANGE;
-        const token = turn.executionToken; turn.executionToken = null; turn.status = 'cancelled'; state.writeTurn(turn);
-        if (current.activeExecution === token) { current.activeExecution = null; current.status = 'cancelled'; }
+        if (turn.status !== 'running' || !turn.executionToken || current.activeExecution !== turn.executionToken) {
+          throw authorError('author-conflict', 'Turn is no longer active');
+        }
+        flight = physicalExecutions.get(JSON.stringify([meta.store_id, draft.id, input.turnId]));
+        if (flight?.attemptId !== turn.attemptId) throw authorError('author-reconcile', 'Reconcile the interrupted Author turn');
+        const externalEffect = Object.values(turn.budget.reservations).some(item => item.sideEffectStatus !== 'none');
+        turn.cancelledAtVersion = input.expectedStateVersion;
+        turn.executionToken = null;
+        turn.status = externalEffect ? 'reconciliation-required' : 'cancelled';
+        turn.reconciliationRequired = externalEffect;
+        current.reconciliationRequired = externalEffect;
+        current.activeExecution = null;
+        current.status = turn.status;
+        if (externalEffect) current.recoveryRef = { turnId: turn.turnId, attemptId: turn.attemptId };
+        else delete current.recoveryRef;
+        state.writeTurn(turn);
       });
-      physicalExecutions.get(JSON.stringify([meta.store_id, draft.id, input.turnId]))?.controller.abort(authorError('author-cancelled', 'Host cancelled turn'));
+      flight?.controller.abort(authorError('author-cancelled', 'Host cancelled turn'));
       return result;
     },
     async settleTurn(input, currentRequestContext, signal) {

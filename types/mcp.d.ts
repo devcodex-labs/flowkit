@@ -52,6 +52,8 @@ export interface FlowkitMcpOptions {
       ({ materials: FlowkitAuthoringMaterial[]; sources?: never } |
         { sources: Exclude<FlowkitMaterialSource, { kind: 'design' }>[]; materials?: never }),
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
+    cancelDesign?(input: { collectionId: string; requestId: string; attemptId: string },
+      context: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
     relayout?(input: { collectionId: string; draftId: string; candidateHash: string; expectedLayoutRevision: string; requestId: string },
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
     export(input: { collectionId: string; draftId: string; candidateHash: string } &

@@ -521,7 +521,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
       model: process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'], apiKey: process.env.OPENAI_API_KEY, workspace: modelWorkspace });
-    if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs);
+    if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs, config.authorTaskTimeoutMs);
     const modelLayoutCalls = new Set();
     const runLocalModel = (operation, signal) => runModelInSlot(operation, signal, modelLayoutCalls, capacity.maxPhysicalExecutions);
     const planLayout = input => runLocalModel(() => model.planLayout(input), input.signal);
@@ -674,6 +674,27 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const designTurnTimeout = { code: 'FKA_DESIGN_TURN_TIMEOUT', message: 'Design turn timed out' };
     const designModelTimeout = { code: 'FKA_DESIGN_MODEL_TIMEOUT', message: 'Design model request timed out' };
     const designInterrupted = { code: 'FKA_DESIGN_INTERRUPTED', message: 'The local Host stopped the Design turn' };
+    const designCancelled = { code: 'FKA_DESIGN_CANCELLED', message: 'The operator cancelled the Design attempt' };
+
+    function cancelDesign({ collectionId: targetCollectionId, requestId, attemptId }, requestContext, signal) {
+      signal?.throwIfAborted();
+      assertGranted(targetCollectionId, requestContext);
+      const key = journalKey('design', requestContext, targetCollectionId, requestId);
+      const record = get(key);
+      if (!ownsDesign(record, requestContext, targetCollectionId) || record.attempt?.id !== attemptId) {
+        throw materialError('FKA_DESIGN_ATTEMPT_UNAVAILABLE', 'The exact Design attempt is unavailable');
+      }
+      const active = designRequests.get(key);
+      const { attempt } = record;
+      if (attempt.status !== 'cancelled' && attempt.observed?.status !== 'cancelled') {
+        if (!active || active.outcome || active.publishing) {
+          throw materialError('FKA_CONFLICT', 'The Design attempt is no longer cancellable');
+        }
+        active.cancel();
+      }
+      return { status: 'cancelled', requestId, attemptId, error: designCancelled,
+        ...(active ? { draining: true } : { resumeToken: attemptId }) };
+    }
 
     async function createDesign({ collectionId: targetCollectionId, requestId, title, materials, sources, resumeToken }, requestContext, signal) {
       assertGranted(targetCollectionId, requestContext);
@@ -707,9 +728,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
       const result = record.result;
       if (!result) {
-        const running = { status: 'running', requestId };
         const active = designRequests.get(key);
-        if (active?.outcome) return { ...active.outcome, requestId, draining: true };
+        if (active?.outcome) return { ...active.outcome, requestId, attemptId: record.attempt.id, draining: true };
         // Keep physical ownership until the operation (including the Codex child) actually settles.
         if (!designRequests.has(key)) {
           let { attempt } = record;
@@ -720,10 +740,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             put(key, { ...record, attempt });
           }
           if (attempt && attempt.status !== 'running') {
-            if (resumeToken !== attempt.id) return { status: attempt.status, requestId, error: attempt.error, resumeToken: attempt.id };
+            if (resumeToken !== attempt.id) return { status: attempt.status, requestId, attemptId: attempt.id,
+              error: attempt.error, resumeToken: attempt.id };
             attempt = undefined;
           } else if (resumeToken !== undefined) {
-            if (attempt) return running;
+            if (attempt) return { status: 'running', requestId, attemptId: attempt.id };
             throw materialError('FKA_DESIGN_RESUME_UNAVAILABLE', 'No Design attempt is available to resume');
           }
           const failure = designFailures.get(key);
@@ -740,13 +761,21 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           put(key, { ...record, attempt });
           const expiresAt = attempt.deadlineMs === undefined ? undefined : performance.now() + attempt.deadlineMs - Date.now();
           const deadline = attempt.deadlineMs === undefined ? undefined : taskDeadlineSignal(attempt.deadlineMs);
-          const workSignal = deadline ? AbortSignal.any([layoutAbort.signal, deadline]) : layoutAbort.signal;
-          const job = { outcome: undefined, publishing: false, pending: undefined };
+          const cancellation = new AbortController();
+          const signals = [layoutAbort.signal, cancellation.signal];
+          if (deadline) signals.push(deadline);
+          const workSignal = AbortSignal.any(signals);
+          const job = { outcome: undefined, publishing: false, pending: undefined, cancel() {
+            observe('cancelled', designCancelled);
+            cancellation.abort(materialError(designCancelled.code, designCancelled.message));
+          } };
           function observe(status, error) {
             if (job.publishing || job.outcome) return;
-            job.outcome = { status, error };
-            attempt = { ...attempt, observed: job.outcome };
-            put(key, { ...get(key), attempt });
+            const outcome = { status, error };
+            const observed = { ...attempt, observed: outcome };
+            put(key, { ...get(key), attempt: observed });
+            attempt = observed;
+            job.outcome = outcome;
           }
           const observeHostAbort = () => {
             if (deadline?.aborted && workSignal.reason === deadline.reason) observe('timed-out', designTurnTimeout);
@@ -761,7 +790,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               const original = new Map(materials.map(material => [material.id, artifactDigest(material.content)]));
               const sections = await collectDesignSections({ title, materials, signal: workSignal,
                 modelIdentity: identity, plan: input => model.planDesign({
-                  ...input, onTimeout: () => observe('timed-out', designModelTimeout)
+                  ...input, onTimeout: () => {
+                    observe('timed-out', designModelTimeout);
+                    if (job.outcome?.error === designModelTimeout) {
+                      cancellation.abort(materialError(designModelTimeout.code, designModelTimeout.message));
+                    }
+                  }
                 }),
                 load: section => get(key + ':' + section),
                 save: (section, receipt) => put(key + ':' + section, receipt),
@@ -786,7 +820,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
                   if (!layoutMs) return;
                   layoutSignal = AbortSignal.any([workSignal, AbortSignal.timeout(layoutMs)]);
                 }
-                return arrangeDesign(graph, layoutSignal);
+                const key = 'design-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
+                return waitForLayout(key, graph, layoutSignal);
               }
               let project, viewLayout, layoutSource = 'fallback';
               if (canvas) {
@@ -880,7 +915,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           job.pending = pending;
           designRequests.set(key, job);
         }
-        return running;
+        return { status: 'running', requestId, attemptId: get(key).attempt.id };
       }
       signal?.throwIfAborted();
       if (selection.some(source => source.kind === 'material')) {
@@ -892,34 +927,25 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const { hashes: _hashes, ...rest } = result;
       return { status: 'ready', ...rest, designRef: ref, files };
     }
-    async function arrangeDesign(graph, signal) {
-      if (signal.aborted) return;
-      let expire;
-      const expired = new Promise(resolve => {
-        expire = () => resolve(undefined);
-        signal.addEventListener('abort', expire, { once: true });
-      });
+    async function waitForLayout(key, graph, signal) {
       try {
-        const key = 'design-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
-        return await Promise.race([layoutRequest(key, graph, signal), expired]);
-      } finally {
-        signal.removeEventListener('abort', expire);
+        return await during(signal, () => layoutRequest(key, graph, signal));
+      } catch {
+        return { reason: signal.reason?.name === 'TimeoutError' ? 'layout-deadline' : 'layout-unavailable' };
       }
     }
-    function layoutRequest(key, graph, optionalDeadline) {
+    function layoutRequest(key, graph, signal) {
       const cached = get(key);
       if (cached) return cached;
       let pending = layoutRequests.get(key);
       if (!pending && !layoutAbort.signal.aborted && layoutRequests.size < capacity.maxPhysicalExecutions) {
-        const deadline = optionalDeadline ?? AbortSignal.timeout(240_000);
-        const signal = AbortSignal.any([layoutAbort.signal, deadline]);
         pending = Promise.resolve().then(async () => {
           const result = await generateLayout(graph, defaultLayout(graph), planLayout, signal);
           signal.throwIfAborted();
           if (!result.layout) return result;
           return insert(key, { ...result, graphDigest: graph.graphDigest, layoutContractHash,
             layoutHash: artifactDigest(JSON.stringify(result.layout)) });
-        }).catch(() => ({ reason: deadline.aborted ? 'layout-deadline' : 'layout-unavailable' }))
+        }).catch(() => ({ reason: signal.reason?.name === 'TimeoutError' ? 'layout-deadline' : 'layout-unavailable' }))
           .finally(() => layoutRequests.delete(key));
         layoutRequests.set(key, pending);
       }
@@ -929,7 +955,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const selectionKey = selectedLayoutKey(hash);
       if (get(selectionKey) || !authorized || !model.planLayout || layoutAbort.signal.aborted) return;
       const key = 'preview-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
-      const cached = await layoutRequest(key, graph);
+      const cached = await waitForLayout(key, graph, AbortSignal.any([layoutAbort.signal, AbortSignal.timeout(60_000)]));
       if (layoutAbort.signal.aborted) return;
       insert(selectionKey, cached?.layout ? { source: 'model', key } :
         { source: 'fallback', reason: cached?.reason, receipts: cached?.receipts ?? [] });
@@ -1239,7 +1265,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const graph = checkCandidate(draft.candidate);
       const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' +
         artifactDigest(operationKey.startsWith('relayout-v2:') ? operationKey : requestId);
-      const planned = await layoutRequest(key, graph);
+      const planned = await waitForLayout(key, graph, AbortSignal.any([layoutAbort.signal, AbortSignal.timeout(240_000)]));
       draft = await readDraft(draftId, candidateHash, signal, requestContext, targetCollectionId);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
       if (layoutAbort.signal.aborted) throw new Error('布局服务已停止。');
@@ -1512,6 +1538,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const attempt = recoveryAttempt(draft);
       return { id: draft.id, draftId: draft.id, stateVersion: draft.stateVersion, status: draft.status,
         collectionId: draft.collectionId, previousHash: draft.previousHash, questions: draft.questions,
+        ...(draft.physicalOutstanding.length ? { physicalOutstanding: draft.physicalOutstanding } : {}),
+        ...(draft.pendingTurnIds?.length ? { pendingTurnIds: draft.pendingTurnIds } : {}),
         diagnostics: draft.diagnostics?.map(({ code, message }) => ({ code, message })),
         review: publicReview({ receipt: draft.reviewReceipt, rejection: draft.reviewRejection }),
         ...(draft.documentProgress ? { documentProgress: draft.documentProgress } : {}),
@@ -1576,7 +1604,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             runLocalModel(() => model.execution.request(body, { signal: selected }), selected) });
           return { ...discovery, hostBindings };
         } } : {}),
-        ...(model.planDesign ? { design: createDesign } : {}),
+        ...(model.planDesign ? { design: createDesign, cancelDesign } : {}),
         ...(model.planLayout ? { relayout: relayoutCandidate } : {}) } } : null);
 
     async function web(req, res) {

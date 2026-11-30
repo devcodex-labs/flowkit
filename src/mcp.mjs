@@ -45,6 +45,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   const server = new McpServer({ name: 'flowkit', version: '1.0.0' }, workflowUi ? {
     instructions: 'Use flowkit_start_workflow to create a draft, then flowkit_prepare_workflow with a turn to clarify or compile. ' +
       'When preparation returns a running draft, use flowkit_get_workflow_draft with its ID to get the result. ' +
+      (authorHost?.cancelTurn ? 'For an explicit request to stop an active Author turn, use flowkit_cancel_workflow_turn with its current state version. ' : '') +
       (workflowUi.recover ? 'For a draft with recovery information, use flowkit_recover_workflow before sending another turn. ' : '') +
       'Open the candidate preview for visual review and user confirmation. Use flowkit_export_workflow for the three files and ' +
       'flowkit_add_workflow only for an explicit request to add the exact candidate or import a selected source. ' +
@@ -103,7 +104,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     return { ...response(text), isError: true };
   }
 
-  const draftResponses = new Set(['flowkit_start_workflow', 'flowkit_prepare_workflow', 'flowkit_get_workflow_draft', 'flowkit_recover_workflow']);
+  const draftResponses = new Set(['flowkit_start_workflow', 'flowkit_prepare_workflow', 'flowkit_get_workflow_draft', 'flowkit_recover_workflow', 'flowkit_cancel_workflow_turn']);
   function responseError(name, input, result, error) {
     let recovery, sideEffectStatus;
     if (name === 'flowkit_publish_candidate' && result?.publicationId === input.publicationId && result.status === 'saved') {
@@ -201,7 +202,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     z.object({ kind: z.literal('design'), ref: id, sha256: hash, groupId: id.optional() }).strict()
   ])).min(1).max(6);
   const sourceOptions = workflowUi?.authoringMaterials ? { sources: materialSources.optional() } : {};
-  tool('flowkit_prepare_workflow', 'Compile a Host-selected planned input into a reviewable Workflow Skill candidate.',
+  tool('flowkit_prepare_workflow', 'Prepare a reviewable Workflow Skill candidate. An accepted turn can be read by draft ID after disconnect.',
     { collectionId: id, ...(workflowUi ? { inputRef: id.optional(), turn: turn.optional() } : { inputRef: id }), ...sourceOptions },
     async ({ collectionId, inputRef, turn, sources }, { signal }) => {
       signal.throwIfAborted();
@@ -286,7 +287,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   }
 
   if (workflowUi) {
-    if (workflowUi.design) tool('flowkit_create_design_diagram', 'Create one source-backed offline project design HTML. Poll running or draining with the same request ID and sources. Continue only with the resumeToken returned after physical cleanup.',
+    if (workflowUi.design) tool('flowkit_create_design_diagram', 'Create one source-backed offline project design HTML. Poll running or draining with the same request ID and sources. Use the attempt ID to request cancellation. Continue only with the resumeToken returned after physical cleanup.',
       { collectionId: id, requestId: id, title: z.string().trim().min(1).max(120), materials: z.array(material.strict()).min(1).optional(),
         resumeToken: id.optional(),
         sources: z.array(z.discriminatedUnion('kind', [material.extend({ kind: z.literal('text') }).strict(),
@@ -294,9 +295,19 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         if (Boolean(input.materials) === Boolean(input.sources)) throw new Error('Provide exactly one materials or sources selection');
         return workflowUi.design(input, requestContext, ctx.signal);
       });
-    tool('flowkit_get_workflow_draft', 'Read the current candidate and its preview after a user decision.',
+    if (workflowUi.cancelDesign) tool('flowkit_cancel_design_attempt', 'Request cancellation of an exact running Design attempt. Poll the original request to observe physical cleanup.',
+      { collectionId: id, requestId: id, attemptId: id }, (input, ctx) => workflowUi.cancelDesign(input, requestContext, ctx.signal));
+    tool('flowkit_get_workflow_draft', 'Read the current draft, including turn progress, physical cleanup and any candidate preview.',
       { collectionId: id, draftId: id }, async ({ collectionId, draftId }, ctx) =>
         draftView(await exactDraft(collectionId, draftId, ctx.signal)), true);
+    if (typeof authorHost?.cancelTurn === 'function') {
+      tool('flowkit_cancel_workflow_turn', 'Request cancellation of an active Author turn. Read the same draft to observe physical cleanup or reconciliation.',
+        { collectionId: id, draftId: id, turnId: id, expectedStateVersion: z.number().int().positive() },
+        async ({ collectionId, ...input }, ctx) => {
+          await exactDraft(collectionId, input.draftId, ctx.signal);
+          return draftView(await author().cancelTurn(input, requestContext, ctx.signal));
+        });
+    }
     if (workflowUi.recover) {
       tool('flowkit_recover_workflow', 'Reconcile an interrupted local Author draft without replaying unknown effects.',
         { collectionId: id, draftId: id, expectedStateVersion: z.number().int().positive() },

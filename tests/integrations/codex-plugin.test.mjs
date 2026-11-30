@@ -171,10 +171,31 @@ test('local service rejects unknown and invalid configuration before creating da
 test('local Author default and all-turn override budgets are persisted by the actual MCP entry', async t => {
   const root = await ownedDirectory(t);
   const credential = 'test-effective-local-budget-credential';
+  let now = Date.now(), advanced = false;
+  t.mock.method(Date, 'now', () => now);
   for (const [index, durationMs, expected] of [[0, undefined, [undefined, undefined]], [1, 120000, [120000, 120000]]]) {
     const dataDir = path.join(root, 'state-' + index);
     const modelBinding = monthlyTimesheetModel();
-    modelBinding.execution.request = async () => { throw new Error('Controlled stop after admission'); };
+    const request = modelBinding.execution.request;
+    modelBinding.execution.request = async input => {
+      if (durationMs !== undefined) throw new Error('Controlled stop after admission');
+      const task = input.prepared?.task;
+      let result;
+      if (task?.node.id === 'document-extract') {
+        if (!advanced) { now += 901_000; advanced = true; }
+        assert.equal(Object.hasOwn(task.execution, 'deadlineMs'), false);
+        result = { sectionId: task.input.id, classification: 'mixed', rules: ['Inspect the source'], links: [] };
+      } else if (task?.node.id === 'document-merge') {
+        result = { rules: ['Inspect and verify the copy'], links: [] };
+      } else if (task?.node.id === 'document-review') {
+        const { source, candidateHash, graphDigest, witness } = task.input;
+        result = { sectionId: source.id, candidateHash, graphDigest, passed: true, nodeIds: ['input'],
+          coverage: { nodes: witness.nodes.map((_, i) => i), edges: witness.edges.map((_, i) => i) }, findings: [] };
+      } else {
+        return request(input);
+      }
+      return { status: 'succeeded', result, events: [] };
+    };
     const service = await startLocalMcp({ listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports-' + index),
       ...(durationMs === undefined ? {} : { authorTurnDurationMs: durationMs }) }, { credential, modelBinding });
     const client = new Client({ name: 'local-budget-test', version: '1.0.0' });
@@ -183,7 +204,7 @@ test('local Author default and all-turn override budgets are persisted by the ac
         requestInit: { headers: { authorization: 'Bearer ' + credential } }
       }));
       for (const [turnId, sources] of [['ordinary', undefined], ['material', ['first', 'second'].map(id =>
-        ({ kind: 'text', id, title: id, content: 'x'.repeat(11500) }))]]) {
+        ({ kind: 'text', id, title: id, content: 'Inspect the source.\n'.repeat(575) }))]]) {
         const started = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
           requestId: turnId, goal: 'Inspect', operation: 'create', executionMode: 'standard'
         } });
@@ -193,17 +214,31 @@ test('local Author default and all-turn override budgets are persisted by the ac
           draftId: draft.id, turnId, expectedStateVersion: draft.stateVersion, input: 'Inspect'
         }, ...(sources ? { sources } : {}) } });
         assert.ok(!admitted.isError, JSON.stringify(admitted));
+        let state = JSON.parse(admitted.content[0].text);
+        if (durationMs === undefined) {
+          for (let i = 0; state.status === 'running' && i < 100; i++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+            const read = await client.callTool({ name: 'flowkit_get_workflow_draft', arguments: { draftId: draft.id } });
+            assert.ok(!read.isError, JSON.stringify(read));
+            state = JSON.parse(read.content[0].text);
+          }
+          assert.equal(state.status, 'candidate-ready', JSON.stringify(state.diagnostics));
+          if (sources) assert.equal(state.documentProgress.reviewed, state.documentProgress.sections);
+        }
       }
       const db = new DatabaseSync(path.join(dataDir, 'author.sqlite'));
       try {
-        const limits = id => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id=?').get(id).payload).budget.limits;
-        const ordinary = limits('ordinary'), material = limits('material');
+        const budget = id => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id=?').get(id).payload).budget;
+        assert.deepEqual([Object.hasOwn(budget('ordinary'), 'deadlineMs'), Object.hasOwn(budget('material'), 'deadlineMs')],
+          [durationMs !== undefined, durationMs !== undefined]);
+        const ordinary = budget('ordinary').limits, material = budget('material').limits;
         assert.deepEqual([ordinary.durationMs, material.durationMs], expected);
         assert.deepEqual([ordinary.maxRequests, material.maxRequests], [8, 168]);
         assert.equal(material.maxBytes, 48 * 1024 * 1024);
       } finally { db.close(); }
     } finally { await client.close(); await service.close(); }
   }
+  assert.equal(advanced, true);
 });
 
 test('local model queue cancellation does not release an outstanding physical slot', { timeout: 10000 }, async () => {
@@ -538,6 +573,26 @@ test('Graph phase deadline and parent cancellation do not release a real model s
         await Promise.allSettled([matched, result, physical, queued]);
       }
     }
+  } finally { await graph.registry.close(); }
+});
+
+test('local Graph uses the public SDK match timeout for an explicit Host model policy', async t => {
+  const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
+  const graph = await createLocalCapabilityGraph(1000, 12_345);
+  const nativeTimer = globalThis.setTimeout;
+  let expire;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (ms > 12_000 && ms <= 12_345) expire = () => callback(...args);
+    return nativeTimer(callback, ms, ...args);
+  });
+  try {
+    const result = graph.match('Draft a workflow', { request: (_body, { signal }) => {
+      assert.equal(typeof expire, 'function');
+      expire();
+      signal.throwIfAborted();
+    } });
+    await assert.rejects(result, { code: 'CG_MODEL_TIMEOUT' });
+    await assert.rejects(graph.registry.match({ input: 'Draft a workflow' }, { timeoutMs: 0 }), { code: 'CG_INPUT_INVALID' });
   } finally { await graph.registry.close(); }
 });
 
@@ -1548,6 +1603,159 @@ async function finishedDesign(request) {
   }
 }
 
+test('accepted Author turns survive disconnect and an exact MCP cancel fences the physical attempt', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'author-cancel-fixture-token';
+  const modelBinding = monthlyTimesheetModel();
+  const raw = modelBinding.execution.request;
+  let entered = Promise.withResolvers(), release = Promise.withResolvers(), calls = 0, now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  modelBinding.execution.request = async (input, options) => {
+    if (input.flowkitIntent) {
+      calls++;
+      entered.resolve(options.signal);
+      await release.promise;
+    }
+    return raw(input, options);
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  let client, pending;
+  const connect = async () => {
+    client = new Client({ name: 'author-cancel-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  };
+  async function call(name, args, expectError = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, expectError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  const start = requestId => call('flowkit_start_workflow', { requestId, goal: '月度工时', operation: 'create' });
+  const prepare = (draft, turnId) => client.callTool({ name: 'flowkit_prepare_workflow', arguments: { turn: {
+    draftId: draft.id, turnId, expectedStateVersion: draft.stateVersion, input: '核对工时并验证副本。'
+  } } }).catch(() => {});
+  const read = draft => call('flowkit_get_workflow_draft', { draftId: draft.id });
+  async function readWhen(draft, predicate) {
+    for (let i = 0; i < 100; i++) {
+      const result = await read(draft);
+      if (predicate(result)) return result;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Did not observe the expected Author state');
+  }
+  try {
+    await connect();
+    const first = await start('first');
+    pending = prepare(first, 'generate');
+    const survivor = await entered.promise;
+    await client.close();
+    await pending;
+    await connect();
+    const running = await read(first);
+    assert.equal(running.status, 'running');
+    assert.equal(running.physicalOutstanding[0].turnId, 'generate');
+    now += 901_000;
+    assert.equal(survivor.aborted, false);
+    release.resolve();
+    const completed = await readWhen(first, value => value.status !== 'running');
+    assert.equal(completed.status, 'candidate-ready', JSON.stringify(completed));
+
+    entered = Promise.withResolvers();
+    release = Promise.withResolvers();
+    const second = await start('second');
+    pending = prepare(second, 'cancel-me');
+    const cancelledSignal = await entered.promise;
+    const active = await read(second);
+    const identity = { draftId: second.id, turnId: 'cancel-me', expectedStateVersion: active.stateVersion };
+    const cancel = args => call('flowkit_cancel_workflow_turn', args);
+    await call('flowkit_cancel_workflow_turn', { ...identity, collectionId: 'another-collection' }, true);
+    await call('flowkit_cancel_workflow_turn', { ...identity, turnId: 'other-turn' }, true);
+    await call('flowkit_cancel_workflow_turn', { ...identity, expectedStateVersion: active.stateVersion - 1 }, true);
+    assert.equal(cancelledSignal.aborted, false);
+    const cancelled = await cancel(identity);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.deepEqual(cancelled.physicalOutstanding, active.physicalOutstanding);
+    assert.equal(cancelledSignal.reason.code, 'FKA_CANCELLED');
+    assert.equal((await cancel(identity)).status, 'cancelled');
+    assert.deepEqual(await read(first), completed);
+    release.resolve();
+    await pending;
+    const done = await readWhen(second, value => !value.physicalOutstanding);
+    assert.equal(done.status, 'cancelled');
+    assert.equal(done.candidate, undefined);
+    assert.deepEqual(await cancel(identity), done);
+    assert.equal(calls, 2);
+  } finally {
+    release.resolve();
+    await client?.close();
+    await pending;
+    assert.equal((await service.close()).closed, true);
+  }
+});
+
+test('MCP can cancel one Design attempt without releasing it early or replaying it', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'design-cancel-fixture-token';
+  const modelBinding = monthlyTimesheetModel();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  modelBinding.planDesign = async ({ materials: [source], signal }) => {
+    if (++calls === 1) { entered.resolve(signal); await release.promise; }
+    return { status: 'completed', provider: 'test', model: 'test', requestId: 'fixture-design',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read source', description: 'Inspect the selected source.',
+        sources: [source.id] }], edges: [], unresolved: [],
+      coverage: [{ source: source.id, status: 'represented', reason: 'Inspected the source' }] } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  const client = new Client({ name: 'design-cancel-fixture', version: '1.0.0' });
+  async function call(name, args, expectError = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, expectError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const input = { requestId: 'first', title: 'Design', materials: [{ id: 'source', title: 'Source', content: 'Inspect the source.' }] };
+    const request = (args = input) => call('flowkit_create_design_diagram', args);
+    const running = await request();
+    const physical = await entered.promise;
+    const identity = { requestId: input.requestId, attemptId: running.attemptId };
+    const cancel = args => call('flowkit_cancel_design_attempt', args);
+    await call('flowkit_cancel_design_attempt', { ...identity, collectionId: 'another-collection' }, true);
+    await call('flowkit_cancel_design_attempt', { ...identity, attemptId: 'other-attempt' }, true);
+    assert.equal(physical.aborted, false);
+    const cancelled = await cancel(identity);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.draining, true);
+    assert.equal(cancelled.error.code, 'FKA_DESIGN_CANCELLED');
+    assert.equal(physical.reason.code, 'FKA_DESIGN_CANCELLED');
+    assert.deepEqual(await cancel(identity), cancelled);
+    assert.deepEqual(await request(), cancelled);
+    const unaffected = { ...input, requestId: 'second' };
+    for (let result; !result || result.status === 'running';) {
+      result = await request(unaffected);
+      if (result.status !== 'running') assert.equal(result.status, 'ready');
+    }
+    assert.equal(calls, 2);
+    release.resolve();
+    let done;
+    for (let i = 0; i < 100; i++) {
+      done = await request();
+      if (!done.draining) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(done.status, 'cancelled');
+    assert.equal(done.resumeToken, running.attemptId);
+    assert.deepEqual(await cancel(identity), done);
+    assert.equal(calls, 2);
+  } finally { release.resolve(); await client.close(); assert.equal((await service.close()).closed, true); }
+});
+
 test('local Design without a Host deadline completes beyond the former Design turn limit', async t => {
   const root = await ownedDirectory(t);
   const credential = 'design-no-deadline-fixture';
@@ -1652,7 +1860,10 @@ for (const scope of ['model', 'turn']) {
     const expectedCode = scope === 'model' ? 'FKA_DESIGN_MODEL_TIMEOUT' : 'FKA_DESIGN_TURN_TIMEOUT';
 
     await connect();
-    assert.deepEqual(read(await request()), { status: 'running', requestId: input.requestId });
+    const admission = read(await request());
+    assert.equal(admission.status, 'running');
+    assert.equal(admission.requestId, input.requestId);
+    assert.ok(admission.attemptId);
     const first = read(await finishedDesign(request));
     assert.equal(first.status, 'timed-out');
     assert.equal(first.error.code, expectedCode);
@@ -1847,7 +2058,7 @@ for (const grouped of [false, true]) {
     // Only intercept the fixture's optional half-turn deadline after Design planning.
     // The parent deadline and unrelated transport timers remain real.
     const timeout = t.mock.method(AbortSignal, 'timeout', duration => {
-      if (modelCalls && duration >= parentDuration / 4 && duration <= parentDuration / 2) {
+      if (modelCalls && (grouped ? duration >= parentDuration / 4 && duration <= parentDuration / 2 : duration === 60_000)) {
         layoutDeadlines++;
         return optionalDeadline.signal;
       }
@@ -1883,7 +2094,8 @@ for (const grouped of [false, true]) {
     };
     const token = 'test-design-layout-timeout';
     service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
-      exportDir: path.join(root, 'exports'), designTurnDurationMs: parentDuration }, { credential: token, modelBinding: model });
+      exportDir: path.join(root, 'exports'), ...(grouped ? { designTurnDurationMs: parentDuration } : {}) },
+    { credential: token, modelBinding: model });
     client = new Client({ name: 'flowkit-design-timeout-test', version: '1.0.0' });
     await client.connect(new StreamableHTTPClientTransport(new URL(service.url), { requestInit: { headers: { authorization: 'Bearer ' + token } } }));
     const arguments_ = { requestId: 'design-layout-timeout', title: 'Request', materials: [{ id: 'guide', title: 'Guide', content: 'Read' }] };
@@ -2082,7 +2294,9 @@ test('project design resumes authorized persisted fragments and delivers one com
   }
   await connect();
   const pending = JSON.parse((await request(input)).content[0].text);
-  assert.deepEqual(pending, { status: 'running', requestId: input.requestId });
+  assert.equal(pending.status, 'running');
+  assert.equal(pending.requestId, input.requestId);
+  assert.ok(pending.attemptId);
   assert.equal((await create(input)).isError, true);
   await noDelivery();
   const first = [...stats.keys()][0];
@@ -2196,17 +2410,26 @@ test('automatic layout keeps a parallel repair subtree in its loop without chang
   assert.deepEqual(new Set(layout.edges.map(edge => edge.edgeId)), new Set(referenceEdges.map(edge => edge.edgeId)));
 });
 
-test('relayout is versioned and idempotent and preserves old signed downloads on failure and restart', async t => {
+test('relayout is versioned and idempotent and preserves old signed downloads on failure and restart', { timeout: 15000 }, async t => {
   let service, client;
-  t.after(async () => { await client?.close(); await service?.close(); });
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await client?.close(); await service?.close(); });
   const root = await ownedDirectory(t);
   const config = { listen: { port: 0 }, dataDir: path.join(root, 'data'), exportDir: path.join(root, 'output') };
   const credential = 'fixture-credential-for-explicit-relayout';
   const modelBinding = monthlyTimesheetModel();
-  let calls = 0, available = false;
-  modelBinding.planLayout = async ({ input }) => {
+  let calls = 0, available = false, stalled = false;
+  const deadline = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => stalled && ms === 240_000 ? deadline.signal : nativeTimeout(ms));
+  modelBinding.planLayout = async ({ input, signal }) => {
     const generation = ++calls;
     if (!available) throw new Error('fixture model unavailable');
+    if (stalled) {
+      setImmediate(() => deadline.abort(new DOMException('Controlled explicit layout deadline', 'TimeoutError')));
+      await release.promise;
+      assert.equal(signal.reason, deadline.signal.reason);
+    }
     await new Promise(resolve => setTimeout(resolve, 10));
     const text = JSON.stringify({ schemaVersion: input.schemaVersion, graphDigest: input.graphDigest,
       phases: [{ id: 'p', title: 'Verified layout ' + generation, direction: 'TB' }],
@@ -2265,6 +2488,18 @@ test('relayout is versioned and idempotent and preserves old signed downloads on
   const winning = JSON.parse(concurrent.find(result => !result.isError).content[0].text);
   assert.equal(winning.status, 'relayout-complete');
   assert.equal((await fetch(replacement.previewUrl, { headers: { cookie } })).status, 409);
+  stalled = true;
+  const overBudget = { ...args, requestId: 'model-stalled', expectedLayoutRevision: winning.layoutRevision };
+  const fallback = await tool('flowkit_relayout_workflow', overBudget);
+  assert.deepEqual([fallback.status, fallback.layoutRevision, fallback.reason],
+    ['relayout-failed', winning.layoutRevision, 'layout-deadline']);
+  const fallbackCalls = calls;
+  const replay = await tool('flowkit_relayout_workflow', overBudget);
+  assert.deepEqual([replay.status, replay.layoutRevision, replay.reason, replay.candidateHash],
+    [fallback.status, fallback.layoutRevision, fallback.reason, fallback.candidateHash]);
+  assert.equal(calls, fallbackCalls);
+  release.resolve();
+  stalled = false;
   available = false;
   const failed = await tool('flowkit_relayout_workflow', { ...args, requestId: 'model-failed',
     expectedLayoutRevision: winning.layoutRevision });
@@ -2881,7 +3116,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
     'const { monthlyTimesheetModel } = await import(fixtureUrl);',
     'const modelBinding = monthlyTimesheetModel();',
     'const stopAfterReservation = () => { console.log("reserved"); return new Promise(() => {}); };',
-    'if (effect === "read") modelBinding.execution.request = stopAfterReservation;',
+    'if (effect !== "write") modelBinding.execution.request = stopAfterReservation;',
     'else {',
     '  modelBinding.execution.tool = stopAfterReservation;',
     '  const createSession = modelBinding.execution.createSession;',
@@ -2924,6 +3159,13 @@ async function verifyLocalRecovery(t, interruptedEffect) {
     draftId: draft.id, turnId: 'interrupted', input: goal, expectedStateVersion: draft.stateVersion
   } } }).catch(() => {});
   assert.equal(await reserved.promise, true);
+  if (interruptedEffect === 'cancelled') {
+    const running = await tool('flowkit_get_workflow_draft', { draftId: draft.id });
+    const cancelled = await tool('flowkit_cancel_workflow_turn', { draftId: draft.id, turnId: 'interrupted',
+      expectedStateVersion: running.stateVersion });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.physicalOutstanding.length, 1);
+  }
   worker.kill();
   await closed;
   await interrupted;
@@ -2947,7 +3189,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
   }
   await tool('flowkit_recover_workflow', { ...input, expectedStateVersion: before.stateVersion - 1 }, false);
   const settled = await tool('flowkit_recover_workflow', input);
-  assert.equal(settled.status, 'failed');
+  assert.equal(settled.status, interruptedEffect === 'cancelled' ? 'cancelled' : 'failed');
   assert.equal(settled.recovery, undefined);
   assert.equal((await tool('flowkit_recover_workflow', input)).stateVersion, settled.stateVersion);
   const result = await tool('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: 'after-recovery',
@@ -2956,7 +3198,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
   assert.equal(result.status, 'candidate-ready');
 }
 
-for (const interruptedEffect of ['read', 'write']) {
+for (const interruptedEffect of ['read', 'write', 'cancelled']) {
   test('local MCP recovers a stopped process only with verifiable effects: ' + interruptedEffect, { timeout: 30000 },
     t => verifyLocalRecovery(t, interruptedEffect));
 }

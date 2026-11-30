@@ -30,7 +30,7 @@ export async function readPublishedGraphDocument(url, timeoutMs, signal) {
 }
 
 /** The local Host owns model matching and authorized byte transport for FlowKit's published references. */
-export async function createLocalCapabilityGraph(resourceReadTimeoutMs) {
+export async function createLocalCapabilityGraph(resourceReadTimeoutMs, modelTimeoutMs) {
   const registry = await CapabilityGraph.open(provider);
   const host = {
     registry,
@@ -47,7 +47,10 @@ export async function createLocalCapabilityGraph(resourceReadTimeoutMs) {
         }
       } });
       try {
-        return await graph.match({ input, ...(context === undefined ? {} : { context }) }, { signal });
+        // Graph 2.1.1 requires a finite matching window and caps it at 600 seconds.
+        return await graph.match({ input, ...(context === undefined ? {} : { context }) }, {
+          signal, ...(modelTimeoutMs === undefined ? {} : { timeoutMs: Math.min(modelTimeoutMs, 600_000) })
+        });
       } finally {
         await graph.close();
       }
