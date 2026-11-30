@@ -32,7 +32,7 @@ codex login status
 
 本机 Host 省略生成时限字段时，内置模型、普通及长材料 Author 回合、项目 Design 回合均无 FlowKit 执行总时限。内置 Responses 模型传输也允许等待完整响应，仍保留连接建立限制、Provider 自身限制、Host 取消以及请求、token 和字节额度。可选时限以正整数毫秒配置，较早的父级截止同样生效。已入库的绝对期限在恢复时继续有效。通用 Author SDK 可分别配置 `budgetPolicy` 和 `documentBudgetPolicy`。工作流运行期的业务截止由业务方在执行时声明。
 
-仅在启用且请求 Graph 匹配时，Capability Graph 2.1.1 自己保留匹配阶段时限，包括目录处理和语义匹配。该 SDK 默认 60000 毫秒，当前公开 API 要求有限正整数。若 Host 配置了 `authorTaskTimeoutMs`，本机匹配将该值传入 SDK，上限为 SDK 支持的 600000 毫秒；Author 父级取消仍可提前结束匹配。
+启用并请求 Graph 匹配时，本机 Host 使用 Capability Graph 2.2.0。省略 `authorTaskTimeoutMs` 时，匹配阶段仅接收父级取消信号。显式设置时，SDK 使用该值覆盖目录处理和语义匹配，接受 1 至 2147483647 毫秒的整数。内置模型使用同一次匹配的信号。固定文档读取继续受 `resourceReadTimeoutMs` 约束。
 
 本机 Author 的执行轮次、发现发布操作、Design 尝试和布局工作分别有准入限制（当前每类为 2）；Design、Layout 与独立 Graph 匹配的模型请求还共享 2 个实际调用槽。Author 自身使用持久轮次的 guarded ports，长材料分段可按 4 个任务一批处理。上述数字不是全服务统一的 Provider 并发上限，也不是业务 Run 的并发配置。逻辑到期、取消或停止等待不会提前释放仍在执行的物理调用槽。Graph 阶段到期与父级取消以首先发生的信号区分。
 
@@ -195,9 +195,9 @@ Standard Parallel 的成员各自只有一条通往汇合后节点的派生控�
 
 Host 显式配置时，`authorTaskTimeoutMs` 管内置模型请求，普通 Intent 请求到期为 `FKA_AUTHOR_MODEL_TIMEOUT`。`designTurnDurationMs` 管已接收的整次 Design 尝试。初次材料准入由调用方和 Host 读端口负责，`resourceReadTimeoutMs` 适用于已有资源的读取和再核验。
 
-轮询会在逻辑到期后返回 `timed-out`，或在 Host 停止时返回 `interrupted`。Design 的 `error.code` 区分单次模型请求与整轮截止。用户明确要求停止时，用 `flowkit_cancel_design_attempt` 传入原 `requestId` 与 `running` 响应的 `attemptId`。发布已获准执行后，请按原请求查询交付回执。取消返回 `cancelled`。若响应带 `draining: true`，按原请求继续查询物理清理状态。清理结束后返回 `resumeToken`，原请求只有显式提供此令牌才会开启一次新尝试，仍获授权的分片会被复用。
+轮询按原请求读回 Design 尝试状态。已接收的尝试到期返回 `timed-out`，Host 停止或异常退出后返回 `interrupted`，其他生成或交付失败保存为 `failed`。Design 的 `error.code` 区分单次模型请求与整轮截止。用户明确要求停止时，用 `flowkit_cancel_design_attempt` 传入原 `requestId` 和对应的 `attemptId`。运行中或已中断且未交付的尝试接受精确取消，返回 `cancelled`。若响应带 `draining: true`，按原请求继续查询物理清理状态。停止后的继续请求须显式传入返回的 `resumeToken`，在当前权限下开启一次新尝试并复用仍有效的分片。
 
-最终文件发布前检查本轮截止。已经实际发布的结果通过原身份补齐回执。客户端停止等待时，共享 Design 可继续运行。业务方在运行已生成的工作流时声明独立的业务截止，由 FlowKit Runtime 执行。
+最终文件发布前检查本轮截止。已进入发布边界的尝试会先核对交付目录和文件摘要，匹配的结果按原身份补齐回执。有冲突的交付等待对账。客户端停止等待时，共享 Design 可继续运行。业务方在运行已生成的工作流时声明独立的业务截止，由 FlowKit Runtime 执行。
 
 打开大型图时，同一画布展示项目总览和已有的跨块关系。点击块可原位展开，点击跨块连线可看每条原始关系的起止节点、条件和材料依据。用工具栏搜索名称或标识可直接定位文件里的节点。总览或子流程可分层排版。同一 Design 尝试的可选排版共享最多 60 秒的等待预算，有显式父级截止时还限于建立窗口时剩余时间的一半。布局超过窗口时，设计照常使用本地布局完成，仍在运行的布局调用继续占用物理槽。MCP 回执通过 `layoutSource` 标明采用模型、采用部分模型或使用本地回退。原始节点、关系和待确认项保存在同一个离线文件中。静态图采用工作流详情组件显示取证说明和字段空态。需要推进实际任务时，用经授权的设计引用起草并复审可执行候选。节点详情内的来源分组标识是设计引用可用的 `groupId`。
 

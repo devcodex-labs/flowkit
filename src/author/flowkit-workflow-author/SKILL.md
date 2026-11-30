@@ -41,7 +41,7 @@ Host 必须显式配置有限的 `capacity`：`maxPhysicalExecutions`、`maxDraf
 
 每次传入的 RequestContext 包含 `namespace`、`principalId`、`sessionId`、`workspaceId`、`authorizedCollections`、`authorizationSnapshotRef`。它由 Host 认证生成，不能来自模型伪造参数。模型、工具及资源的所有实际请求都经过本回合 guarded ports；局部 adapter 重试也要计入持久总预算。可观察 usage 记录为观测值，其余保留 unknown，不报告精确费用。
 
-Host 只在声明 `budgetPolicy.durationMs` 或长材料的 `documentBudgetPolicy.durationMs` 时为 Author 回合设绝对期限。请求数、字节、修复及并发预算始终生效。已入库轮次随原草稿继续，用 `flowkit_get_workflow_draft` 查看结果。用户明确要求停止时，用本机 `flowkit_cancel_workflow_turn` 传准确的 draftId、turnId 和当前 expectedStateVersion。已启用的 Capability Graph 2.1.1 匹配阶段仍遵守依赖的有限时限。
+Host 只在声明 `budgetPolicy.durationMs` 或长材料的 `documentBudgetPolicy.durationMs` 时为 Author 回合设绝对期限。请求数、字节、修复及并发预算始终生效。已入库轮次随原草稿继续，用 `flowkit_get_workflow_draft` 查看结果。用户明确要求停止时，用本机 `flowkit_cancel_workflow_turn` 传准确的 draftId、turnId 和当前 expectedStateVersion。可选的 Capability Graph 2.2.0 匹配同样仅采用 Host 明确提供的期限与取消信号。
 
 取消先撤销旧执行的写回权。实际请求未结束仍占槽位，新输入可保留但不自动并发接管。已提交的回合直接读回原结果。`settleTurn` 只处理未提交的回合，且需要 Host 对准确 attempt 的证据。`confirm-result` 只提交已持久完成结果，`confirm-no-effect` 才可能发一次 retryRef，`abandon` 保留未知写的去重记录。重试与新回合共用物理槽位。遇到 `FKA_INFLIGHT` 时，等实际执行结束后使用原重试凭据。`close` 未关闭时须处理其 outstanding 报告，不关闭 Host 外部客户端。
 
