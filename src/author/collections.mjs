@@ -9,7 +9,7 @@ const ROOT_GUIDE = [
   '# Workflow collection',
   'The collection entry, Workflow Skills and Professional Skills are independent siblings under the collection skills directory. Select only the Skill needed for the current task using the Host’s authorized discovery.',
   'For workflow creation or update, use the connected FlowKit MCP tools: flowkit_start_workflow, then flowkit_prepare_workflow using the available turn or Host inputRef contract. Use the exact target reference for an update. Clarify unresolved business choices; use Capability Graph only when relevant and available.',
-  'Follow the actual review and user approval path exposed by the Host before export or publication. If preparation returns running, read the original draft using the available recovery or draft-read entry; do not start a duplicate. Missing tools, bindings or permissions are blockers, not permission to simulate success.',
+  'Follow the actual review and user approval path before export or publication. An accepted turn can continue after the client stops waiting. Read the original draft to observe progress or recovery. On an explicit user request to stop, use the Host’s cancellation tool if available, with the exact turn and current draft state version. Observe physical cleanup and reconcile unknown effects through the original draft.',
   'For an existing approved workflow, follow its entry instructions and use the authorized exact-version execution or recovery binding. A Professional Skill can be selected independently for an ordinary task in the Host’s actual permissions. No internal Author Skill or private SDK installation is required for the MCP path.',
   'See the [FlowKit documentation](https://devcodex-labs.github.io/flowkit/).'
 ].join('\n\n');

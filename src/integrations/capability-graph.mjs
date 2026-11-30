@@ -23,7 +23,7 @@ export const flowkitProvider = Object.freeze({
       id: 'define-workflow', name: 'Author or define a workflow',
       description: 'Turn natural-language requirements into a reviewable Workflow Skill candidate, or declare a static FlowKit DSL workflow.',
       whenToUse: 'The user describes a new workflow or revises a candidate before review and approval.',
-      usage: { instructions: 'Use literal JS/TS DSL. Author Hosts use /host.createWorkflowAuthorHost with guarded execution, exact review and user approval. Author targets Standard and Interactive P0-A, P0-B, P1 or P2. Declare the external effect of every Interactive Action explicitly when authoring. A read-only Action may write workflow state. Graph discovers and documents capabilities.' },
+      usage: { instructions: 'Use literal JS/TS DSL or /host.createWorkflowAuthorHost with guarded execution, exact review and user approval. Author supports Standard and Interactive P0-A, P0-B, P1 and P2. Declare every Interactive Action external effect. A read-only Action may write workflow state. Continue an accepted turn using its original draft identity. Use the current Host tools to read its state or explicitly cancel it. Graph discovery has its own matching policy.' },
       documents: [
         document('flowkit-doc-dsl', 'dsl/index'),
         document('flowkit-doc-authoring', 'guide/workflow-authoring'),
