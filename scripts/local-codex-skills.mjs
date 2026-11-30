@@ -218,23 +218,38 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
     return withMapping(async () => {
       // Revocation needs the exact link and its receipt, even if its projected entry is missing.
       const ownershipOnly = { verifyEntry: false };
+      const eligible = (id, receipt) => authorized.has(id) && allowProjection(id, receipt);
+      const remaining = [];
+      let withdrawalFailure;
+      const recordFailure = error => {
+        signal?.throwIfAborted();
+        withdrawalFailure ??= error;
+      };
+      const withdraw = async ({ id, active, backup, current, previous }) => {
+        put(suspendedKey(id), (current ?? previous).receipt);
+        if (current) await unlink(active);
+        if (previous) await unlink(backup);
+      };
+      // Complete independent withdrawals before a damaged projection can stop startup.
       for (const id of ids) {
         if (!known.has(id)) throw new Error('Unknown native mapping identity');
         signal?.throwIfAborted();
         const { active, backup } = paths(id);
-        const current = await readLink(active, id, ownershipOnly), previous = await readLink(backup, id, ownershipOnly);
+        const current = await readLink(active, id, ownershipOnly).catch(recordFailure);
+        const previous = await readLink(backup, id, ownershipOnly).catch(recordFailure);
+        const candidate = current ?? previous;
+        const mapping = { id, active, backup, current, previous };
+        try {
+          if (candidate && !await eligible(id, candidate.receipt)) await withdraw(mapping);
+          else remaining.push(mapping);
+        } catch (error) { recordFailure(error); }
+      }
+      if (withdrawalFailure) throw withdrawalFailure;
+      for (const mapping of remaining) {
+        signal?.throwIfAborted();
+        const { id, current, previous, active, backup } = mapping;
         const candidate = current ?? previous;
         const suspended = suspendedKey(id);
-        const eligible = receipt => authorized.has(id) && allowProjection(id, receipt);
-        const withdraw = async () => {
-          put(suspended, candidate.receipt);
-          if (current) await unlink(active);
-          if (previous) await unlink(backup);
-        };
-        if (candidate && !await eligible(candidate.receipt)) {
-          await withdraw();
-          continue;
-        }
         // Even an already active link or a crash-recovery backup must match
         // the complete immutable generation, not just the receipt and root
         // SKILL.md path. The Host reuses its existing generation verifier.
@@ -244,7 +259,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
             if (signal?.aborted) throw cause;
             // The link ownership was proved above. Preserve the modified
             // generation for reconciliation and do not admit native callers.
-            await withdraw();
+            await withdraw(mapping);
             throw Object.assign(new Error('Native projection requires reconciliation; retained its generation and withdrew the owned link', { cause }),
               { code: 'FKA_DISCOVERY_PENDING' });
           }
@@ -262,7 +277,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           continue;
         }
         const receipt = get(suspended);
-        if (receipt && restore && await eligible(receipt)) {
+        if (receipt && restore && await eligible(id, receipt)) {
           await restore(id, receipt, signal);
           if (!await switchMapping(id, null, receipt, signal)) throw new Error('Native projection changed during restoration');
         }
@@ -387,7 +402,7 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
             inventoryComplete: false, readCandidate: () => candidate });
         }
         const page = await readCatalog(cwd, signal);
-        if (!Array.isArray(page.skills)) return { complete: false, matches: [] };
+        if (!Array.isArray(page?.skills)) return { complete: false, matches: [] };
         let inventoryComplete = !page.errors?.length, occupied = false, unresolvedCandidates = false;
         const markUnavailable = entry => {
           inventoryComplete = false;
@@ -399,20 +414,21 @@ export async function createLocalCodexSkills({ workspace, root, collection, coll
           // Our publication is a projection, not a second authority.
           if (ownedPath(catalogPath)) continue;
           if (entry.enabled === false) { occupied ||= entry.name === id; continue; }
-          let file;
-          try { file = await realpath(entry.path); }
-          catch { markUnavailable(entry); continue; }
-          if (inside(root, file)) continue;
-          if (!inside(cwd, file)) { markUnavailable(entry); continue; }
+          const file = await realpath(entry.path).catch(() => null);
+          if (file && inside(root, file)) continue;
+          if (!inside(cwd, file ?? catalogPath)) { markUnavailable(entry); continue; }
           occupied ||= entry.name === id;
           if (typeof entry.description !== 'string' || !entry.description.trim()) { markUnavailable(entry); continue; }
-          const source = nativeSource(file);
+          // Keep authorized metadata available to purpose matching while the
+          // body is missing. Only a verified real path can supply Skill bytes.
+          if (!file) inventoryComplete = false;
+          const source = nativeSource(file ?? catalogPath);
           entries.set(JSON.stringify([source, entry.name]), { id: entry.name, name: entry.name,
-            description: entry.description, source, entry, file });
+            description: entry.description, source, entry, file, unavailable: !file });
         }
         const result = await matchProfessionalCandidates({ id, description }, [...entries.values()], { ...scope,
           inventoryComplete, occupied, unresolvedCandidates,
-          readCandidate: ({ entry, file }) => nativeCandidate(entry, file, collection, signal) });
+          readCandidate: ({ entry, file }) => file && nativeCandidate(entry, file, collection, signal) });
         for (const match of result.matches) {
           const { entry, file } = entries.get(JSON.stringify([match.source, match.candidate.manifest.skillId]));
           put?.(sourceKey(match.source), { catalogPath: path.resolve(entry.path), file });

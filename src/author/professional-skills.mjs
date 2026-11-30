@@ -141,19 +141,27 @@ export async function matchProfessionalCandidates(need, entries, { selection, se
   }
   const exact = [...indexed].filter(([, entry]) => matchesProfessionalMetadata(need, entry)).map(([key]) => key);
   await inspect(exact);
-  if (matches.length || uncertain) return result();
+  if (uncertain) return result();
   const remaining = [...indexed].filter(([key]) => !checked.has(key));
   if (!remaining.length) return result();
+  // A positive exact match usually finishes the search. If the catalog named
+  // unreadable alternatives, let the existing selector assess their purpose.
+  const hasMatch = matches.length > 0;
+  if (hasMatch && (!selectCandidates || !remaining.some(([, entry]) => entry.unavailable))) return result();
   let selected;
   try {
-    selected = remaining.length === 1 ? [remaining[0][0]] : await selectCandidates?.(need,
+    selected = !hasMatch && remaining.length === 1 ? [remaining[0][0]] : await selectCandidates?.(need,
       remaining.map(([key, { id, name, description, source }]) => ({ key, id, name, description, source })));
   } catch (error) {
     if (signal?.aborted || error?.code === 'FKA_SCOPE_DENIED') throw error;
+    uncertain = hasMatch;
     return { ...result(), complete: false };
   }
   signal?.throwIfAborted();
-  if (!Array.isArray(selected) || selected.some(key => !indexed.has(key))) return { ...result(), complete: false };
+  if (!Array.isArray(selected) || selected.some(key => !indexed.has(key))) {
+    uncertain = hasMatch;
+    return { ...result(), complete: false };
+  }
   await inspect([...new Set(selected)]);
   return result();
 }

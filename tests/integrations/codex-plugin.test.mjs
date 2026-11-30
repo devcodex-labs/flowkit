@@ -681,6 +681,18 @@ test('native Skill search checks same-purpose alternatives and refuses to draft 
   const missingBody = await bindProfessionalNeeds(samePurposeProposal, scope);
   assert.deepEqual(missingBody.resourceRequirements, []);
   assert.equal(missingBody.unresolvedIssues[0].blocking, true);
+  alternate.description = 'Check draft workflow integrity against the approved release record.';
+  const selectedByPurpose = await bindProfessionalNeeds(samePurposeProposal, { ...scope,
+    selectCandidates: (_need, entries) => {
+      const known = entries.find(entry => entry.id === alternate.name);
+      assert.ok(known, 'Authorized metadata survives a temporarily unreadable body');
+      return [known.key];
+    } });
+  assert.deepEqual(selectedByPurpose.resourceRequirements, []);
+  assert.equal(selectedByPurpose.unresolvedIssues[0].blocking, true);
+  const unrelated = await bindProfessionalNeeds(samePurposeProposal, { ...scope, selectCandidates: () => [] });
+  assert.deepEqual(unrelated.unresolvedIssues, []);
+  assert.equal(unrelated.resourceRequirements[0].id, pin.id);
   const explicit = await bindProfessionalNeeds(samePurposeProposal, { ...scope, selectionFor: () => selectedPin });
   assert.deepEqual(explicit.unresolvedIssues, []);
   assert.equal(explicit.resourceRequirements[0].id, pin.id);
@@ -3174,6 +3186,11 @@ test('one native workspace projects two approved collections by identity and wit
   const unmanaged = path.join(nativeDir, 'user-skill');
   await mkdir(path.join(unmanaged, 'skills'), { recursive: true });
   await writeFile(path.join(unmanaged, 'SKILL.md'), 'User-managed Skill');
+  const firstRootSkill = path.join(firstTarget, 'skills', path.basename(firstTarget), 'SKILL.md');
+  await rename(firstRootSkill, firstRootSkill + '.unavailable');
+  await assert.rejects(connect({ collectionIds: [], defaultCollectionId: firstId }), /Native projection requires reconciliation/);
+  await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' }, 'An unrelated damaged projection cannot preempt revocation');
+  await rename(firstRootSkill + '.unavailable', firstRootSkill);
   await connect({ collectionIds: [], defaultCollectionId: firstId });
   assert.equal(await realpath(link(firstId)), firstTarget);
   await assert.rejects(lstat(link(secondId)), { code: 'ENOENT' });
