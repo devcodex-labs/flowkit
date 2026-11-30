@@ -18,6 +18,15 @@ interface Candidate {
 export interface FlowkitAuthoringMaterial { id: string; title: string; content: string }
 export type FlowkitMaterialSource = (FlowkitAuthoringMaterial & { kind: 'text' }) |
   { kind: 'material'; id: string; sha256: string } | { kind: 'design'; ref: string; sha256: string; groupId?: string };
+export type FlowkitStoppedDesignAttempt = {
+  status: 'cancelled' | 'interrupted' | 'timed-out' | 'failed';
+  requestId: string;
+  attemptId: string;
+  error: { code: string; message: string };
+} & ({ draining: true; resumeToken?: never } | { draining?: never; resumeToken: string });
+export type FlowkitDesignResult = FlowkitStoppedDesignAttempt |
+  { status: 'running'; requestId: string; attemptId: string } |
+  { status: 'ready'; designRef: string; designHash: string; files: Array<{ name: string; sha256: string; url: string }> };
 /** Per-connection Host bindings. Runtime values remain owned by the Host. */
 export interface FlowkitMcpOptions {
   namespace: string;
@@ -51,9 +60,9 @@ export interface FlowkitMcpOptions {
     design?(input: { collectionId: string; requestId: string; title: string; resumeToken?: string } &
       ({ materials: FlowkitAuthoringMaterial[]; sources?: never } |
         { sources: Exclude<FlowkitMaterialSource, { kind: 'design' }>[]; materials?: never }),
-      context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
+      context?: AuthorRequestContext, signal?: AbortSignal): Promise<FlowkitDesignResult>;
     cancelDesign?(input: { collectionId: string; requestId: string; attemptId: string },
-      context: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
+      context: AuthorRequestContext, signal?: AbortSignal): Promise<FlowkitStoppedDesignAttempt & { status: 'cancelled' }>;
     relayout?(input: { collectionId: string; draftId: string; candidateHash: string; expectedLayoutRevision: string; requestId: string },
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
     export(input: { collectionId: string; draftId: string; candidateHash: string } &

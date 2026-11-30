@@ -2072,6 +2072,179 @@ test('disconnecting a Design client preserves work and orderly Host stop records
   assert.equal(calls, 1);
 });
 
+test('Design survives a killed Host as a stopped attempt and needs an authorized explicit resume', { timeout: 15000 }, async t => {
+  const root = await ownedDirectory(t);
+  const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
+  const credential = 'fixture-design-kill-and-reopen';
+  const source = { id: 'source', title: 'Source', content: 'Inspect the source.' };
+  const input = requestId => ({ requestId, title: 'Design after crash',
+    sources: [{ kind: 'material', id: source.id, sha256: artifactDigest(source.content) }] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', [
+    'const [serverFile, fixtureFile, configText, credential, sourceText] = process.argv.slice(1);',
+    'const { startLocalMcp } = await import(serverFile);',
+    'const { monthlyTimesheetModel } = await import(fixtureFile);',
+    'const modelBinding = monthlyTimesheetModel();',
+    'modelBinding.planDesign = () => { console.log("model-entered"); return new Promise(() => {}); };',
+    'const service = await startLocalMcp(JSON.parse(configText), {credential, modelBinding,',
+    '  readAuthoringMaterial: () => ({...JSON.parse(sourceText), authorized: true})});',
+    'console.log(service.url);'
+  ].join('\n'), new URL('../../scripts/run-local-mcp.mjs', import.meta.url).href,
+    new URL('./local-mcp-fixture.mjs', import.meta.url).href, JSON.stringify(config), credential, JSON.stringify(source)],
+  { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stderr.resume();
+  const exit = once(child, 'close');
+  const listening = Promise.withResolvers(), blocked = Promise.withResolvers();
+  let entries = 0;
+  createInterface({ input: child.stdout }).on('line', line => {
+    if (line.startsWith('http://127.0.0.1:')) listening.resolve(line);
+    if (line === 'model-entered' && ++entries === 2) blocked.resolve(true);
+  });
+  void exit.then(() => { listening.resolve(null); blocked.resolve(false); });
+  let client, service;
+  async function connect(url) {
+    assert.ok(url);
+    client = new Client({ name: 'design-abrupt-restart-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function call(name, args, success = true) {
+    const response = await client.callTool({ name, arguments: args });
+    assert.equal(response.isError === true, !success, JSON.stringify(response));
+    return JSON.parse(response.content[0].text);
+  }
+  const poll = args => call('flowkit_create_design_diagram', args);
+  const cancel = (attempt, success = true) => call('flowkit_cancel_design_attempt', {
+    requestId: attempt.requestId, attemptId: attempt.attemptId
+  }, success);
+  try {
+    await connect(await listening.promise);
+    const first = await poll(input('poll-first')), second = await poll(input('cancel-first'));
+    assert.equal(first.status, 'running');
+    assert.equal(second.status, 'running');
+    assert.equal(await blocked.promise, true);
+    child.kill('SIGKILL');
+    assert.equal((await exit)[1], 'SIGKILL');
+    await client.close();
+
+    const modelBinding = monthlyTimesheetModel();
+    let dispatches = 0, authorized = false;
+    modelBinding.planDesign = async ({ materials: [material] }) => {
+      dispatches++;
+      return { status: 'completed', provider: 'fixture', model: 'fixture', requestId: 'after-explicit-resume',
+        proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read', description: 'Inspect the selected source.', sources: [material.id] }],
+          edges: [], unresolved: [], coverage: [{ source: material.id, status: 'represented', reason: 'Inspected source' }] } };
+    };
+    service = await startLocalMcp(config, { credential, modelBinding, readAuthoringMaterial: () => ({ ...source, authorized }) });
+    await connect(service.url);
+    const cancelled = await cancel(second);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.resumeToken, second.attemptId);
+    assert.deepEqual(await cancel(second), cancelled);
+
+    await call('flowkit_create_design_diagram', { ...input(second.requestId), resumeToken: cancelled.resumeToken }, false);
+    authorized = true;
+    const stopped = await poll(input(first.requestId));
+    assert.equal(stopped.status, 'interrupted');
+    assert.equal(stopped.attemptId, first.attemptId);
+    assert.equal(stopped.resumeToken, first.attemptId);
+    assert.deepEqual(await poll(input(first.requestId)), stopped);
+    assert.deepEqual(await poll(input(second.requestId)), cancelled);
+    assert.equal((await cancel(first)).status, 'cancelled');
+    assert.equal(dispatches, 0);
+
+    const original = input(second.requestId);
+    const retry = { ...original, resumeToken: cancelled.resumeToken };
+    const [admitted, replay] = await Promise.all([poll(retry), poll(retry)]);
+    assert.equal(admitted.status, 'running');
+    assert.notEqual(admitted.attemptId, second.attemptId);
+    if (replay.status === 'running') assert.equal(replay.attemptId, admitted.attemptId);
+    assert.equal((await cancel(second, false)).error.code, 'FKA_DESIGN_ATTEMPT_UNAVAILABLE');
+    const ready = await finishedDesign(() => client.callTool({ name: 'flowkit_create_design_diagram', arguments: original }));
+    assert.ok(!ready.isError, JSON.stringify(ready));
+    const design = JSON.parse(ready.content[0].text);
+    assert.equal(design.status, 'ready');
+    assert.equal((await poll(retry)).designHash, design.designHash);
+    assert.equal((await poll(input(first.requestId))).status, 'cancelled');
+    assert.equal(dispatches, 1);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exit;
+    await client?.close();
+    if (service) assert.equal((await service.close()).closed, true);
+  }
+});
+
+test('Design recovery verifies a published file before cancelling or resuming an unrecorded delivery', { timeout: 15000 }, async t => {
+  const root = await ownedDirectory(t);
+  const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
+  const credential = 'fixture-design-publish-recovery';
+  let client, service, calls = 0;
+  const modelBinding = monthlyTimesheetModel();
+  modelBinding.planDesign = async ({ materials: [source] }) => {
+    calls++;
+    return { status: 'completed', provider: 'fixture', model: 'fixture', requestId: 'published-before-receipt',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read', description: 'Inspect the source.', sources: [source.id] }],
+        edges: [], unresolved: [], coverage: [{ source: source.id, status: 'represented', reason: 'Inspected source' }] } };
+  };
+  const input = { requestId: 'publish-design', title: 'Design recovery', materials: [{ id: 'text', title: 'Text', content: 'Inspect it.' }] };
+  async function open() {
+    service = await startLocalMcp(config, { credential, modelBinding });
+    client = new Client({ name: 'design-publish-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  function journal(action) {
+    const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+    try { return action(db); } finally { db.close(); }
+  }
+  async function call(name, args, success = true) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, !success, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await open();
+    const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
+    const filename = path.join(config.exportDir, key.replace(':', '-'), 'design.html');
+    journal(db => db.exec(`CREATE TRIGGER cut_design_receipt BEFORE UPDATE ON local_mcp
+      WHEN NEW.key = '${key}' AND json_type(NEW.value, '$.result') = 'object'
+      BEGIN SELECT RAISE(ABORT, 'cut-design-receipt'); END`));
+    const pending = await call('flowkit_create_design_diagram', input);
+    assert.equal(pending.status, 'running');
+    let delivered;
+    for (let index = 0; !delivered && index < 200; index++) {
+      delivered = await readFile(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (!delivered) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok(delivered);
+    await client.close();
+    assert.equal((await service.close()).closed, true);
+    journal(db => {
+      db.exec('DROP TRIGGER cut_design_receipt');
+      const record = JSON.parse(db.prepare('SELECT value FROM local_mcp WHERE key = ?').get(key).value);
+      assert.equal(record.attempt.commitAdmitted, true);
+      assert.equal(record.result, undefined);
+      record.attempt.deadlineMs = Date.now() - 1;
+      db.prepare('UPDATE local_mcp SET value = ? WHERE key = ?').run(JSON.stringify(record), key);
+    });
+    await open();
+    await writeFile(filename, 'conflicting bytes');
+    const cancel = { requestId: input.requestId, attemptId: pending.attemptId };
+    const replay = { ...input, resumeToken: pending.attemptId };
+    assert.equal((await call('flowkit_cancel_design_attempt', cancel, false)).error.code, 'FKA_CONFLICT');
+    assert.equal((await call('flowkit_create_design_diagram', replay, false)).error.code, 'FKA_CONFLICT');
+    await writeFile(filename, delivered);
+    assert.equal((await call('flowkit_cancel_design_attempt', cancel, false)).error.code, 'FKA_CONFLICT');
+    const ready = await call('flowkit_create_design_diagram', input);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.files[0].sha256, artifactDigest(delivered));
+    assert.equal((await call('flowkit_create_design_diagram', replay)).designHash, ready.designHash);
+    assert.equal(calls, 1);
+  } finally { await client?.close(); await service?.close(); }
+});
+
 test('local shutdown reports non-cooperative Design and Author work without releasing the service lease', { timeout: 25000 }, async t => {
   const root = await ownedDirectory(t);
   const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
@@ -2403,29 +2576,44 @@ test('project design resumes authorized persisted fragments and delivers one com
   assert.equal(pending.status, 'running');
   assert.equal(pending.requestId, input.requestId);
   assert.ok(pending.attemptId);
-  assert.equal((await create(input)).isError, true);
+  const failed = JSON.parse((await create(input)).content[0].text);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.attemptId, pending.attemptId);
+  assert.deepEqual(JSON.parse((await create(input)).content[0].text), failed);
   await noDelivery();
   const first = [...stats.keys()][0];
   await client.close();
   await service.close();
   await connect();
   fail = false;
+  const retry = { ...input, resumeToken: failed.resumeToken };
   unavailable = true;
-  assert.equal((await create(input)).isError, true);
+  assert.equal((await create(retry)).isError, true);
   assert.equal(calls, 2);
   unavailable = false;
   revokeDuringPlanning = true;
-  assert.equal((await create(input)).isError, true);
+  assert.equal((await create(retry)).isError, true);
+  const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+  try {
+    const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
+    const read = db.prepare('SELECT value FROM local_mcp WHERE key = ?');
+    let status;
+    for (let index = 0; index < 100; index++) {
+      status = JSON.parse(read.get(key).value).attempt.status;
+      if (status === 'failed') break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(status, 'failed');
+  } finally { db.close(); }
   await noDelivery();
   assert.equal(stats.get(first), 1);
   const finished = calls;
   unavailable = false;
   revokeDuringPlanning = false;
-  let result = await create(input);
-  if (result.isError) {
-    assert.match(result.content[0].text, /authorize|unavailable/i);
-    result = await create(input);
-  }
+  const revoked = JSON.parse((await create(input)).content[0].text);
+  assert.equal(revoked.status, 'failed');
+  assert.ok(revoked.resumeToken);
+  const result = await create({ ...input, resumeToken: revoked.resumeToken });
   assert.ok(!result.isError, JSON.stringify(result));
   const delivered = JSON.parse(result.content[0].text);
   assert.equal(delivered.status, 'ready');

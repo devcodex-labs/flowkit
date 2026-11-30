@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -315,7 +315,6 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   const layoutAbort = new AbortController();
   const layoutRequests = new Map();
   const designRequests = new Map();
-  const designFailures = new Map();
   const legacyDesignNames = ['design.html', 'design.mmd'];
   const designNames = result => result.format === 2 ? ['design.html'] : legacyDesignNames;
   const designOwner = (context, targetCollectionId) => authorIdentity([context.principalId, context.workspaceId, targetCollectionId]);
@@ -676,15 +675,59 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const designInterrupted = { code: 'FKA_DESIGN_INTERRUPTED', message: 'The local Host stopped the Design turn' };
     const designCancelled = { code: 'FKA_DESIGN_CANCELLED', message: 'The operator cancelled the Design attempt' };
 
-    function cancelDesign({ collectionId: targetCollectionId, requestId, attemptId }, requestContext, signal) {
+    async function recoverDesignDelivery(key, record, signal) {
+      const { attempt, prepared } = record;
+      if (!attempt?.commitAdmitted || !prepared || designRequests.has(key)) return;
+      const { value, summary } = prepared;
+      const matches = await deliveryMatches(value.directory, value.hashes, designNames(value));
+      const conflictingDelivery = !matches && await lstat(value.directory).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      signal?.throwIfAborted();
+      const current = get(key);
+      if (designRequests.has(key) || current.attempt?.id !== attempt.id) return;
+      if (conflictingDelivery) throw materialError('FKA_CONFLICT', 'Reconcile the existing Design delivery before continuing');
+      if (matches) {
+        const { attempt: _active, prepared: _prepared, ...identity } = current;
+        put(key, { ...identity, summary, result: value });
+      }
+    }
+
+    function settleStoppedDesign(key, record, cancel = false) {
+      const { attempt } = record;
+      if (!attempt || designRequests.has(key)) return record;
+      let outcome;
+      if (attempt.status === 'running') {
+        const expired = attempt.deadlineMs !== undefined && attempt.deadlineMs <= Date.now();
+        outcome = attempt.observed ?? (expired ? { status: 'timed-out', error: designTurnTimeout } :
+          { status: 'interrupted', error: designInterrupted });
+      }
+      if (cancel && (outcome?.status ?? attempt.status) === 'interrupted') {
+        outcome = { status: 'cancelled', error: designCancelled };
+      }
+      if (!outcome) return record;
+      const settled = { ...record, attempt: { ...attempt, ...outcome } };
+      put(key, settled);
+      return settled;
+    }
+
+    async function cancelDesign({ collectionId: targetCollectionId, requestId, attemptId }, requestContext, signal) {
       signal?.throwIfAborted();
       assertGranted(targetCollectionId, requestContext);
       const key = journalKey('design', requestContext, targetCollectionId, requestId);
-      const record = get(key);
+      let record = get(key);
       if (!ownsDesign(record, requestContext, targetCollectionId) || record.attempt?.id !== attemptId) {
         throw materialError('FKA_DESIGN_ATTEMPT_UNAVAILABLE', 'The exact Design attempt is unavailable');
       }
+      if (record.attempt.commitAdmitted && !designRequests.has(key)) {
+        await recoverDesignDelivery(key, record, signal);
+        record = get(key);
+        if (record.result || record.attempt?.id !== attemptId) {
+          throw materialError('FKA_CONFLICT', 'The Design attempt is no longer cancellable');
+        }
+      }
       const active = designRequests.get(key);
+      if (!active) record = settleStoppedDesign(key, record, true);
       const { attempt } = record;
       if (attempt.status !== 'cancelled' && attempt.observed?.status !== 'cancelled') {
         if (!active || active.outcome || active.publishing) {
@@ -712,19 +755,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           record.selection && authorIdentity(record.selection) !== authorIdentity(selection)) {
         throw new Error('Design request ID already belongs to different source material');
       }
-      // Rename is the irreversible boundary. A restart can find the published bytes
-      // before the final SQLite write, even after the attempt's admission deadline.
-      const prepared = record.attempt?.commitAdmitted && record.prepared;
-      if (!record.result && prepared && !designRequests.has(key)) {
-        const { value, summary } = prepared;
-        const matches = await deliveryMatches(value.directory, value.hashes, designNames(value));
-        const current = get(key);
-        if (matches && !designRequests.has(key) && current.attempt?.id === record.attempt.id) {
-          record = { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, summary, result: value };
-          put(key, record);
-        } else {
-          record = current;
-        }
+      // Reconcile the actual published bytes before considering an explicit resume.
+      if (record.attempt?.commitAdmitted && !designRequests.has(key)) {
+        await recoverDesignDelivery(key, record, signal);
+        record = get(key);
       }
       const result = record.result;
       if (!result) {
@@ -732,31 +766,19 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         if (active?.outcome) return { ...active.outcome, requestId, attemptId: record.attempt.id, draining: true };
         // Keep physical ownership until the operation (including the Codex child) actually settles.
         if (!designRequests.has(key)) {
+          record = settleStoppedDesign(key, record);
           let { attempt } = record;
-          if (attempt?.status === 'running' && (attempt.observed ||
-              (attempt.deadlineMs !== undefined && attempt.deadlineMs <= Date.now()))) {
-            // An expired attempt may have been left behind by an abrupt process exit.
-            attempt = { ...attempt, ...(attempt.observed ?? { status: 'timed-out', error: designTurnTimeout }) };
-            put(key, { ...record, attempt });
-          }
-          if (attempt && attempt.status !== 'running') {
+          if (attempt) {
             if (resumeToken !== attempt.id) return { status: attempt.status, requestId, attemptId: attempt.id,
               error: attempt.error, resumeToken: attempt.id };
-            attempt = undefined;
           } else if (resumeToken !== undefined) {
-            if (attempt) return { status: 'running', requestId, attemptId: attempt.id };
             throw materialError('FKA_DESIGN_RESUME_UNAVAILABLE', 'No Design attempt is available to resume');
-          }
-          const failure = designFailures.get(key);
-          if (failure) {
-            designFailures.delete(key);
-            throw failure;
           }
           if (designRequests.size >= capacity.maxPhysicalExecutions) throw new Error('Design Author capacity is busy');
           signal?.throwIfAborted();
           layoutAbort.signal.throwIfAborted();
           const durationMs = config.designTurnDurationMs;
-          attempt ??= { id: randomUUID(), status: 'running',
+          attempt = { id: randomUUID(), status: 'running',
             ...(durationMs === undefined ? {} : { deadlineMs: Date.now() + durationMs }) };
           put(key, { ...record, attempt });
           const expiresAt = attempt.deadlineMs === undefined ? undefined : performance.now() + attempt.deadlineMs - Date.now();
@@ -899,13 +921,11 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             } else if (!outcome && layoutAbort.signal.aborted && workSignal.reason === layoutAbort.signal.reason) {
               outcome = { status: 'interrupted', error: designInterrupted };
             }
-            if (outcome) {
-              put(key, { ...current, attempt: { ...attempt, ...outcome } });
-            } else {
-              put(key, current);
-              if (designFailures.size >= capacity.maxDrafts) designFailures.delete(designFailures.keys().next().value);
-              designFailures.set(key, error);
-            }
+            outcome ??= { status: 'failed', error: {
+              code: typeof error?.code === 'string' ? error.code.slice(0, 64) : 'FKA_DESIGN_FAILED',
+              message: String(error?.message ?? 'Design failed').slice(0, 512)
+            } };
+            put(key, { ...current, attempt: { ...attempt, ...outcome } });
             throw error;
           }).finally(() => {
             workSignal.removeEventListener('abort', observeHostAbort);

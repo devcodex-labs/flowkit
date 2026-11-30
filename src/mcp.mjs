@@ -287,7 +287,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   }
 
   if (workflowUi) {
-    if (workflowUi.design) tool('flowkit_create_design_diagram', 'Create one source-backed offline project design HTML. Poll running or draining with the same request ID and sources. Use the attempt ID to request cancellation. Continue only with the resumeToken returned after physical cleanup.',
+    if (workflowUi.design) tool('flowkit_create_design_diagram', 'Create one source-backed offline project design HTML. Poll with the same request ID and sources. A stopped attempt is reported with its status and resume token after cleanup. Pass that token explicitly to start one new attempt.',
       { collectionId: id, requestId: id, title: z.string().trim().min(1).max(120), materials: z.array(material.strict()).min(1).optional(),
         resumeToken: id.optional(),
         sources: z.array(z.discriminatedUnion('kind', [material.extend({ kind: z.literal('text') }).strict(),
@@ -295,7 +295,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         if (Boolean(input.materials) === Boolean(input.sources)) throw new Error('Provide exactly one materials or sources selection');
         return workflowUi.design(input, requestContext, ctx.signal);
       });
-    if (workflowUi.cancelDesign) tool('flowkit_cancel_design_attempt', 'Request cancellation of an exact running Design attempt. Poll the original request to observe physical cleanup.',
+    if (workflowUi.cancelDesign) tool('flowkit_cancel_design_attempt', 'Cancel an exact running or interrupted Design attempt. Poll the original request to observe physical cleanup.',
       { collectionId: id, requestId: id, attemptId: id }, (input, ctx) => workflowUi.cancelDesign(input, requestContext, ctx.signal));
     tool('flowkit_get_workflow_draft', 'Read the current draft, including turn progress, physical cleanup and any candidate preview.',
       { collectionId: id, draftId: id }, async ({ collectionId, draftId }, ctx) =>
