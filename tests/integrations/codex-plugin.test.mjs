@@ -998,6 +998,87 @@ test('approved Professional Skills are reused from the owned store even when the
   } finally { await client.close(); await service.close(); }
 });
 
+test('eight equivalent Professional Skill needs fit the ordinary local Author budget', async t => {
+  const root = await ownedDirectory(t), dataDir = path.join(root, 'state');
+  const credential = 'fixture-repeated-professional-needs';
+  const model = monthlyTimesheetModel(), request = model.execution.request;
+  const calls = [];
+  let distinctContract = false, externalSearches = 0, replaceSkill;
+  model.execution.request = input => {
+    if (input.flowkitProfessionalSkillReview) {
+      calls.push('skill-review');
+      if (replaceSkill) {
+        const replace = replaceSkill;
+        replaceSkill = undefined;
+        replace();
+      }
+      return { applicable: true };
+    }
+    const step = input.prepared?.task.node.id;
+    calls.push(step ?? input.stage ?? 'intent');
+    if (step !== 'proposal') return request(input);
+    const nodes = Array.from({ length: 8 }, (_, index) => ({
+      id: 'review-' + index, kind: 'agent', name: 'Review ' + index,
+      requiredRole: { id: 'reviewer', label: 'Reviewer' },
+      professionalNeeds: [{ id: 'review-record', description: 'Review a record.' }],
+      options: { description: 'Review the record', inputs: [], output: { type: 'object',
+        ...(distinctContract && index === 7 ? { properties: { evidence: { type: 'string' } } } : {}) },
+        next: index === 7 ? 'finish' : 'review-' + (index + 1) }
+    }));
+    return { status: 'succeeded', events: [], result: { rawText: JSON.stringify({
+      entryNodeId: 'review-0', nodes: [...nodes, { id: 'finish', kind: 'terminal', name: 'Complete', options: { status: 'succeeded' } }],
+      edges: [], coverage: ['timesheet', 'verify-copy'].map(intentId => ({ intentId, status: 'covered', coveredBy: ['review-0'] }))
+    }) } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports') }, {
+    credential, modelBinding: model,
+    professionalSkillCatalog: { search() { externalSearches++; return { complete: true, matches: [] }; } }
+  });
+  const client = new Client({ name: 'repeated-professional-needs', version: '1' });
+  try {
+    const store = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => true, undefined, { namespace: 'flowkit-local' });
+    let approved, updated;
+    try {
+      const { collection } = store.readCollectionMetadata(service.collectionId);
+      approved = prepareProfessionalSkill(collection, { id: 'review-record', name: 'review-record',
+        description: 'Review a record.', body: 'Review the record for the authorized purpose.', version: '1.0.0' });
+      updated = prepareProfessionalSkill(collection, { id: 'review-record', name: 'review-record',
+        description: 'Review a record.', body: 'Review the record and record a summary.', version: '1.1.0' });
+      store.publishAtomically({ candidate: approved, reviewRef: 'review', approvalRef: 'approve', previousHash: null });
+    } finally { store.close(); }
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const tool = async (name, args) => {
+      const reply = await client.callTool({ name, arguments: args });
+      assert.ok(!reply.isError, JSON.stringify(reply));
+      return JSON.parse(reply.content[0].text);
+    };
+    for (const name of ['same-contract', 'changed-contract', 'changed-snapshot']) {
+      distinctContract = name === 'changed-contract';
+      const changesSnapshot = name === 'changed-snapshot';
+      if (changesSnapshot) replaceSkill = () => {
+        const writer = openLocalSkillStore(path.join(dataDir, 'author.sqlite'), () => true, undefined, { namespace: 'flowkit-local' });
+        try {
+          writer.publishAtomically({ candidate: updated, reviewRef: 'update-review', approvalRef: 'update-approved', previousHash: approved.hash });
+        } finally { writer.close(); }
+      };
+      calls.length = 0;
+      externalSearches = 0;
+      const draft = await tool('flowkit_start_workflow', { operation: 'create', requestId: name, goal: 'Review a record.' });
+      const ready = await tool('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: name,
+        expectedStateVersion: draft.stateVersion, input: 'Review a record.', target: { name } } });
+      t.diagnostic(JSON.stringify({ name, status: ready.status, calls, externalSearches }));
+      assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready));
+      assert.equal(calls.filter(call => call === 'skill-review').length, distinctContract || changesSnapshot ? 2 : 1);
+      assert.ok(calls.length <= 8);
+      assert.equal(externalSearches, 8);
+      assert.deepEqual(ready.candidate.requiredProfessionalSkills.map(pin => pin.digest),
+        [approved.manifest.digest, ...Array(7).fill((changesSnapshot ? updated : approved).manifest.digest)]);
+    }
+  } finally { await client.close(); await service.close(); }
+});
+
 test('the local Author drafts only after catalog lookup, publishes the approved Skill with the workflow, and reuses it', async t => {
   let service, client, receiver, receiverClient;
   t.after(async () => { await receiverClient?.close(); await receiver?.close(); await client?.close(); await service?.close(); });
@@ -1135,16 +1216,26 @@ test('the local Author drafts only after catalog lookup, publishes the approved 
     const request = { collectionId: receiver.collectionId, skillId: received.workflowId, candidateHash: received.candidateHash,
       skillDirectory: exported.directory, executionRef: 'authorized-source-run' };
     let dispatched = 0;
-    const runtime = { taskPolicy: { projectRoot: root, hostProfile: { schemaVersion: 1, hostId: 'receiver', hostVersion: '1.0.0',
-      adapterId: 'local', adapterVersion: '1.0.0', executionModes: ['standard'], capabilities: { skillResourceLoading: 'supported' } } },
-      isControlSignal: () => false, validateResult: () => [], async runAgentTask(prepared) {
+    class Runtime {
+      #source = pin.source;
+      taskPolicy = { projectRoot: root, hostProfile: { schemaVersion: 1, hostId: 'receiver', hostVersion: '1.0.0',
+        adapterId: 'local', adapterVersion: '1.0.0', executionModes: ['standard'], capabilities: { skillResourceLoading: 'supported' } } };
+      isControlSignal() { return false; }
+      validateResult() { assert.equal(this.#source, pin.source); return []; }
+      async prepareAgentTask(task, context) {
+        assert.equal(this.#source, pin.source);
+        return { protocolVersion: 2, task, descriptionResources: context.descriptionResources, skills: [] };
+      }
+      async runAgentTask(prepared) {
         dispatched++;
         const [resource] = prepared.skills;
-        assert.equal(resource.source, pin.source);
+        assert.equal(resource.source, this.#source);
         assert.equal(resource.digest, pin.digest);
         assert.match(resource.files['SKILL.md'], /Use the confirmed input/);
         return { status: 'succeeded', result: {}, events: [] };
-      } };
+      }
+    }
+    const runtime = Object.freeze(new Runtime());
     const options = { hostProfile: portable.candidate.manifest.hostProfile, authorizeExecution: () => true,
       resolveApplicableSafetyPolicies: () => [], runtime };
     await assert.rejects(runApprovedCollectionWorkflow(store, request, options, {}), { code: 'FKA_DEPENDENCY_UNAVAILABLE' });
@@ -3053,8 +3144,9 @@ export default defineWorkflow({ id: 'review', name: 'Review', version: '1.0.0', 
   assert.deepEqual(dispatched, ['review-first', 'review-second']);
 });
 
-test('approved guide refresh changes the same two collections and recovers a pending native observation', async t => {
+test('approved guide refresh changes the same two collections and recovers a pending native observation', { timeout: 30000 }, async t => {
   let service, client, hiddenRoot, catalogUnavailable;
+  let pauseObservation, pauseApproval;
   async function stop() {
     try {
       await client?.close();
@@ -3079,7 +3171,13 @@ test('approved guide refresh changes the same two collections and recovers a pen
     service = await startLocalMcp({ ...config, codexSkillsWorkspace: native ? workspace : undefined }, {
       credential, modelBinding: monthlyTimesheetModel(), collectionIds: [branch.destination.id],
       resolveCollectionPlan: ({ planRef }) => plans.get(planRef),
-      authorizeCollectionPlan: ({ plan, approvalRef }) => approvalRef === 'approve-' + plan.destination.id,
+      async authorizeCollectionPlan({ plan, approvalRef }) {
+        if (pauseApproval && plan.destination.name === 'losing-rename') {
+          pauseApproval.entered.resolve();
+          await pauseApproval.release.promise;
+        }
+        return approvalRef === 'approve-' + plan.destination.id;
+      },
       resolveProfessionalPublication: ({ publicationRef }) => publications.get(publicationRef),
       verifyProfessionalPublication: ({ publicationId, candidateHash, approvalRef }) =>
         publications.get(publicationId)?.candidate.hash === candidateHash && approvalRef === 'skill-approval',
@@ -3092,6 +3190,12 @@ test('approved guide refresh changes the same two collections and recovers a pen
             if (name !== hiddenRoot) skills.push({ name, description: name,
               path: path.join(directory, name, 'SKILL.md'), scope: 'repo', enabled: true });
           }
+        }
+        if (pauseObservation && skills.some(({ name }) => name === 'rename-during-publication')) {
+          const gate = pauseObservation;
+          pauseObservation = undefined;
+          gate.entered.resolve();
+          await gate.release.promise;
         }
         return { skills };
       }
@@ -3160,6 +3264,65 @@ test('approved guide refresh changes the same two collections and recovers a pen
   }
   assert.deepEqual((await approvedResources(client)).filter(item => item.skillId === 'review').map(item => item.candidateHash).sort(),
     skills.map(skill => skill.hash).sort());
+
+  const [racingId] = ids;
+  const reader = openLocalSkillStore(statePath, () => false, undefined, { namespace: 'flowkit-local' });
+  try {
+    const snapshot = reader.readCollectionMetadata(racingId, { limit: 10001 });
+    const renamePlan = planCollectionRename({ id: racingId, name: 'rename-during-publication' }, [snapshot.collection], {
+      directoryOwner: () => null, previewMigration: () => ({ expectedSnapshotHash: authorIdentity(snapshot), hostMapping: null,
+        workflowReferences: [], mcpResources: [] })
+    });
+    plans.set('race-rename', renamePlan);
+    const next = prepareProfessionalSkill(renamePlan.destination, { id: 'followup', name: 'followup',
+      description: 'Review a subsequent record', version: '1.0.0', body: 'New approved business bytes' });
+    publications.set('race-publication', { publicationId: 'race-publication', previousHash: null,
+      reviewRef: 'skill-review', approvalRef: 'skill-approval', candidate: next });
+    const gate = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+    pauseObservation = gate;
+    const renameArgs = { collectionId: racingId, planRef: 'race-rename', approvalRef: 'approve-' + racingId };
+    const renameRequest = client.callTool({ name: 'flowkit_apply_collection_plan', arguments: renameArgs });
+    let publication;
+    try {
+      await Promise.race([gate.entered.promise, renameRequest.then(() => assert.fail('Rename returned before observation'))]);
+      publication = call('flowkit_publish_professional_skill', { collectionId: racingId, publicationRef: 'race-publication' });
+      const deadline = Date.now() + 5000;
+      while (!reader.readActive(racingId, 'followup')) {
+        assert.ok(Date.now() < deadline, 'Publication must commit while Native observation is suspended');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    } finally { gate.release.resolve(); }
+    const stale = await renameRequest;
+    assert.equal((await publication).discovery, 'active');
+    assert.equal(stale.isError, true, JSON.stringify(stale));
+    const error = JSON.parse(stale.content[0].text).error;
+    assert.equal(error.code, 'FKA_DISCOVERY_SUPERSEDED');
+    assert.equal(error.sideEffectStatus, 'known');
+    const replay = await apply(racingId, 'race-rename', undefined, true);
+    assert.equal(replay.error.code, 'FKA_DISCOVERY_SUPERSEDED');
+    assert.equal(await readFile(path.join(path.dirname(path.dirname(rootPath(renamePlan.destination))),
+      'followup', 'SKILL.md'), 'utf8'), next.files['SKILL.md']);
+
+    const latest = reader.readCollectionMetadata(racingId, { limit: 10001 });
+    for (const name of ['losing-rename', 'winning-rename']) {
+      plans.set(name, planCollectionRename({ id: racingId, name }, [latest.collection], {
+        directoryOwner: () => null, previewMigration: () => ({ expectedSnapshotHash: authorIdentity(latest), hostMapping: null,
+          workflowReferences: [], mcpResources: [] })
+      }));
+    }
+    pauseApproval = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+    const loser = apply(racingId, 'losing-rename', undefined, true);
+    try {
+      await Promise.race([pauseApproval.entered.promise, loser.then(() => assert.fail('Competing plan was not held'))]);
+      assert.equal((await apply(racingId, 'winning-rename')).name, 'winning-rename');
+    } finally { pauseApproval.release.resolve(); }
+    assert.notEqual((await loser).error.sideEffectStatus, 'known', 'An unapplied plan cannot claim it was saved');
+    assert.equal((await apply(racingId, 'race-rename', undefined, true)).error.code, 'FKA_DISCOVERY_SUPERSEDED');
+    const winner = plans.get('winning-rename').destination;
+    assert.equal(await readFile(rootPath(winner), 'utf8'), winner.rootSkill);
+    assert.equal((await apply(racingId, 'winning-rename')).name, winner.name);
+    t.diagnostic(JSON.stringify({ racedRename: error.code, replay: replay.error.code, publication: 'active', winner: winner.name }));
+  } finally { reader.close(); }
   await stop(); await connect(false);
   const currentResources = (await client.listResources()).resources;
   for (const collection of oldCollections) {

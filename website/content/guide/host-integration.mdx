@@ -76,6 +76,8 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 集合 rename 的 reviewed plan 必须有 expectedSnapshotHash，绑定完整 readCollectionMetadata（含全部批准 Skill hashes）；按对象键排序后 JSON 编码、取 sha256: 摘要，同一事务复核。集合 ID 和旧 Artifact/Run pin 不变。
 
+启用本机 Native 投影时，集合 rename 和 root refresh 只有在当前操作的映射读回一致且 Codex 已观察到该投影时才返回成功。集合变更已保存、投影尚未确认时，返回 `FKA_DISCOVERY_PENDING`。若可核实变更已经保存但投影已被后续操作替代，返回 `FKA_DISCOVERY_SUPERSEDED`。这两种结果的 `sideEffectStatus` 均为 `known`。
+
 默认 discard 保留正文；显式 purgeBody 要 Host retention.policyRef、准确候选及无引用/在途/未知副作用，之后保留拒绝旧 ID 重放的 tombstone。SDK discard 的 generationId 清理还要 discovery.readReferences 返回准确 generationId/evidenceRef、referenced=false、closedForNewRuns=true，并保证清理期间新 Run 接入持续关闭。先 CAS 撤映射并读回，再核引用、marker 和全文件；仍映射/引用、链接、所有权不符或用户增改均保留，正式版本不删除，旧 publication 重放不重建已移除目录。
 
 错误含类型 code、retryable、sideEffectStatus，例如 FKA_HOST_BINDING_MISSING、FKA_SCOPE_DENIED、FKA_CONFLICT、FKA_BUDGET_EXHAUSTED、FKA_DEADLINE、FKA_INFLIGHT、FKA_RECONCILIATION_REQUIRED、FKA_IDEMPOTENCY_EXPIRED。当前开发 schemaVersion=2，旧格式只读识别后拒绝，不迁移/清空。业务复制/迁移继续使用当前批准源和 CollectionPlan，逐回执对账，不盲删源。

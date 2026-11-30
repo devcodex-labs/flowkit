@@ -575,7 +575,7 @@ function bindingRuntime(runtime,policy) {
       || approved.mode!==value.mode || typeof value.implementation!=='function') {
       throw fail('FK_I_POLICY_MISMATCH','unapproved Runtime binding: '+key);
     }
-    const implementation=value.implementation;
+    const implementation=value.implementation.bind(value);
     bound[key]=key==='skillResolver' ? descriptor=>{
       const reference=descriptor.skill ?? descriptor.agent;
       return implementation(reference,descriptor);

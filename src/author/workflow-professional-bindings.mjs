@@ -1,5 +1,6 @@
 import { checkProfessionalSkill, prepareProfessionalSkill, professionalMatchKey } from './professional-skills.mjs';
 import { isWorkflowId } from '../shared/contracts.mjs';
+import { authorIdentity } from './host-target.mjs';
 
 /** Search always precedes drafting. Only Host-supplied material can become a Plan pin. */
 export async function bindProfessionalNeeds(proposal, { catalog, collection, requestContext, signal, read, draftSkill, drafts, selectionFor, selectCandidates, verifyApplicability }) {
@@ -16,7 +17,7 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
       { value: 'revise-workflow', label: 'Revise the workflow requirement', reason: 'Change the explicit Skill requirement in a new reviewed Plan.' }
     ], recommended: 'resolve-catalog'
   });
-  const issues = [], nodes = [];
+  const issues = [], nodes = [], verifiedLocalSearches = new Map();
   for (const node of proposal.nodes) {
     const needs = node.professionalNeeds;
     if (needs === undefined) { nodes.push(node); continue; }
@@ -29,8 +30,23 @@ export async function bindProfessionalNeeds(proposal, { catalog, collection, req
     const requiredSkills = [];
     for (const { id, description } of needs) {
       const selection = selectionFor(node.id, id);
+      const { next: _next, ...contract } = node.options ?? {};
       const result = catalog && await read({ findProfessionalSkill: id }, () =>
-        catalog.search({ id, description, selection, collection, requestContext, signal, selectCandidates, verifyApplicability }));
+        catalog.search({ id, description, selection, collection, requestContext, signal, selectCandidates, verifyApplicability,
+          async reuseVerifiedLocalSearch(snapshot, search) {
+            const key = authorIdentity([snapshot, id, description, selection ?? null, node.requiredRole ?? null,
+              node.description ?? null, contract]);
+            signal?.throwIfAborted();
+            if (verifiedLocalSearches.has(key)) return verifiedLocalSearches.get(key);
+            const found = await search();
+            signal?.throwIfAborted();
+            if (found?.complete === true && !found.denied && !found.unresolvedCandidates &&
+                found.matches?.length === 1 && found.matches[0].approved === true &&
+                found.matches[0].source === 'collection:' + collection.id) {
+              verifiedLocalSearches.set(key, found);
+            }
+            return found;
+          } }));
       const unresolvedCandidates = result?.unresolvedCandidates === true;
       if (result?.denied === true || !Array.isArray(result?.matches) ||
         (!result.matches.length && (result.complete !== true || unresolvedCandidates))) {

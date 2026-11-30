@@ -13,6 +13,7 @@ import {compileInteractive,createInteractiveCoordinator,createSqliteCheckpointSt
   createSqliteInteractivePersistence,createInteractiveHostContext,createTrustedInteractiveHost,
   createAgentReceiptStatement,encodeAgentReceiptStatement,start,resume,complete} from '../../src/interactive/index.mjs';
 import {prepareStandardSkill,publishStandardSkill} from '../../src/author/standard-artifact.mjs';
+import {runApprovedCollectionWorkflow} from '../../src/author/approved-run.mjs';
 import {artifactDigest,professionalSkillFileHashes} from '../../src/shared/artifact-identity.mjs';
 import {createIndependentAgentAdapter,createApiAgentAdapter} from '../../src/host.mjs';
 import {openLocalSkillStore} from '../../src/author/local-skill-store.mjs';
@@ -284,15 +285,66 @@ test('Versioned Host exposes pinned Prepared Task with approved callback version
   } finally {p.close();}
 });
 
+test('approved P0-A preserves class Runtime methods while checking sourced pins', async t => {
+  const f = await fixture(t);
+  const skill = prepareProfessionalSkill({ id: 'team', directory: 'team', name: 'team' }, { id: 'inspect', name: 'inspect',
+    version: '1.0.0', description: 'Inspect the message', body: 'Return the inspected message as an answer.' });
+  const profile = { id: 'local', digest: artifactDigest('approved-p0-a-profile') };
+  const { candidate, diagnostics } = await prepareStandardSkill({ file: f.file, collectionId: 'team', skillId: 'workflow',
+    name: 'workflow', description: 'Inspect the message', version: '1.0.0', hostProfile: profile, buildId: 'approved-p0-a',
+    executionMode: 'interactive-p0-a', safetyPolicies: [],
+    professionalSkills: [{ nodeId: 'worker', id: 'inspect', version: '1.0.0', digest: skill.manifest.digest, source: 'collection:team' }] });
+  assert.ok(candidate, JSON.stringify(diagnostics));
+  await writeFile(path.join(f.dir, 'workflow.js'), candidate.files['workflow.js']);
+  const catalog = openLocalSkillStore(path.join(f.dir, 'catalog.sqlite'), () => true);
+  try {
+    const approval = { reviewRef: 'review', approvalRef: 'approval', previousHash: null };
+    await publishStandardSkill(candidate, approval, catalog);
+    class Runtime {
+      #digest = skill.manifest.digest;
+      async prepareAgentTask(task, context) {
+        assert.equal(this.#digest, skill.manifest.digest);
+        return { protocolVersion: 2, task, descriptionResources: context.descriptionResources, skills: [] };
+      }
+      authorizeAgentTask(prepared) { return prepared.skills[0].digest === this.#digest; }
+      validateResult(_schema, result) { return result.digest === this.#digest ? [] : ['wrong result']; }
+    }
+    const runtime = Object.freeze(new Runtime());
+    let granted = true;
+    const host = { runtime, hostProfile: profile, authorizeExecution: () => granted,
+      resolveApplicableSafetyPolicies: () => [], resolveRunProfessionalSkill(pin) {
+        return { authorized: true, source: pin.source, candidate: skill };
+      }, interactive: { store: f.store, policy: f.policy, startKey: 'approved-p0-a' } };
+    const target = { collectionId: 'team', skillId: 'workflow', candidateHash: candidate.hash, skillDirectory: f.dir, executionRef: 'run' };
+    const waiting = await runApprovedCollectionWorkflow(catalog, target, host, { message: 'pinned' });
+    assert.equal(waiting.status, 'waiting', JSON.stringify(waiting));
+    assert.equal(waiting.pending.preparedTask.skills[0].digest, skill.manifest.digest);
+    granted = false;
+    await assert.rejects(runApprovedCollectionWorkflow(catalog, target, host), /Host denied/);
+  } finally { catalog.close(); }
+});
+
 function approvedP2Host(persistence, createAuth, hostProfile, taskPolicy, authorizeExecution, resolveRunProfessionalSkill) {
-  const binding = (id, mode, implementation) => ({ id, version: '1', mode, implementation });
-  const runtime = {
-    validateResult: binding('validate', 'pure-local', (_schema, result) => typeof result.answer === 'string' ? [] : ['answer required']),
-    prepareAgentTask: binding('prepare', 'trusted-read', (task, context) => ({ protocolVersion: 2, task,
-      descriptionResources: context.descriptionResources, skills: [] })),
-    authorizeAgentTask: binding('authorize', 'trusted-read', () => true),
-  };
-  const bindingManifest = Object.fromEntries(Object.entries(runtime).map(([key, { implementation, ...identity }]) => [key, identity]));
+  class Binding {
+    #implementation;
+    constructor(id, mode, implementation) {
+      this.id = id; this.version = '1'; this.mode = mode; this.#implementation = implementation;
+      Object.freeze(this);
+    }
+    implementation(...args) { return this.#implementation(...args); }
+  }
+  class Runtime {
+    #prepare = new Binding('prepare', 'trusted-read', (task, context) => ({ protocolVersion: 2, task,
+      descriptionResources: context.descriptionResources, skills: [] }));
+    validateResult = new Binding('validate', 'pure-local', (_schema, result) => typeof result.answer === 'string' ? [] : ['answer required']);
+    get prepareAgentTask() { return this.#prepare; }
+    authorizeAgentTask = new Binding('authorize', 'trusted-read', () => true);
+  }
+  const runtime = Object.freeze(new Runtime());
+  const bindingManifest = Object.fromEntries(['validateResult', 'prepareAgentTask', 'authorizeAgentTask'].map(key => {
+    const { id, version, mode } = runtime[key];
+    return [key, { id, version, mode }];
+  }));
   return { hostProfile, authorizeExecution, resolveApplicableSafetyPolicies: () => [], resolveRunProfessionalSkill, runtime, interactive: {
     ...persistence, startKey: 'signed-p2',
     auth: createAuth({ namespace: 'tasks', subjectId: 'local', authorize: () => true, authorizeTask: () => true }),
