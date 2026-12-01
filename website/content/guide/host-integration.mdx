@@ -126,7 +126,9 @@ Author 可选接入 Host 已授权的 Capability Graph。`capabilityGraph` 可�
 
 `flowkit_start_workflow` 接收 `requestId`、明确的 create/update/import 操作和目标引用。`flowkit_prepare_workflow` 的 `inputRef` 由 Host 解析为准确 draftId、turnId、expectedStateVersion、当前输入及实际上下文，再调用同一 `advanceTurn`。查看差异需要 draftId/candidateHash/previousHash。发布还需最新状态版本、publicationId、真实 reviewRef 和用户 approvalRef。批准登记与保存可以在一个事务中完成。通用 Host 的服务所有者使用 SDK 管理取消、对账和关闭。本机 FlowKit MCP 提供单轮取消、Design 尝试取消和草稿恢复。取消仍检查当前 Host 授权，物理清理和未知效果的对账可通过原身份继续观察。详见[本机 Author 指南](/guide/workflow-authoring)。
 
-若成功发布后响应超出 MCP 字节上限，调用方可在原 draftId/candidateHash/previousHash 上给 `flowkit_review_candidate` 加 `publicationId`，只读核对该次持久化回执。运行或集合操作可使用原 `executionRef` 或 `planRef` 向 Host 核对实际效果。后处理报错返回 `retryable: false`，小响应预算可能仅保留错误码。所有读回按当前授权执行。
+Host 可用 `limits.maxResponseBytes` 为 MCP 工具结果的 UTF-8 文本设置字节预算。省略或传入 `undefined` 时，FlowKit 不另加工具响应上限，传输层自身限制仍适用。若成功发布后响应超出 Host 预算，调用方可在原 draftId/candidateHash/previousHash 上给 `flowkit_review_candidate` 加 `publicationId`，只读核对该次持久化回执。运行或集合操作可使用原 `executionRef` 或 `planRef` 向 Host 核对实际效果。后处理报错返回 `retryable: false`，小响应预算可能仅保留错误码。所有读回按当前授权执行。
+
+草稿 Human 修订诊断含 `repair.witnessPrefix` 时，将 `repair.edge` 追加到该前缀即可还原完整的有界见证。编译器和历史草稿的 `repair.witness` 已含末边。已有的 `witnessTruncated` 仍表示更早的边已省略。
 
 `flowkit_review_candidate` 返回的 `rejection.actions` 使用相同的两种动作。Host 将动作的 `kind`、`candidateHash` 及当轮材料绑定到新的 `inputRef`，再调用 `flowkit_prepare_workflow`。客户端继续使用现有工具参数，候选变化后需要按当前草稿重新生成引用。
 
