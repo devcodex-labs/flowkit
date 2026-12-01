@@ -204,7 +204,8 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs, maxT
         });
         onProviderResponse?.(undefined, response);
       }
-      if (!response.ok || signal.aborted) await response.body?.cancel().catch(() => {});
+      // The API adapter inspects a bounded HTTP 400 for an explicit context-limit code.
+      if (signal.aborted || !response.ok && (json || response.status !== 400)) await response.body?.cancel().catch(() => {});
       signal.throwIfAborted();
       if (!json) return response;
       const result = response.ok ? await readModelJson(response, signal, isDesign ? 'FKA_DESIGN_RESPONSE_LIMIT' : 'FKA_SIZE_LIMIT') : undefined;

@@ -245,6 +245,28 @@ test('S1 the adapter retains a completed trusted receipt when the response body 
   assert.equal(result.usage.inputTokens + result.usage.outputTokens, 15);
 });
 
+test('S2 API distinguishes explicit Provider context, truncation and model format from indeterminate failures', async () => {
+  const cases = [
+    [Response.json({ error: { code: 'context_length_exceeded', message: 'Fixture' } }, { status: 400 }),
+      'provider-error', 'provider-context-limit'],
+    [Response.json({ error: { code: 'invalid_request_error', message: 'context_length_exceeded' } }, { status: 400 }),
+      'provider-error', undefined],
+    [Response.json({ ...terminal(), status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }),
+      'invalid-result', 'provider-output-truncated'],
+    [Response.json({ ...terminal(), status: 'incomplete' }), 'invalid-result', undefined],
+    [Response.json(answer([{ type: 'message', content: [{ type: 'output_text', text: '{' }] }])),
+      'invalid-result', 'model-output-format'],
+    [new Response('{'), 'invalid-result', undefined]
+  ];
+  for (const [response, code, reason] of cases) {
+    const result = await createApiAgentAdapter({ scope: 'failure-reason', model: 'fixture',
+      request: async () => response }).runAgentTask(prepared);
+    assert.equal(result.failure.code, code);
+    assert.equal(result.failure.reason, reason);
+    assert.equal(response.bodyUsed, true);
+  }
+});
+
 test('R01 explicit cumulative budgets permit same-key HTTP 429 and 503 retries with honest coverage', async t => {
   for (const status of [429, 503]) await t.test('HTTP ' + status, async () => {
     const sent = [];

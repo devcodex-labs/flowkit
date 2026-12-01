@@ -98,6 +98,37 @@ test('cancelled or late work retains physical capacity until its actual completi
   adapter.releaseRun('artifact-a', 'run-a');
 });
 
+test('S2 Independent Agent only takes declared deadlines and keeps the earlier parent or task limit', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const realTimeout = AbortSignal.timeout;
+  const timers = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    timers.push(ms);
+    return realTimeout(ms);
+  });
+  const parent = new AbortController();
+  const noLimit = createIndependentAgentAdapter({ scope: 'optional', authorize: () => true,
+    select: async request => ({ ...binding(request), async runAgentTask(_task, { signal }) {
+      assert.equal(signal, parent.signal);
+      now += 31000;
+      return { status: 'succeeded', result: {}, events: [] };
+    } }) });
+  assert.equal((await noLimit.runAgentTask(task(), { signal: parent.signal })).status, 'succeeded');
+  assert.deepEqual(timers, []);
+  const bounded = createIndependentAgentAdapter({ scope: 'optional', authorize: () => true, select: binding,
+    limits: { timeoutMs: 2000 } });
+  for (const [parentMs, taskMs] of [[500, 1000], [1500, 700]]) {
+    const prepared = task();
+    prepared.task.execution.deadlineMs = now + taskMs;
+    assert.equal((await bounded.runAgentTask(prepared, { deadlineMs: now + parentMs })).status, 'succeeded');
+  }
+  assert.deepEqual(timers, [500, 700]);
+  const expired = await bounded.runAgentTask(task(), { deadlineMs: now - 1 });
+  assert.equal(expired.failure.code, 'agent-deadline');
+  assert.equal(expired.failure.sideEffectStatus, 'none');
+});
+
 test('denied or missing Host binding never dispatches the selected subject', async () => {
   const denied = createIndependentAgentAdapter({ scope: 'project', authorize: () => false,
     select: async request => ({ ...binding(request), runAgentTask: async () => assert.fail('Unauthorized Agent') }) });

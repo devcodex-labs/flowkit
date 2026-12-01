@@ -177,6 +177,10 @@ test('local service rejects unknown and invalid configuration before creating da
     [{ maxTotalTokens: null }, /maxTotalTokens/],
     [{ maxOutputTokens: 0 }, /maxOutputTokens/],
     [{ maxTotalTokens: 100 }, /injected modelBinding/],
+    [{ budgetPolicy: { maxRequest: 9 } }, /Unknown budgetPolicy field/],
+    [{ documentBudgetPolicy: { maxBytes: 0 } }, /documentBudgetPolicy.maxBytes/],
+    [{ budgetPolicy: { durationMs: 2147483648 } }, /budgetPolicy.durationMs/],
+    [{ documentBudgetPolicy: null }, /documentBudgetPolicy must be an object/],
     [{ authorTurnDurationMs: 2147483648 }, /authorTurnDurationMs/],
     [{ designTurnDurationMs: 1.5 }, /designTurnDurationMs/],
     [{ resourceReadTimeoutMs: 0 }, /resourceReadTimeoutMs/],
@@ -206,7 +210,12 @@ test('local Author default and all-turn override budgets are persisted by the ac
   const credential = 'test-effective-local-budget-credential';
   let now = Date.now(), advanced = false;
   t.mock.method(Date, 'now', () => now);
-  for (const [index, durationMs, expected] of [[0, undefined, [undefined, undefined]], [1, 120000, [120000, 120000]]]) {
+  const declared = { maxRequests: 11, maxToolCalls: 3, maxIoCalls: 12, maxBytes: 12 * 1024 * 1024, maxResponseBytes: 900000 };
+  for (const [index, durationMs, expected, config] of [
+    [0, undefined, [undefined, undefined], {}], [1, 120000, [120000, 120000], {}],
+    [2, 120000, [100000, 110000], { budgetPolicy: { ...declared, durationMs: 100000 },
+      documentBudgetPolicy: { durationMs: 110000, maxRequests: 14, maxIoCalls: 23 } }]
+  ]) {
     const dataDir = path.join(root, 'state-' + index);
     const modelBinding = monthlyTimesheetModel();
     const request = modelBinding.execution.request;
@@ -230,7 +239,7 @@ test('local Author default and all-turn override budgets are persisted by the ac
       return { status: 'succeeded', result, events: [] };
     };
     const service = await startLocalMcp({ listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports-' + index),
-      ...(durationMs === undefined ? {} : { authorTurnDurationMs: durationMs }) }, { credential, modelBinding });
+      ...(durationMs === undefined ? {} : { authorTurnDurationMs: durationMs }), ...config }, { credential, modelBinding });
     const client = new Client({ name: 'local-budget-test', version: '1.0.0' });
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
@@ -266,8 +275,13 @@ test('local Author default and all-turn override budgets are persisted by the ac
           [durationMs !== undefined, durationMs !== undefined]);
         const ordinary = budget('ordinary').limits, material = budget('material').limits;
         assert.deepEqual([ordinary.durationMs, material.durationMs], expected);
-        assert.deepEqual([ordinary.maxRequests, material.maxRequests], [8, 168]);
-        assert.equal(material.maxBytes, 48 * 1024 * 1024);
+        if (config.budgetPolicy) {
+          assert.deepEqual(ordinary, config.budgetPolicy);
+          assert.deepEqual(material, { ...config.budgetPolicy, ...config.documentBudgetPolicy });
+        } else {
+          assert.deepEqual([ordinary.maxRequests, material.maxRequests], [8, 168]);
+          assert.equal(material.maxBytes, 48 * 1024 * 1024);
+        }
       } finally { db.close(); }
     } finally { await client.close(); await service.close(); }
   }
@@ -456,6 +470,19 @@ test('the local model deadline covers the formal Intent response body', async ()
   } finally {
     clearTimeout(keepAlive);
   }
+});
+
+test('S2 the reference OpenAI binding preserves bounded context error evidence for TaskV2', async () => {
+  const response = Response.json({ error: { code: 'context_length_exceeded', message: 'Fixture' } }, { status: 400 });
+  const binding = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic', async fetcher() { return response; } });
+  const { runtime } = await binding.execution.createSession({ request: binding.execution.request });
+  const result = await runtime.runAgentTask({ task: { node: { id: 'proposal' },
+    execution: { requestId: 'synthetic-context' }, task: { description: 'Controlled Plan' } }, descriptionResources: [], skills: [] });
+  assert.equal(result.failure.code, 'provider-error');
+  assert.equal(result.failure.reason, 'provider-context-limit');
+  assert.equal(result.usage.providerRequests, 1);
+  assert.equal(result.usage.tokenCoverage.inputTokens, 'unknown');
+  assert.equal(response.bodyUsed, true);
 });
 
 test('direct local model response-body timeouts are attributed to the model, including through Graph', async () => {

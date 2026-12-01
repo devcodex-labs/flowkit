@@ -267,7 +267,7 @@ test('preflight and outstanding adapter abort keep their phase and are never acc
   assert.deepEqual(turn.budget.observedTokens, { inputTokens: 2, outputTokens: 0 });
 });
 
-test('S1 the fourth completed receipt reaches real Plan validation when the Host omits token policy', async t => {
+test('S1/S2 the fourth completed receipt reaches real Plan validation within the ordinary byte limits', async t => {
   const sourceRef = { root: 'input', pointer: '' };
   const intentCandidate = {
     version: 'candidate-2', kind: 'request', normalizedInput: 'Inspect', relatedKeys: ['inspect'],
@@ -284,6 +284,7 @@ test('S1 the fourth completed receipt reaches real Plan validation when the Host
   const reported = [undefined, [37180, 11183], [46363, 11387], [64661, 12301], [20, 5]];
   for (const maxTotalTokens of [64000, undefined]) {
     const stages = [];
+    const envelopes = [];
     let planDiagnostics;
     const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic', maxTotalTokens,
       async fetcher(_url, { body }) {
@@ -291,6 +292,7 @@ test('S1 the fourth completed receipt reaches real Plan validation when the Host
         assert.equal(Object.hasOwn(wire, 'max_output_tokens'), maxTotalTokens !== undefined && stages.length > 0);
         const task = stages.length ? JSON.parse(wire.input.at(-1).content.split('\n').at(-1)).task : undefined;
         const stage = task?.node.id ?? 'intent';
+        envelopes.push({ stage, bytes: Buffer.byteLength(body) });
         const counts = reported[stages.length];
         const responseId = 'receipt-' + (stages.length + 1);
         stages.push(stage);
@@ -305,8 +307,9 @@ test('S1 the fourth completed receipt reaches real Plan validation when the Host
             if (stages.length === 3) assert.equal(planDiagnostics[0].code, 'FKA_PLAN_JSON_INVALID');
           }
           // The first two Provider returns have legal TaskV2 envelopes and invalid Plans.
-          value = { rawText: stages.length === 4 ? JSON.stringify(repairedPlan) :
-            stages.length === 2 ? '{' : JSON.stringify({ entryNodeId: 'missing', nodes: [] }) };
+          const plan = stages.length === 4 ? JSON.stringify(repairedPlan) :
+            stages.length === 2 ? '{' : JSON.stringify({ entryNodeId: 'missing', nodes: [] });
+          value = { rawText: plan.padEnd([0, 0, 54000, 55000, 59000][stages.length], ' ') };
         }
         return Response.json({ id: responseId, status: 'completed',
           ...(counts ? { usage: { input_tokens: counts[0], output_tokens: counts[1] } } : {}),
@@ -315,7 +318,9 @@ test('S1 the fourth completed receipt reaches real Plan validation when the Host
       } });
     const f = await setup(t, { useNodeOptionsForNewDrafts: true, execution: model.execution });
     f.options.authorization.observeReview = model.observeReview;
-    const result = await candidate(f);
+    const draft = await f.start();
+    const result = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'turn',
+      input: 'Inspect', contextSnapshot: { materials: [{ id: 'short-material', title: 'Source', content: 'x'.repeat(11200) }] } }, context);
     assert.deepEqual(stages.slice(0, 4), ['intent', 'proposal', 'plan-repair', 'plan-repair'], JSON.stringify(result.diagnostics));
     assert.ok(planDiagnostics.length > 0);
     assert.notEqual(planDiagnostics[0].code, 'FKA_PLAN_JSON_INVALID');
@@ -342,10 +347,72 @@ test('S1 the fourth completed receipt reaches real Plan validation when the Host
     } else {
       assert.equal(stages[4], 'semantic-review');
       assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+      assert.equal(result.documentProgress, undefined);
+      assert.ok(envelopes.every(item => item.bytes < 262144));
+      t.diagnostic(JSON.stringify(envelopes));
       assert.ok(result.candidate.files['workflow.js']);
       assert.equal(result.reviewReceipt.qualified, true);
       assert.equal(result.approvalReceipt, null);
     }
+  }
+});
+
+test('S2 ordinary Author retains the default request policy and admits a configured ninth discovery-path request', async t => {
+  const capabilityId = 'demo::inspect';
+  const item = { capability: { id: capabilityId }, applicability: { status: 'applicable' } };
+  const meta = { completeness: 'complete' };
+  for (const [matches, maxRequests, expected] of [[2, 8, 5], [3, 8, 6], [6, 8, 8], [6, 9, 9]]) {
+    const f = await setup(t, { useNodeOptionsForNewDrafts: true, budgetPolicy: { maxRequests },
+      capabilityGraph: { async getCapabilities() { return { items: [item], meta }; },
+        async resolve() { return { nodes: [item], unresolved: [], meta }; } },
+      async discoverCapabilities({ request }) {
+        for (let index = 0; index < matches; index++) await request({ flowkitCapabilityMatch: { index } });
+        return { selection: { status: 'matched', ids: [capabilityId], completeness: 'complete',
+          applicability: [{ id: capabilityId, status: 'applicable' }] } };
+      } });
+    const previous = f.options.execution.request;
+    f.options.execution.request = input => input.flowkitCapabilityMatch ? {} : previous(input);
+    const draft = await f.start();
+    const result = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion,
+      turnId: 'discovery-path', input: 'Inspect', useCapabilityGraph: true }, context);
+    const stored = f.host.createMcpOptions().store.authorTransaction(state => state.readTurn(result.id, 'discovery-path'));
+    assert.equal(stored.budget.used.requests, expected, JSON.stringify(result.diagnostics));
+    const ready = matches + 3 <= maxRequests;
+    assert.equal(result.status, ready ? 'candidate-ready' : 'needs-revision', JSON.stringify(result.diagnostics));
+    if (!ready) assert.match(JSON.stringify(result.diagnostics), /maxRequests\/byte budget exhausted/);
+  }
+});
+
+test('S2 document Plan fallback is restricted to verified context, truncation and format failures', async t => {
+  const variants = [
+    ['provider-error', 'provider-context-limit', true, true],
+    ['invalid-result', 'provider-output-truncated', true, true],
+    ['invalid-result', 'model-output-format', true, true],
+    ['invalid-result', undefined, true, false],
+    ['provider-error', undefined, true, false],
+    ['token-limit', 'provider-output-truncated', true, false],
+    ['provider-error', 'provider-context-limit', false, false],
+    ['invalid-result', 'provider-output-truncated', true, false, 'unknown']
+  ];
+  for (const [code, reason, long, split, sideEffectStatus = 'none'] of variants) {
+    const f = await setup(t, { documentTask(kind, input) {
+      if (kind === 'document-extract') return { sectionId: input.id, classification: 'mixed', rules: ['Inspect'], links: [] };
+      if (kind === 'document-merge') return { rules: ['Inspect'], links: [] };
+      assert.equal(kind, 'document-outline');
+      throw new Error('Stop after observing document fallback');
+    } });
+    const previous = f.options.execution.request;
+    f.options.execution.request = input => {
+      if (input.prepared?.task.node.id !== 'proposal') return previous(input);
+      return { status: 'failed', failure: { code, ...(reason ? { reason } : {}), message: 'controlled binding failure',
+        retryable: false, sideEffectStatus }, events: [] };
+    };
+    const draft = await f.start();
+    const result = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion,
+      turnId: 'route', input: 'Inspect', contextSnapshot: { materials: [{ id: 'spec', title: 'Contract',
+        content: 'Contract rule.\n'.repeat(long ? 1600 : 100) }] } }, context);
+    assert.equal(f.calls.some(item => item.prepared?.task.node.id === 'document-outline'), split,
+      JSON.stringify({ code, reason, long, diagnostics: result.diagnostics }));
   }
 });
 

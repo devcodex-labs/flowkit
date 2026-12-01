@@ -1,4 +1,4 @@
-import { during } from '../runtime/tasks.mjs';
+import { activityDeadline, during, taskDeadlineSignal } from '../runtime/tasks.mjs';
 
 const nonempty = value => typeof value === 'string' && value.length > 0;
 
@@ -12,8 +12,9 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
       Reflect.ownKeys(limits).some(key => !['maxConcurrent', 'maxSessions', 'timeoutMs'].includes(key))) {
     throw new TypeError('Unknown Independent Agent limit field');
   }
-  const { maxConcurrent = 4, maxSessions = 64, timeoutMs = 30000 } = limits;
-  if (![maxConcurrent, maxSessions, timeoutMs].every(value => Number.isSafeInteger(value) && value > 0)) {
+  const { maxConcurrent = 4, maxSessions = 64, timeoutMs } = limits;
+  if (![maxConcurrent, maxSessions, ...(timeoutMs === undefined ? [] : [timeoutMs])]
+    .every(value => Number.isSafeInteger(value) && value > 0)) {
     throw new TypeError('Host execution limits must be positive integers');
   }
   const sessions = new Map();
@@ -28,9 +29,10 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
       const runId = task.run.runId;
       const nodeId = task.node.id;
       const owner = runKey(artifactHash, runId);
-      const deadline = Math.min(task.execution.deadlineMs ?? Infinity, context.deadlineMs ?? Infinity, Date.now() + timeoutMs);
-      const timer = AbortSignal.timeout(Math.max(1, Math.min(2147483647, deadline - Date.now())));
-      const signal = context.signal ? AbortSignal.any([timer, context.signal]) : timer;
+      const taskDeadline = task.execution.deadlineMs;
+      const enclosingDeadline = taskDeadline === undefined ? context.deadlineMs :
+        Math.min(context.deadlineMs ?? taskDeadline, taskDeadline);
+      const signal = taskDeadlineSignal(activityDeadline(enclosingDeadline, timeoutMs), context.signal);
       const events = [];
       let started = false;
       let released = false;
@@ -96,7 +98,7 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
         if (signal.aborted && (!binding || typeof binding.cancel === 'function')) {
           cancellation = (binding ? Promise.resolve(binding) : selection)?.then(selected => selected?.cancel?.());
         }
-        if (context.signal?.aborted) return { status: 'cancelled', reason: 'Host cancelled the routed task',
+        if (context.signal?.aborted && signal.reason === context.signal.reason) return { status: 'cancelled', reason: 'Host cancelled the routed task',
           sideEffectStatus: started ? 'unknown' : 'none', events };
         return { status: 'failed', failure: { code: signal.aborted ? 'agent-deadline' : 'agent-binding-rejected',
           message: String(error?.message ?? error), retryable: false, sideEffectStatus: started ? 'unknown' : 'none' }, events };

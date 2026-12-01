@@ -149,6 +149,36 @@ test('I4 S93/S99: exact reservation boundary dispatches once; one byte less and 
   }
 });
 
+test('S2 Author byte reserves bound four concurrent requests and keep unknown or oversized responses charged', async () => {
+  const maximum = 1024 * 1024;
+  const inputs = [0, 1, 2, 3].map(index => ({ index }));
+  const maxBytes = inputs.reduce((sum, input) => sum + jsonBytes(input) + maximum, 0);
+  const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy({ maxBytes, maxResponseBytes: maximum })) };
+  const finish = [];
+  let admitted;
+  const allDispatched = new Promise(resolve => { admitted = resolve; });
+  const ports = createTurnPorts({ changeTurn: operation => operation(turn), signal: new AbortController().signal,
+    requestContext: context, track() {}, beforeDispatch() {}, execution: {
+      request(input) { return new Promise((resolve, reject) => {
+        finish[input.index] = { resolve, reject };
+        if (finish.filter(Boolean).length === 4) admitted();
+      }); }
+    } });
+  const work = inputs.map(input => ports.request(input));
+  const settled = Promise.allSettled(work);
+  await allDispatched;
+  assert.equal(turn.budget.used.bytes, maxBytes);
+  await assert.rejects(ports.request({ index: 4 }), /byte budget exhausted/);
+  finish[0].resolve({});
+  finish[1].resolve('x'.repeat(maximum - 1));
+  finish[2].reject(new Error('Transport ended without a receipt'));
+  finish[3].resolve('x'.repeat(maximum - 2));
+  assert.deepEqual((await settled).map(result => [result.status, result.reason?.code]),
+    [['fulfilled', undefined], ['rejected', 'FKA_SIZE_LIMIT'], ['rejected', undefined], ['fulfilled', undefined]]);
+  assert.equal(turn.budget.used.requests, 4);
+  assert.equal(turn.budget.used.bytes, maxBytes - maximum + jsonBytes({}));
+});
+
 test('failed processing of a dispatched write result stays unknown across SQLite reopen', async t => {
   for (const [kind, makeOutput, diagnostic] of [
     ['oversized', () => ({ output: 'x'.repeat(4096) }), 'FKA_SIZE_LIMIT'],

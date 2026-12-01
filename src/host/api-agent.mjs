@@ -4,8 +4,8 @@ import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { observeProviderResponse, summarizeProviderTokens } from '../shared/provider-response.mjs';
 import { activityDeadline, during, taskDeadlineSignal } from '../runtime/tasks.mjs';
 
-function fail(code, message, sideEffectStatus) {
-  throw Object.assign(new Error(message), { code, sideEffectStatus });
+function fail(code, message, sideEffectStatus, reason) {
+  throw Object.assign(new Error(message), { code, sideEffectStatus, reason });
 }
 
 function effectWithFailure(observed, reported) {
@@ -39,8 +39,12 @@ async function readResponse(response, maximum, signal) {
       if (size > maximum) fail('size-limit', 'Provider response exceeds the configured budget');
       chunks.push(value);
     }
-    if (!response.ok) return undefined;
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    if (!response.ok && response.status !== 400) return undefined;
+    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
+    catch (error) {
+      if (response.ok) throw error;
+      return undefined;
+    }
   } finally {
     await waitForCleanup(signal, () => reader.cancel()).catch(() => {});
   }
@@ -204,14 +208,20 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             throw error;
           }
           if (event.expectedTransport) fail('provider-transport-mismatch', 'Reported Provider transport differs from the Host binding', sideEffects);
-          if (!response.ok) fail('provider-error', transport === 'http' ? `Provider returned HTTP ${response.status}` :
-            'Codex CLI binding returned an unsuccessful response', sideEffects);
+          if (!response.ok) {
+            const contextLimit = transport === 'http' && response.status === 400 && result?.error?.code === 'context_length_exceeded';
+            fail('provider-error', contextLimit ? 'Provider context window exceeded' : transport === 'http'
+              ? `Provider returned HTTP ${response.status}` : 'Codex CLI binding returned an unsuccessful response',
+            sideEffects, contextLimit ? 'provider-context-limit' : undefined);
+          }
           Object.assign(event, observeProviderResponse(result, response, transport));
           check();
           if (tokenSummary().overflowedTokens) fail('invalid-usage', 'Provider token usage exceeds the safe aggregate range', sideEffects);
           if (remainingTokens() < 0) fail('token-limit', 'API task token budget exceeded', sideEffects);
           if (event.invalidUsage) fail('invalid-usage', 'Provider returned invalid or conflicting token usage', sideEffects);
-          if (event.providerStatus === 'truncated') fail('invalid-result', 'Provider output was truncated at its output token limit', sideEffects);
+          if (event.providerStatus === 'truncated') {
+            fail('invalid-result', 'Provider output was truncated at its output token limit', sideEffects, 'provider-output-truncated');
+          }
           if (event.providerStatus === 'refused') fail('provider-refused', 'Provider refused the task', sideEffects);
           if (event.providerStatus !== 'completed' || !Array.isArray(result.output)) fail('invalid-result', 'Provider did not complete the task', sideEffects);
           const calls = result.output.filter(item => item.type === 'function_call');
@@ -220,8 +230,10 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
               .filter(item => item.type === 'output_text').map(item => item.text).join('');
             let value;
             try { value = JSON.parse(text); }
-            catch { fail('invalid-result', 'Agent result is not valid JSON', sideEffects); }
-            if (!value || Array.isArray(value) || typeof value !== 'object') fail('invalid-result', 'Agent result must be a JSON object', sideEffects);
+            catch { fail('invalid-result', 'Agent result is not valid JSON', sideEffects, 'model-output-format'); }
+            if (!value || Array.isArray(value) || typeof value !== 'object') {
+              fail('invalid-result', 'Agent result must be a JSON object', sideEffects, 'model-output-format');
+            }
             return { status: 'succeeded', result: value, sideEffectStatus: sideEffects, usage: finalUsage(), events };
           }
           if (!supportsTools) fail('capability-unavailable', 'Provider attempted an unavailable tool');
@@ -316,6 +328,8 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
         return { status: 'failed', failure: { code: signal.aborted ? 'deadline-exceeded' : failureCode,
           message: failureCode === 'token-limit' && error.code === 'invalid-result'
             ? `API task token budget exhausted: ${error.message}` : String(error?.message ?? error),
+          ...(!signal.aborted && failureCode === error?.code &&
+            ['provider-context-limit', 'provider-output-truncated', 'model-output-format'].includes(error?.reason) ? { reason: error.reason } : {}),
           retryable: false, sideEffectStatus: effect }, usage: finalUsage(), events: events.map(event => ({ ...event })) };
       }
     }

@@ -159,7 +159,9 @@ interface ExecutionObservations { readonly events: readonly TaskJsonObject[]; re
 export type AgentExecutionResult = ExecutionObservations & (
   { readonly status: 'succeeded'; readonly result: TaskJsonObject; readonly sideEffectStatus?: SideEffectStatus } |
   { readonly status: 'failed'; readonly failure: { readonly code: string; readonly message: string;
-    readonly retryable: boolean; readonly sideEffectStatus: SideEffectStatus } } |
+    readonly retryable: boolean; readonly sideEffectStatus: SideEffectStatus;
+    /** Evidence used by document authoring to decide whether a Plan can be split. */
+    readonly reason?: 'provider-context-limit' | 'provider-output-truncated' | 'model-output-format' } } |
   { readonly status: 'cancelled'; readonly reason: string; readonly sideEffectStatus: SideEffectStatus }
 );
 export interface Runtime {

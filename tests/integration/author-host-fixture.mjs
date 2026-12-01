@@ -32,7 +32,7 @@ export async function fixture(file, overrides = {}) {
         }
         if (id === 'proposal' && overrides.documentPlanFallback) {
           return { status: 'failed', failure: { code: 'invalid-result', message: 'Incomplete Plan response',
-            sideEffectStatus: 'none', retryable: false }, events: [] };
+            reason: 'model-output-format', sideEffectStatus: 'none', retryable: false }, events: [] };
         }
         const plan = overrides.proposal ?? (input.prepared.task.input.authorizedRequest?.planSource === 'node-options' ? executableProposal : proposal);
         const result = id === 'proposal' || id === 'plan-repair' ? { rawText: JSON.stringify(plan) } :

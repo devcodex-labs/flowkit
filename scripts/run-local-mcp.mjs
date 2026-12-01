@@ -104,6 +104,7 @@ const localStringFields = ['namespace', 'workspaceId', 'dataDir', 'exportDir', '
   'defaultCollection', 'authorProvider', 'authorModelEnv', 'codexSkillsWorkspace'];
 const localTimeoutFields = ['authorTaskTimeoutMs', 'authorTurnDurationMs', 'designTurnDurationMs', 'resourceReadTimeoutMs'];
 const localTokenFields = ['maxTotalTokens', 'maxOutputTokens'];
+const localAuthorBudgetFields = ['durationMs', 'maxRequests', 'maxToolCalls', 'maxIoCalls', 'maxBytes', 'maxResponseBytes'];
 
 function checkedConfigObject(value, keys, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -137,7 +138,8 @@ export function selectLocalJournalKey(kind, context, collectionId, requestId, or
 
 /** Validate the documented local service input, not the independent Host dependency ports. */
 function validateLocalConfig(config) {
-  checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, ...localTokenFields, 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
+  checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, ...localTokenFields,
+    'budgetPolicy', 'documentBudgetPolicy', 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
   for (const key of localStringFields) {
     if (config[key] !== undefined && !nonblank(config[key])) throw new TypeError('Invalid local config field: ' + key);
   }
@@ -151,6 +153,15 @@ function validateLocalConfig(config) {
     const value = config[key];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
       throw new TypeError('Local model token policies must be finite positive integers: ' + key);
+    }
+  }
+  for (const name of ['budgetPolicy', 'documentBudgetPolicy']) {
+    if (config[name] === undefined) continue;
+    checkedConfigObject(config[name], localAuthorBudgetFields, name);
+    for (const [key, value] of Object.entries(config[name])) {
+      if (!Number.isSafeInteger(value) || value < 1 || key === 'durationMs' && value > 2147483647) {
+        throw new TypeError(`Invalid local Author budget field: ${name}.${key}`);
+      }
     }
   }
   if (config.listen !== undefined) {
@@ -1120,8 +1131,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       },
       budgetPolicy: { durationMs: config.authorTurnDurationMs, maxRequests: 8,
         // The internal compile port returns a candidate with Program, Mermaid and GraphSnapshot.
-        maxResponseBytes: localModelResponseBytes },
-      documentBudgetPolicy: { maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
+        maxResponseBytes: localModelResponseBytes, ...config.budgetPolicy },
+      documentBudgetPolicy: { maxRequests: config.budgetPolicy?.maxRequests ?? 168,
+        maxBytes: config.budgetPolicy?.maxBytes ?? 48 * 1024 * 1024, ...config.documentBudgetPolicy },
       execution: model.execution,
       resolveImportSource({ sourceRef }) {
         const source = trustedImport(sourceRef);

@@ -168,7 +168,6 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   const policy = session.runtime.taskPolicy ?? {};
   const deadlineMs = turn.budget.deadlineMs === undefined ? policy.deadlineMs :
     Math.min(policy.deadlineMs ?? turn.budget.deadlineMs, turn.budget.deadlineMs);
-  const maxDispatches = policy.maxDispatches ?? turn.budget.limits.maxRequests;
   const supportsNodeOptions = ['standard', 'interactive-p0-b', 'interactive-p1', 'interactive-p2'].includes(draft.choices.executionMode);
   const answered = new Set(turn.answeredQuestionIds);
   const question = (id, text, values = ['clarify', 'revise']) => ({ id, question: text,
@@ -195,7 +194,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   function documents(context, request) {
     // Author identity is used for approvals; execution limits belong to the Host's session.
     const executionPolicy = { ...policy, deadlineMs, maxTaskBytes: Math.min(192000,
-      policy.maxTaskBytes ?? Infinity, turn.budget.limits.maxBytes), maxDispatches };
+      policy.maxTaskBytes ?? Infinity, turn.budget.limits.maxBytes) };
     const budget = createBudget(executionPolicy, signal);
     const { workflowId: id, version, artifactHash, programAbiVersion, semanticsVersion, compilerVersion } = options.coreIdentity;
     const workflow = { id, version, artifactHash, programAbiVersion, semanticsVersion, compilerVersion };
@@ -733,7 +732,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     }
   };
   const runtime = { ...session.runtime, evalWhen, isControlSignal: session.runtime.isControlSignal ?? (() => false),
-    taskPolicy: { ...policy, deadlineMs, maxDispatches,
+    taskPolicy: { ...policy, deadlineMs,
       maxTaskBytes: Math.min(policy.maxTaskBytes ?? Infinity, turn.budget.limits.maxBytes) },
     async runAgentTask(prepared, context) {
       const id = prepared.task.node.id;
@@ -764,9 +763,11 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         documentReview = receipt;
       }
       result = await observed(() => session.runtime.runAgentTask(prepared, context), id);
-      // A fresh document TaskV2 must not reset the explicit token budget of a failed Plan task.
-      if (documentWork && ['proposal', 'plan-repair'].includes(id) &&
-          result?.status === 'failed' && result.failure?.code === 'invalid-result') {
+      const { code, reason, sideEffectStatus } = result?.status === 'failed' ? result.failure ?? {} : {};
+      const canSplitPlan = sideEffectStatus === 'none' && (
+        code === 'invalid-result' && ['provider-output-truncated', 'model-output-format'].includes(reason) ||
+        code === 'provider-error' && reason === 'provider-context-limit');
+      if (documentWork && ['proposal', 'plan-repair'].includes(id) && canSplitPlan) {
         try {
           const plan = await documentWork.plan(prepared.task.input, prepared.task.task.description, trustedContracts);
           result = { status: 'succeeded', result: { rawText: JSON.stringify(plan) }, events: result.events };
