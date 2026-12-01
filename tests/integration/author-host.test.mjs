@@ -477,6 +477,34 @@ test('R02 the Author reservation keeps disputed actual transport and never charg
   }
 });
 
+test('R02 direct Professional Skill rejects conflicting transport reports before settling a business result', async () => {
+  const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy()) };
+  const ports = createTurnPorts({ changeTurn(operation) { return operation(turn); }, signal: new AbortController().signal,
+    requestContext: context, track() {}, beforeDispatch() {}, execution: { reportsProviderDispatch: true,
+      async request(_body, { onProviderDispatch, onProviderResponse }) {
+        onProviderDispatch('http');
+        onProviderResponse({ status: 'completed', usage: { input_tokens: 10, output_tokens: 1 } });
+        onProviderDispatch('codex-cli');
+        return { body: 'fixture' };
+      } } });
+
+  await assert.rejects(ports.request({ flowkitProfessionalSkill: {} }, { stage: 'professional-skill-draft' }),
+    { code: 'provider-transport-mismatch' });
+  const receipts = Object.values(turn.budget.reservations);
+  assert.equal(receipts.length, 1);
+  const [receipt] = receipts;
+  assert.equal(receipt.stage, 'professional-skill-draft');
+  assert.equal(receipt.status, 'unknown');
+  assert.equal(Object.hasOwn(receipt, 'resultHash'), false);
+  assert.equal(receipt.provider.transport, 'http');
+  assert.equal(receipt.usageStatus, 'unknown');
+  assert.equal(receipt.usage, undefined);
+  assert.deepEqual(receipt.tokenCoverage, { inputTokens: 'unknown', outputTokens: 'unknown', cachedInputTokens: 'unknown' });
+  assert.equal(turn.budget.observedTokens, undefined);
+  assert.equal(turn.budget.used.requests, 1);
+  assert.equal(turn.budget.used.bytes, receipt.inputBytes + receipt.outputReserved);
+});
+
 test('R03 complete Professional Skill objects separate invalid observation and reject an unsafe turn aggregate', async t => {
   const body = { body: 'Use the exact authorized workflow inputs and return the declared fields.' };
   const skillRequest = { flowkitProfessionalSkill: {} };

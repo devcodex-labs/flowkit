@@ -195,6 +195,11 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
         value.bytes.byteLength + jsonBytes({ ...value, bytes: null }) - 4 : jsonBytes(value);
       if (size > maximum) throw authorError('author-size', 'Port response exceeds reserved bytes');
       return { value, size };
+    }).then(result => {
+      if (transportMismatch) {
+        throw authorError('provider-transport-mismatch', 'Reported Provider transport differs from the Host binding or an earlier dispatch report');
+      }
+      return result;
     });
     const settled = pending.then(result => {
       let overflowedTokens;
