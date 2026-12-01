@@ -1,11 +1,12 @@
 import { run, compile, compileSource, check, evalWhen, isControlSignal } from '@devcodex-labs/flowkit';
-import type { CompileResult, Diagnostic, FlowkitOptions, Ctx } from '@devcodex-labs/flowkit';
+import type { CompileResult, Diagnostic, FlowkitOptions, Ctx, TokenCoverage } from '@devcodex-labs/flowkit';
 
 const options: FlowkitOptions = { trace: false, mermaid: true, skillCheck: false };
 const compiled: Promise<CompileResult> = compile('sample.workflow.ts', options);
 const virtual: Promise<CompileResult> = compileSource('', { filename: 'sample.workflow.js' });
 const diagnostics: Promise<Diagnostic[]> = check('sample.workflow.ts');
-void [compiled, virtual, diagnostics];
+const observed: TokenCoverage = 'partial';
+void [compiled, virtual, diagnostics, observed];
 const running = run('sample.workflow.ts', { isControlSignal });
 void running;
 // @ts-expect-error A control predicate is required on the host Runtime.

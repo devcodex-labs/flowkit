@@ -132,6 +132,7 @@ export interface IndependentAgentOptions {
     Promise<IndependentAgentBinding>;
   authorize(binding: Omit<IndependentAgentBinding, 'runAgentTask' | 'cancel'> & { scope: string; signal: AbortSignal }): boolean | Promise<boolean>;
   independentFrom?(prepared: PreparedAgentTask): Pick<IndependentAgentBinding, 'subjectId' | 'sessionId' | 'workspaceRef'> | null;
+  /** Optional timeoutMs tightens any declared task or parent deadline. Expiry fences dispatch and result acceptance. */
   limits?: { maxConcurrent?: number; maxSessions?: number; timeoutMs?: number };
 }
 export function createIndependentAgentAdapter(options: IndependentAgentOptions): {

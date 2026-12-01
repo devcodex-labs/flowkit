@@ -3,4 +3,4 @@ export { run, runArtifact, compile, compileArtifact, compileSource, check, evalW
 export type { FlowkitOptions, Diagnostic, CompileResult, Ctx, Runtime, AgentStep, WorkflowResult, RunResult, GraphSnapshotV1, GraphSnapshotEdge, InteractiveHumanDecision } from './index.js';
 export type { AgentTaskV2, PreparedAgentTask, TaskPreparation, AgentExecutionResult, DescriptionResource,
   HostPreparationContext, HostCapabilityProfile, CapabilitySupport, PreparedSkill, ResourceManifest,
-  TaskJsonValue, TaskJsonObject, TaskPolicy, SideEffectStatus } from './index.js';
+  TaskJsonValue, TaskJsonObject, TaskPolicy, SideEffectStatus, TokenCoverage } from './index.js';

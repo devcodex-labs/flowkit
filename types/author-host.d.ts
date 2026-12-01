@@ -92,7 +92,8 @@ export interface AuthorHostOptions {
   defaults?: AuthorChoices;
   /** Compile the initial Standard Plan from its validated node options. */
   useNodeOptionsForNewDrafts?: boolean;
-  /** Ordinary policy and shared baseline for material-based turns; omitted maxRequests defaults to 24/168 respectively. */
+  /** Guarded turn requests (including Provider retries) have a separate limit from TaskPolicy.maxDispatches.
+   * Omitted maxRequests defaults to 24 for ordinary turns and 168 for material-based turns. */
   budgetPolicy?: Partial<AuthorBudgetPolicy>;
   /** Explicit finite overrides of the material-based policy. Undefined inherits; null and unknown fields are rejected. */
   documentBudgetPolicy?: Partial<AuthorBudgetPolicy>;

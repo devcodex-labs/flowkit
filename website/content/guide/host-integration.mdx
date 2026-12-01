@@ -30,6 +30,8 @@ Author 审查候选时，宿主的 `authorization.resolveApplicableSafetyPolicie
 
 每个业务调用独立传 `AuthorRequestContext={namespace,principalId,sessionId,workspaceId,authorizedCollections,authorizationSnapshotRef}`，由当前 Host 认证生成，不从模型参数补造或缓存上次 HTTP 身份。完整类型见[Host 类型](/reference/types#author-types)。
 
+Author 的 `maxRequests` 限制整个回合经过 guarded ports 的请求，HTTP 重试逐笔计入。`TaskPolicy.maxDispatches` 独立限制 Runtime 的任务派发，沿用显式 Host 值或 Runtime 默认 1024。回合字节先按请求与最大响应预留，结算时按已确认的响应大小归还余量。
+
 Author 新建操作的幂等作用域是 namespace、principalId、workspaceId、collectionId 和 requestId；同一作用域内原材料重发返回原草稿，材料改变则冲突。回合绑定原 draftId、turnId、稳定调用主体和实际请求材料；重新连接或刷新授权不自动创建新草稿或回合。每次重放仍核验当前操作及读取权限，历史版本和已发生效果不变。旧开发库的连接绑定指纹只能在原材料和身份可以精确核验时重放，否则明确冲突，不重新派发或删除历史。绑定请求的 MCP 集合列表仅使用当前认证上下文与服务配置的交集；授权回调仍是每次操作的门禁。Host 可在 `createMcpOptions(context, bindings)` 中指定已经授权的逻辑 `defaultCollectionId`，普通工具可省略集合 ID；未配置默认且只有一个授权集合时也可自动选择。多个集合无明确默认、或配置的默认已不在授权范围时，必须明确传入获授权的 `collectionId`，不自动切换项目。集合变更计划始终指定目标集合；候选导出同样核对草稿归属，能力匹配回调接收准确集合 ID。MCP 起草请求按稳定集合 ID 识别，显示名称从当前批准集合取得，不再写入请求指纹；重命名后原草稿和批准版本保持原身份，新草稿使用新名称。旧请求仅在历史名称和其它材料能够精确还原原指纹时重放，不能证明则拒绝，不生成重复操作。
 
 本机嵌入 Host 多集合绑定：`startLocalMcp(config, dependencies)` 的可信程序化 `collectionIds` 可提供原持久集合之外的逻辑 ID；它不是本机 JSON 字段，也不允许 MCP 参数自行增加授权。未注册但获授权的 ID 只能经现有 `flowkit_apply_collection_plan` 和 `resolveCollectionPlan` / `authorizeCollectionPlan` 成对绑定注册；未注册集合不列出批准资源、不允许起草或执行。Host 可提供已授权的 `defaultCollectionId`，否则继续原持久集合；不可用的显式默认不自动改派其他集合。本机多集合可同时使用标准 MCP Resources 和同一获授权 OS 工作区的内置 Codex 原生投影。每个逻辑集合使用独立 mapping/CAS，文件仍由同一个批准库的冻结快照生成。新增授权随 Host 绑定重启刷新；撤销追加 ID 不删除历史数据，也不允许再通过旧在线下载、Design、候选或资源引用读取该集合。原生投影在 Host 重启接纳新授权前撤下已核验的旧集合链接，保留原生成目录和发布回执；恢复授权只重新映射仍等于当前批准快照的原 generation。启动或恢复既有映射时复用完整 generation 字节校验；若已核验归属的投影内容被修改，撤下该链接并停止本次 Native 启动，保留原文件等待对账，不自动覆盖或删除。原生工作区是同一 OS 所有者的信任边界，不是每个 MCP 客户端的物理文件 ACL。宿主若只发现一条同名 Skill，缺失路径的发布仍是 pending；按精确集合、来源、版本及摘要选择，不按名称跨集合复用。集合重命名本身是独立的、已批准的投影操作：使用原批准集合快照生成新的 Native generation 和独立 mapping receipt，不伪造 Workflow publication；旧投影先撤下，原发布回执和历史 generation 保留。重启按原 collection-rename 计划恢复；后续 Workflow publication 可以 CAS 替换该投影。所有集合共用同一服务、AuthorHost 和 SQLite 批准库。跨集合 Professional Skill 只在精确来源与当前授权都核验后使用；普通检索仍限定当前集合。
@@ -90,7 +92,7 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 `/host` 的 `createIndependentAgentAdapter` 接收 Host 的 `select` 和 `authorize`，按 Artifact、Run 与 Node 绑定执行主体、会话、工作区和权限引用。Host 返回的 `IndependentAgentBinding` 执行 PreparedAgentTask。配置由 `IndependentAgentOptions` 描述。
 
-需要独立复审的任务可用 `independentFrom` 提供实现者身份。重复主体、会话或工作区被拒绝。会话绑定按 Run 和 Artifact 保留，显式 `releaseRun` 只能释放已无实际执行的 Run。默认并发上限 4、会话绑定上限 64。Host 可显式配置 `limits.timeoutMs`，有效截止取 Host、任务和父级已声明的最早值。均省略时沿用父级取消信号。
+需要独立复审的任务可用 `independentFrom` 提供实现者身份。重复主体、会话或工作区被拒绝。会话绑定按 Run 和 Artifact 保留，显式 `releaseRun` 只能释放已无实际执行的 Run。默认并发上限 4、会话绑定上限 64。Host 可显式配置 `limits.timeoutMs`，有效截止取 Host、任务和父级已声明的最早值。均省略时沿用父级取消信号。到达截止时拒绝派发或接受结果。已开始的操作仍占用物理槽，直至操作与取消清理完成。
 
 超时与取消后，已启动且尚未结束的 Host 执行仍占容量。迟到结果不会变成已返回任务的成功。真正的会话创建、模型调用、独立凭据与工作区隔离由 Host 实现。普通单 Agent 工作流沿用原 Runtime 入口。
 

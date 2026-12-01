@@ -37,8 +37,11 @@ Host 接入的 `ApiHostOptions`、`IndependentAgentOptions` 和 `CompilationCach
 | `ResourceManifest` | 已解析的资源顺序及内容摘要 |
 | `CapabilitySupport`、`HostCapabilityProfile`、`TaskPolicy`、`HostPreparationContext` | Host 能力、授权、限制及本地 Prepare 上下文 |
 | `SideEffectStatus`、`AgentExecutionResult` | 成功或失败结果、实际观察到的事件与 Usage |
+| `TokenCoverage` | 用量字段的覆盖状态，取值为 `known`、`partial` 或 `unknown` |
 
 `AgentTaskV2.execution.deadlineMs` 和 `HostPreparationContext.deadlineMs` 在有显式期限时提供。Host 在缺省时仍可使用 `signal` 接收取消。
+
+`AgentExecutionResult.failure.reason` 可携带 Provider 上下文限制、输出截断或模型输出格式的明确证据。独立 Agent 在派发和接受结果前核对最早的绝对截止。
 
 ## DSL 数据类型
 
