@@ -169,6 +169,14 @@ Action 的 `reads` 声明必需输入。声明后只向该任务提供列出的�
 
 `cancelInteractiveRun(runId,reasonCode,options)` 使用 `run:cancel` 权限封锁新派发。已派发操作可用独立的 `operation:read` 和 `operation:settle` 权限继续对账。
 
+### pauseInteractiveRun {#pauseInteractiveRun}
+
+`pauseInteractiveRun(runId, expectedRevision, options)` 使用 `run:pause` 权限在 SQLite Checkpoint 上持久化主动暂停。用当前帧的 `revision` 提交，重复提交仍有效的暂停不会产生新修订，过期修订会报冲突。发布过的 Pending 保留原 requestId，主动暂停的帧隐藏可派发 Pending。新认领、补偿认领和 Task V2 额外派发预留受围栏约束，已认领的操作仍按原操作键结算。仍有未结算认领或运行处于对账时，帧为 `paused` 且 `pauseReason: 'reconciliation'`。没有这些待对账项时，原主动暂停保持为 `pauseReason: 'user-requested'`。
+
+### resumePausedInteractiveRun {#resumePausedInteractiveRun}
+
+`resumePausedInteractiveRun(runId, userPauseRevision, runtime, options)` 使用当前 `run:resume-paused` 授权解除这次暂停并继续原 Run。传入暂停帧的 `userPauseRevision`，该值在回执结算时保持稳定。普通 `resume`、重复 start 和接收回执均可观察暂停，持续停在调度围栏。原有期限、撤权、对账和取消契约继续适用。Host 必须用持久认领与预留约束实际操作，已启动操作的物理停止与业务补偿由 Host 处理。主动暂停控制由已绑定 SQLite 持久化的 Interactive SDK 提供，本机参考 MCP 未绑定此用户控制。Standard 仍使用同步、协作执行接口。
+
 ### P0-B 的 Loop、Human 和 Agent 校验
 
 Loop 尝试次数随 Run 保存。最后一次 Verification 返回 `false` 时直接走耗尽路径。
