@@ -1750,11 +1750,11 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[node
 
 ## 审批与终点
 
-### FK_C060 · 驳回链不回本 human {#FK_C060}
+### FK_C060 · Human 修订区域或失败路由不合法 {#FK_C060}
 
-级别：**error**。触发：驳回链不回本 human。
+级别：**error**。触发：修订路径不回所属 Human、进入了错误的修订区域，或三结果失败路由配置不合法。
 
-修复：让拒绝修订链最终回到同一个human，不能永久跳到终点。
+修复：让正常修订返回所属 Human。配置三结果时，为 `onDecline` 指定不同于批准和修订目标的 `failed` Terminal，并声明 `maxRevisions`。使用 `repair.ownerHumanId`、`repair.rule` 和 `repair.edge` 定位所属 Human、触发规则和实际边。若有 `repair.witness`，它给出最多八条连续边，`witnessTruncated: true` 表示更早的边已省略。
 
 错误源码（保存为case.workflow.js）：
 
@@ -1786,11 +1786,11 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[huma
 
 关联说明：[人工审批与修订](/dsl/human)。
 
-### FK_C061 · 驳回链含非 agent / action {#FK_C061}
+### FK_C061 · Human 修订区域含非法节点或失败边 {#FK_C061}
 
-级别：**error**。触发：驳回链含非 agent / action。
+级别：**error**。触发：修订区进入不允许的节点，或以不允许的边进入失败终点。
 
-修复：拒绝链只用Agent/action，移除condition/verification/loop/human等其他类型。
+修复：两结果修订区只用 Agent/Action，三结果还允许 Condition/Verification。只有 Verification 的 `onFailure` 或 Action 的 `onError` 可指向所属 Human 已声明的失败终点。Condition 不可直接进入该终点。按 `repair.edge.optionPath` 修正来源节点的实际选项，即使多个 Human 共用失败终点也能定位。
 
 错误源码（保存为case.workflow.js）：
 

@@ -267,13 +267,17 @@ node scripts/test-local-mcp-codex.mjs --live --verify-professional --openai
 | 业务动作及判断 | [action](/dsl/action)、[verification](/dsl/verification) | Host有真实函数和写入责任；verification需boolean。声明writes不等于阻止所有外部副作用 |
 | 同时做独立工作 | [parallel](/dsl/parallel)、[并行例](/examples/parallel-review) | 成员限Agent/action/verification单节点，不是任意子图。all_succeeded是Promise正常完成，any不取消剩余工作；false不等于reject |
 | 有界检查修复 | [loop](/dsl/loop)、[修复例](/examples/verification-repair) | body是verification，失败修复链回到body；上限是检查次数。不能放parallel、嵌套loop或human修复链 |
-| 人工决定及驳回 | [human](/dsl/human)、[审批例](/examples/human-approval) | 审批服务由Host提供；驳回链只能Agent/action并回同一human。不能用Agent自评宣称等价人工审批 |
+| 人工审批及修订 | [human](/dsl/human)、[审批例](/examples/human-approval) | Host 取得人工决定。两结果修订区限 Agent/Action；三结果可加 Condition/Verification。正常修订返回本 Human。仅 Verification.onFailure 或 Action.onError 可走本 Human 声明的失败终点。 |
 | 错误、取消、观测与缓存 | [取消](/guide/cancellation)、[观测](/guide/observability)、[SDK缓存](/reference/sdk#run) | failed终点可正常resolve；异常/控制信号分开。取消需协作、trace需编译开启，编译缓存不是结果/进度恢复 |
 | Skill和外部前提 | [本地](/guide/local-skills)、[远程](/guide/remote-skills) | 必要文件、白名单、完整性和读取权限；自定义loader承担相应责任，文档不是访问许可 |
 | 交付编译JS | [AOT](/guide/aot)、[直接Host](/guide/direct-host) | 选择SDK或自供Ctx/Runtime；版本、源码/产物、Skill及结果组装准确，不借用未说明的上层依赖 |
 | 暂停与持久续跑 | [Interactive](/guide/interactive)、[Host/Store](/guide/interactive-host-store) | 按 P0-A、P0-B、P1 或 P2 的节点能力起草，核对同一 Run 的请求、签收、授权和持久恢复 |
 | 从图谱发现并执行业务能力 | [Provider](/guide/capability-provider)、[Host绑定](/examples/capability-graph) | 图谱依赖图与控制流图区分；绑定、上下文、依赖、权限与业务执行各有负责人 |
 | 类型、复杂度与不支持目标 | [类型](/reference/types)、[结构/错误](/troubleshooting/compiler)、[兼容](/community/compatibility) | 字面量JS/可擦除TS、已定义/可达后继、字段及数量限制；编写时可生成文本，提交的DSL本身不能藏任意动态计算 |
+
+两结果使用 `onApprove` 和 `onReject`。三结果另设 `onDecline` 指向 `failed` Terminal，并设置 `maxRevisions`，包括上限为 0 时也须保留合法修订结构。Standard 由 Host 回调处理审批，Interactive P2 通过持久待办和审核回执处理。
+
+一般业务选择或澄清用受信 Host Action 取得答案、Verification 校验、Condition 分流。仅交报告或不发布可进入成功交付或归档。候选自身的批准和 Host 验收留在 Author/Host 流程，实际业务写入仍需对应授权。
 
 复杂场景按**有业务意义的合法组合**验证，复用上述完整例；不要求所有模式交叉组合。需要当前不支持的语义时，说明具体限制，选择合适Standard路径或经用户认可的业务拆分；不能静默跳过审批/校验，或发明嵌套并行、自由回边、P0-B开关。
 

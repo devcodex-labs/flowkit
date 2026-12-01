@@ -1,6 +1,6 @@
 # human
 
-`human(id, options)` 等待宿主取得人的批准或拒绝。拒绝后执行修订链并重新进入同一个审批节点；批准后才继续onApprove。
+`human(id, options)` 由宿主取得人的审批决定。批准进入 `onApprove`，要求修订进入 `onReject`，明确拒绝终止进入可选的 `onDecline`。
 
 | 字段 | 类型/必需性 | 规则 |
 |---|---|---|
@@ -14,15 +14,15 @@
 
 ## 返回形状
 
-声明 `onDecline` 时，Host 返回 `{ decision: 'approve' | 'revise' | 'decline', comment?: string | null }`。`approve` 继续，`revise` 进入修订并申请新的审核，`decline` 结束业务。进入同一 Human 的新审核有新的 `reviewDigest`。Interactive Host 需要校验审核摘要和审核主体。Standard 由提供 `runHuman` 的受信 Host 完成人员授权。
+Standard 和 Interactive P2 均支持三结果。声明 `onDecline` 时，决定形状为 `{ decision: 'approve' | 'revise' | 'decline', comment?: string | null }`。`onDecline` 必须是与另外两个目标不同的 `failed` Terminal。Standard 由受信 Host 的 `runHuman` 返回决定并校验人员授权。Interactive P2 通过持久待办与回执提交决定，校验审核主体与 `reviewDigest`，重新进入 Human 时使用新的审核摘要。
 
-三结果修订区允许 Agent、Action、Verification 和 Condition。首次准备可以从同一个 `onReject` 入口进入，且不消耗修订次数。区内 Verification 的 `onFailure` 和 Action 的 `onError` 可以直接指向 Human 的 `onDecline` 失败终点，此时不发出新的审批请求。其余路径须返回同一个 Human，区外只能从 `onReject` 进入修订区。
+三结果修订区允许 Agent、Action、Verification 和 Condition。首次准备可以从同一个 `onReject` 入口进入，且不消耗修订次数。只有区内 Verification 的 `onFailure` 和 Action 的 `onError` 可以直接指向所属 Human 的 `onDecline` 失败终点。Condition 不能直接跳到该终点。正常修订必须有路径返回同一个 Human。多个 Human 可以引用同一失败终点，各自的修订区只能由所属 Human 持有。
 
-修订超限进入失败终点并保留 `FK_R004`，显式拒绝直接走失败终点。通过普通回调提供布尔值会触发契约错误。
+修订超限进入失败终点并保留 `FK_R004`，显式拒绝直接走失败终点。`maxRevisions: 0` 仍需要完整的 `onReject` 修订结构，实际请求修订时不启动修订链。三结果审批收到布尔值会报告契约错误。
 
 未声明 `onDecline` 的 Human 使用下面的批准与修订形式。
 
-runHuman(name, ctx)异步返回boolean，或 `{ approved: boolean, comment?: string | null }`。无comment时归一为null。FlowKit在state[human节点id]保存这份决策，修订节点可读取comment。再次审批会覆盖该键，所以需要完整历史时由宿主另外存储。
+Standard 的 `runHuman(name, ctx)` 异步返回布尔值，或 `{ approved: boolean, comment?: string | null }`。Interactive P2 的两结果回执携带 `approved` 和可选的 `comment`。无 comment 时归一为 null。FlowKit 在该 Human 对应的状态键保存本次决定，重新审批后该键反映最新决定。
 
 ```js
 return { approved: false, comment: '请补充说明' };
