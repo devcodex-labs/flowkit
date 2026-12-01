@@ -69,7 +69,8 @@ assert.deepEqual(Object.keys(interactive),[
   'cancelInteractiveRun','compileInteractive','complete','createAgentReceiptStatement','createInteractiveAdminContext','createInteractiveCoordinator',
   'createInteractiveHostContext','createSqliteCheckpointStore','createSqliteInteractivePersistence',
   'createTrustedInteractiveHost','encodeAgentReceiptStatement','forkInteractiveRun','listInteractiveForkPoints',
-  'loadInteractiveProgram','normalizeHostAgentReceipt','reserveInteractiveDispatch','resume','start',
+  'loadInteractiveProgram','normalizeHostAgentReceipt','pauseInteractiveRun','reserveInteractiveDispatch','resume',
+  'resumePausedInteractiveRun','start',
 ]);
 await writeFile('simple.workflow.js',
   "import {defineWorkflow,terminal} from '@devcodex-labs/flowkit/dsl';\n"+
