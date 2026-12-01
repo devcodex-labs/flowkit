@@ -32,7 +32,11 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
       const taskDeadline = task.execution.deadlineMs;
       const enclosingDeadline = taskDeadline === undefined ? context.deadlineMs :
         Math.min(context.deadlineMs ?? taskDeadline, taskDeadline);
-      const signal = taskDeadlineSignal(activityDeadline(enclosingDeadline, timeoutMs), context.signal);
+      const deadlineAt = activityDeadline(enclosingDeadline, timeoutMs);
+      const expiry = deadlineAt === undefined ? undefined : new AbortController();
+      const inheritedSignal = expiry && context.signal ? AbortSignal.any([context.signal, expiry.signal]) :
+        expiry?.signal ?? context.signal;
+      const signal = taskDeadlineSignal(deadlineAt, inheritedSignal);
       const events = [];
       let started = false;
       let released = false;
@@ -40,12 +44,24 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
       let physical;
       let selection;
       let cancellation;
+      function expire() {
+        if (!signal.aborted && deadlineAt !== undefined && Date.now() >= deadlineAt) {
+          expiry.abort(new DOMException('Task deadline exceeded', 'TimeoutError'));
+        }
+      }
+      function check() {
+        expire();
+        signal.throwIfAborted();
+      }
       const useBinding = operation => {
         physical = Promise.resolve().then(() => {
-          signal.throwIfAborted();
+          check();
           return operation();
         });
-        return during(signal, () => physical);
+        return during(signal, () => physical).then(result => {
+          check();
+          return result;
+        });
       };
       const release = () => {
         if (released) return;
@@ -60,7 +76,7 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
       active++;
       activeRuns.set(owner, (activeRuns.get(owner) ?? 0) + 1);
       try {
-        signal.throwIfAborted();
+        check();
         if (![artifactHash, runId, nodeId].every(nonempty)) throw new Error('Task execution identity is incomplete');
         const selected = useBinding(() => select({ scope, artifactHash, runId, nodeId, prepared, signal }));
         selection = physical;
@@ -81,27 +97,29 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
         const previous = sessions.get(session);
         if (previous !== undefined && previous !== owner) throw new Error('The selected Host session belongs to a different Run or Artifact');
         if (previous === undefined && sessions.size >= maxSessions) throw new Error('Host session binding budget is exhausted');
+        check();
         sessions.set(session, owner);
-        signal.throwIfAborted();
         events.push({ type: 'host-execution-bound', subjectId: binding.subjectId, sessionId: binding.sessionId,
           workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, artifactHash, runId, nodeId });
         const result = await useBinding(() => {
           started = true;
           return binding.runAgentTask(prepared, { ...context, signal });
         });
-        signal.throwIfAborted();
+        check();
         if (!result || !Array.isArray(result.events) || !['succeeded', 'failed', 'cancelled'].includes(result.status)) {
           throw new Error('Host execution returned an invalid Agent result');
         }
         return { ...result, events: [...events, ...result.events] };
       } catch (error) {
+        expire();
         if (signal.aborted && (!binding || typeof binding.cancel === 'function')) {
           cancellation = (binding ? Promise.resolve(binding) : selection)?.then(selected => selected?.cancel?.());
         }
         if (context.signal?.aborted && signal.reason === context.signal.reason) return { status: 'cancelled', reason: 'Host cancelled the routed task',
           sideEffectStatus: started ? 'unknown' : 'none', events };
+        const reason = signal.aborted ? signal.reason : error;
         return { status: 'failed', failure: { code: signal.aborted ? 'agent-deadline' : 'agent-binding-rejected',
-          message: String(error?.message ?? error), retryable: false, sideEffectStatus: started ? 'unknown' : 'none' }, events };
+          message: String(reason?.message ?? reason), retryable: false, sideEffectStatus: started ? 'unknown' : 'none' }, events };
       } finally {
         // Logical cancellation can precede a resource-owning selector or the binding cleanup.
         if (signal.aborted && cancellation) Promise.allSettled([physical, cancellation]).then(release);

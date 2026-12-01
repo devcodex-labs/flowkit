@@ -118,15 +118,101 @@ test('S2 Independent Agent only takes declared deadlines and keeps the earlier p
   assert.deepEqual(timers, []);
   const bounded = createIndependentAgentAdapter({ scope: 'optional', authorize: () => true, select: binding,
     limits: { timeoutMs: 2000 } });
-  for (const [parentMs, taskMs] of [[500, 1000], [1500, 700]]) {
+  for (const [parentMs, taskMs] of [[500, 1000], [1500, 700], [5000, 6000]]) {
     const prepared = task();
     prepared.task.execution.deadlineMs = now + taskMs;
     assert.equal((await bounded.runAgentTask(prepared, { deadlineMs: now + parentMs })).status, 'succeeded');
   }
-  assert.deepEqual(timers, [500, 700]);
+  assert.deepEqual(timers, [500, 700, 2000]);
   const expired = await bounded.runAgentTask(task(), { deadlineMs: now - 1 });
   assert.equal(expired.failure.code, 'agent-deadline');
   assert.equal(expired.failure.sideEffectStatus, 'none');
+});
+
+test('S2-09 expiry before dispatch wins even while the deadline timer is delayed', async t => {
+  for (const source of ['Host', 'Task', 'Parent']) await t.test(source, async subtest => {
+    let now = Date.now();
+    subtest.mock.method(Date, 'now', () => now);
+    let dispatches = 0;
+    const prepared = task();
+    if (source === 'Task') prepared.task.execution.deadlineMs = now + 10;
+    const adapter = createIndependentAgentAdapter({ scope: 'expiry', authorize: () => true,
+      ...(source === 'Host' ? { limits: { timeoutMs: 10 } } : {}),
+      select(request) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+        now += 30;
+        return { ...binding(request), async runAgentTask() {
+          dispatches++;
+          return { status: 'succeeded', result: {}, events: [] };
+        } };
+      } });
+    const result = await adapter.runAgentTask(prepared, source === 'Parent' ? { deadlineMs: now + 10 } : {});
+    assert.equal(result.failure?.code, 'agent-deadline');
+    assert.equal(result.failure.sideEffectStatus, 'none');
+    assert.equal(dispatches, 0);
+    assert.equal(adapter.status().sessionBindings, 0);
+  });
+});
+
+test('S2-09 a result at the absolute deadline is fenced and cancellation cleanup retains capacity', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let cleanup, cancellations = 0, dispatches = 0, bindingSignal;
+  const deadline = now + 10;
+  const adapter = createIndependentAgentAdapter({ scope: 'late', authorize: () => true,
+    limits: { maxConcurrent: 1 }, select: request => ({ ...binding(request),
+      cancel() {
+        cancellations++;
+        return new Promise(resolve => { cleanup = resolve; });
+      },
+      runAgentTask(_prepared, { signal }) {
+        dispatches++;
+        bindingSignal = signal;
+        now = deadline;
+        return { status: 'succeeded', result: { late: true }, events: [] };
+      } }) });
+  const result = await adapter.runAgentTask(task(), { deadlineMs: deadline });
+  assert.equal(result.failure?.code, 'agent-deadline');
+  assert.equal(result.failure.sideEffectStatus, 'unknown');
+  assert.equal(Object.hasOwn(result, 'result'), false);
+  assert.equal(dispatches, 1);
+  assert.equal(bindingSignal.aborted, true);
+  assert.equal(cancellations, 1);
+  assert.equal(adapter.status().activeExecutions, 1);
+  assert.equal((await adapter.runAgentTask(task('run-b'))).failure.code, 'agent-capacity');
+  cleanup();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.status().activeExecutions, 0);
+  assert.equal(cancellations, 1);
+  adapter.releaseRun('artifact-a', 'run-a');
+  assert.equal(adapter.status().sessionBindings, 0);
+});
+
+test('S2-09 parent cancellation remains distinct and holds the slot until physical work finishes', async () => {
+  const parent = new AbortController();
+  const reason = new Error('Parent cancelled');
+  let finish, started, cancellations = 0;
+  const dispatched = new Promise(resolve => { started = resolve; });
+  const adapter = createIndependentAgentAdapter({ scope: 'parent', authorize: () => true, limits: { maxConcurrent: 1 },
+    select: request => ({ ...binding(request), cancel() { cancellations++; },
+      runAgentTask(_prepared, { signal }) {
+        started(signal);
+        return new Promise(resolve => { finish = resolve; });
+      } }) });
+  const execution = adapter.runAgentTask(task(), { signal: parent.signal, deadlineMs: Date.now() + 5000 });
+  const signal = await dispatched;
+  parent.abort(reason);
+  const result = await execution;
+  assert.equal(signal.reason, reason);
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.sideEffectStatus, 'unknown');
+  assert.equal(cancellations, 1);
+  assert.equal((await adapter.runAgentTask(task('run-b'))).failure.code, 'agent-capacity');
+  finish({ status: 'succeeded', result: { late: true }, events: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(adapter.status().activeExecutions, 0);
+  assert.equal(result.status, 'cancelled');
+  assert.equal(cancellations, 1);
 });
 
 test('denied or missing Host binding never dispatches the selected subject', async () => {
