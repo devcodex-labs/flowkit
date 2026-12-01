@@ -93,15 +93,15 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
           subjectId: binding.subjectId, sessionId: binding.sessionId, workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, signal })) !== true) {
           throw new Error('Host denied the selected execution binding');
         }
-        const session = JSON.stringify([scope, binding.sessionId]);
-        const previous = sessions.get(session);
-        if (previous !== undefined && previous !== owner) throw new Error('The selected Host session belongs to a different Run or Artifact');
-        if (previous === undefined && sessions.size >= maxSessions) throw new Error('Host session binding budget is exhausted');
-        check();
-        sessions.set(session, owner);
-        events.push({ type: 'host-execution-bound', subjectId: binding.subjectId, sessionId: binding.sessionId,
-          workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, artifactHash, runId, nodeId });
         const result = await useBinding(() => {
+          const session = JSON.stringify([scope, binding.sessionId]);
+          const previous = sessions.get(session);
+          if (previous !== undefined && previous !== owner) throw new Error('The selected Host session belongs to a different Run or Artifact');
+          if (previous === undefined && sessions.size >= maxSessions) throw new Error('Host session binding budget is exhausted');
+          check();
+          sessions.set(session, owner);
+          events.push({ type: 'host-execution-bound', subjectId: binding.subjectId, sessionId: binding.sessionId,
+            workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, artifactHash, runId, nodeId });
           started = true;
           return binding.runAgentTask(prepared, { ...context, signal });
         });

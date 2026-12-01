@@ -215,6 +215,33 @@ test('S2-09 parent cancellation remains distinct and holds the slot until physic
   assert.equal(cancellations, 1);
 });
 
+test('S2-09 expiry at the dispatch boundary leaves no session binding or bound event', async t => {
+  const start = Date.now();
+  const deadline = start + 10;
+  let authorized = false, checks = 0, dispatches = 0;
+  // Advance the clock after authorization, between the last pre-dispatch checks.
+  t.mock.method(Date, 'now', () => authorized && ++checks >= 3 ? deadline : start);
+  const adapter = createIndependentAgentAdapter({ scope: 'session-window', limits: { maxSessions: 1 },
+    authorize({ runId }) { authorized = runId === 'run-a'; return true; },
+    select: request => ({ ...binding(request), async runAgentTask() {
+      dispatches++;
+      return { status: 'succeeded', result: {}, events: [] };
+    } }) });
+  const first = await adapter.runAgentTask(task('run-a'), { deadlineMs: deadline });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.failure?.code, 'agent-deadline');
+  assert.equal(first.failure.sideEffectStatus, 'none');
+  assert.equal(dispatches, 0);
+  assert.deepEqual(first.events, []);
+  assert.deepEqual(adapter.status(), { activeExecutions: 0, sessionBindings: 0 });
+  const second = await adapter.runAgentTask(task('run-b'));
+  assert.equal(second.status, 'succeeded');
+  assert.equal(dispatches, 1);
+  assert.equal(second.events[0].type, 'host-execution-bound');
+  adapter.releaseRun('artifact-a', 'run-b');
+  assert.equal(adapter.status().sessionBindings, 0);
+});
+
 test('denied or missing Host binding never dispatches the selected subject', async () => {
   const denied = createIndependentAgentAdapter({ scope: 'project', authorize: () => false,
     select: async request => ({ ...binding(request), runAgentTask: async () => assert.fail('Unauthorized Agent') }) });
