@@ -166,7 +166,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   }
   const continuation = turn.clarifyingDraft || !!turn.reviewRevision;
   const policy = session.runtime.taskPolicy ?? {};
-  const deadlineMs = Math.min(policy.deadlineMs ?? Infinity, turn.budget.deadlineMs);
+  const deadlineMs = turn.budget.deadlineMs === undefined ? policy.deadlineMs :
+    Math.min(policy.deadlineMs ?? turn.budget.deadlineMs, turn.budget.deadlineMs);
   const maxDispatches = policy.maxDispatches ?? turn.budget.limits.maxRequests;
   const supportsNodeOptions = ['standard', 'interactive-p0-b', 'interactive-p1', 'interactive-p2'].includes(draft.choices.executionMode);
   const answered = new Set(turn.answeredQuestionIds);
@@ -206,7 +207,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         const task = { protocolVersion: 2, workflow,
           run: { runId: turn.attemptId }, node: { id: 'document-' + kind, name: 'Author document ' + kind },
           task: { description }, input, missing: [], outputSchema: { type: 'object' },
-          execution: { requestId, activationId: requestId, attempt: 1, reasons: [], deadlineMs: activity } };
+          execution: { requestId, activationId: requestId, attempt: 1, reasons: [],
+            ...(activity === undefined ? {} : { deadlineMs: activity }) } };
         const taskContext = { signal: taskSignal, budget, hostProfile: policy.hostProfile, deadlineMs: activity,
           projectRoot: policy.projectRoot, authorizationContextRef: policy.authorizationContextRef, descriptionResources: [] };
         const prepared = await prepareTaskV2(task, session.runtime, executionPolicy, taskContext);

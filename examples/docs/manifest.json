@@ -293,7 +293,7 @@
       ],
       "verify": "verify.mjs",
       "dependencies": [
-        "@devcodex/capability-graph@2.1.1"
+        "@devcodex/capability-graph@2.2.0"
       ]
     },
     {

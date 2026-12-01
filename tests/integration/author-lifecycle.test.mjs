@@ -29,6 +29,23 @@ async function advance(f, draft, extra = {}) {
 }
 function database(file, operation) { const db = new DatabaseSync(file); try { return operation(db); } finally { db.close(); } }
 const turnRecord = (file, id = 'turn') => database(file, db => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id=?').get(id).payload));
+
+test('public SDK Author without a deadline completes beyond the former turn default', async t => {
+  const f = await setup(t);
+  const draft = await f.start();
+  const request = f.options.execution.request;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  f.options.execution.request = input => {
+    if (input.stage === 'intent') now += 901_000;
+    return request(input);
+  };
+  const result = await advance(f, draft);
+  assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+  const { budget } = turnRecord(f.file);
+  assert.equal(Object.hasOwn(budget, 'deadlineMs'), false);
+  assert.equal(Object.hasOwn(budget.limits, 'durationMs'), false);
+});
 async function until(predicate, timeout = 5000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) { const value = await predicate(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 10)); }
@@ -61,7 +78,7 @@ test('I4 S130: missing finite Host capacities, invalid zero values and unsupport
 
 test('material-based Author budgets inherit validated SDK fields and persist only explicit overrides', async t => {
   for (const [index, ordinary, document, expected] of [
-    [0, undefined, undefined, [300000, 24, 300000, 168]],
+    [0, undefined, undefined, [undefined, 24, undefined, 168]],
     [1, { durationMs: 60000, maxRequests: 9 }, { durationMs: undefined, maxRequests: undefined }, [60000, 9, 60000, 9]],
     [2, { durationMs: 60000, maxRequests: 9 }, { durationMs: 120000, maxRequests: 40 }, [60000, 9, 120000, 40]]
   ]) {
@@ -253,7 +270,7 @@ test('close fences new drafts whose Host authorization was already pending', asy
 });
 
 test('a deadline crossed during commit authorization fences promotion and stays expired after a clock rollback and reopen', async t => {
-  const f = await setup(t);
+  const f = await setup(t, { budgetPolicy: { durationMs: 300_000 } });
   const realNow = Date.now.bind(Date);
   let wallTime;
   t.mock.method(Date, 'now', () => wallTime ?? realNow());
@@ -273,7 +290,7 @@ test('a deadline crossed during commit authorization fences promotion and stays 
   assert.equal(persisted.result, undefined);
   await f.host.close();
   wallTime = persisted.budget.deadlineMs - 1;
-  const reopened = await createWorkflowAuthorHost(f.options);
+  const reopened = await createWorkflowAuthorHost({ ...f.options, budgetPolicy: undefined });
   f.hosts.push(reopened);
   const recovered = await reopened.readDraft({ draftId: draft.id }, context);
   const settled = await reopened.settleTurn({ draftId: draft.id, expectedStateVersion: recovered.stateVersion, turnId: 'turn',
@@ -284,7 +301,7 @@ test('a deadline crossed during commit authorization fences promotion and stays 
 });
 
 test('a retry first observed after expiry stays ineligible after a wall-clock rollback', async t => {
-  const f = await setup(t);
+  const f = await setup(t, { budgetPolicy: { durationMs: 300_000 } });
   const realNow = Date.now.bind(Date);
   let wallTime;
   t.mock.method(Date, 'now', () => wallTime ?? realNow());
@@ -301,7 +318,7 @@ test('a retry first observed after expiry stays ineligible after a wall-clock ro
   assert.equal(turnRecord(f.file).deadlineExpired, true);
   await f.host.close();
   wallTime = proof.budget.deadlineMs - 1;
-  const reopened = await createWorkflowAuthorHost(f.options);
+  const reopened = await createWorkflowAuthorHost({ ...f.options, budgetPolicy: undefined });
   f.hosts.push(reopened);
   await assert.rejects(reopened.advanceTurn(retry, context), { code: 'FKA_SETTLEMENT_INVALID' });
   assert.equal(turnRecord(f.file).attemptHistory, undefined);

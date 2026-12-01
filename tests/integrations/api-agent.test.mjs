@@ -12,6 +12,16 @@ const answer = (output, id = 'response-a') => ({ id, status: 'completed', output
   usage: { input_tokens: 10, output_tokens: 5 } });
 const terminal = () => answer([{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }]);
 
+test('an API Agent without a Host deadline completes beyond the former adapter default', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const adapter = createApiAgentAdapter({ scope: 'no-deadline', model: 'controlled-fixture',
+    request: async () => { now += 901_000; return Response.json(terminal()); } });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.status, 'succeeded', JSON.stringify(result));
+  assert.equal(result.usage.providerRequests, 1);
+});
+
 test('API distinguishes HTTP failure from invalid model JSON and rejects misspelled limits', async () => {
   const options = { scope: 'classified', model: 'controlled-fixture', retryDelaysMs: [] };
   assert.throws(() => createApiAgentAdapter({ ...options, request: async () => Response.json(terminal()),

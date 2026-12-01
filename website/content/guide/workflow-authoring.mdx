@@ -30,11 +30,13 @@ codex login status
 }
 ```
 
-本机 MCP 作为 Host，可设 `authorTaskTimeoutMs` 控制内置模型的请求传输期限（默认 90000 毫秒），并作为 API Agent 适配器的整个模型任务期限（包含其内部重试）；它也适用于 Intent、Skill、Graph 匹配、Design 和 Layout 的内置模型请求。整轮剩余时间可缩短这些期限；Graph SDK 另有独立匹配阶段期限（当前 2.1.1 默认 60000 毫秒），包括目录处理与模型匹配，不会被本机模型的 90000 毫秒默认值覆盖。外接模型绑定需要遵守宿主传入的取消信号，并管理自己的传输预算。省略 `authorTurnDurationMs` 时，普通 Author 回合默认 240000 毫秒，长材料回合默认 900000 毫秒；显式设置时，它是所有 Author 回合的统一覆盖值，而非仅普通回合。独立策略可由通用 Author SDK 的 `budgetPolicy` / `documentBudgetPolicy` 配置。项目设计回合和资源读取分别通过 `designTurnDurationMs` 与 `resourceReadTimeoutMs` 配置。这些值使用正整数毫秒。工作流运行期的业务截止由业务方在执行时声明。
+本机 Host 省略生成时限字段时，内置模型、普通及长材料 Author 回合、项目 Design 回合均无 FlowKit 执行总时限。内置 Responses 模型传输也允许等待完整响应，仍保留连接建立限制、Provider 自身限制、Host 取消以及请求、token 和字节额度。可选时限以正整数毫秒配置，较早的父级截止同样生效。已入库的绝对期限在恢复时继续有效。通用 Author SDK 可分别配置 `budgetPolicy` 和 `documentBudgetPolicy`。工作流运行期的业务截止由业务方在执行时声明。
+
+启用并请求 Graph 匹配时，本机 Host 使用 Capability Graph 2.2.0。省略 `authorTaskTimeoutMs` 时，匹配阶段仅接收父级取消信号。显式设置时，SDK 使用该值覆盖目录处理和语义匹配，接受 1 至 2147483647 毫秒的整数。内置模型使用同一次匹配的信号。固定文档读取继续受 `resourceReadTimeoutMs` 约束。
 
 本机 Author 的执行轮次、发现发布操作、Design 尝试和布局工作分别有准入限制（当前每类为 2）；Design、Layout 与独立 Graph 匹配的模型请求还共享 2 个实际调用槽。Author 自身使用持久轮次的 guarded ports，长材料分段可按 4 个任务一批处理。上述数字不是全服务统一的 Provider 并发上限，也不是业务 Run 的并发配置。逻辑到期、取消或停止等待不会提前释放仍在执行的物理调用槽。Graph 阶段到期与父级取消以首先发生的信号区分。
 
-Codex 的 `tool_timeout_sec` 只控制客户端等待。请求取消或 HTTP 断开时，FlowKit 向接单前的宿主授权和独立能力查询传递取消信号。Author 轮次入库后由宿主继续执行，用原草稿 ID 调用 `flowkit_get_workflow_draft` 可查看原轮次或结果。若返回对账要求，先走恢复入口。宿主可以用 Author SDK 显式取消轮次。模型时限、token 额度和请求字节限制分别生效，调整一个值仍需满足其余限制。
+Codex 的 `tool_timeout_sec` 只控制客户端等待。请求取消或 HTTP 断开时，FlowKit 向接单前的宿主授权和独立能力查询传递取消信号。Author 轮次入库后由宿主继续执行，用原草稿 ID 调用 `flowkit_get_workflow_draft` 查看状态。用户明确要求停止时，使用 `flowkit_cancel_workflow_turn`，传入原 `draftId`、`turnId` 和刚读到的 `expectedStateVersion`。重复提交同一次取消可以读回当前状态。用同一草稿观察 `physicalOutstanding`；需要对账时先使用恢复入口。外接模型绑定需遵守所收到的取消信号，并管理自己的传输策略。
 
 ```powershell
 npm run mcp:local -- --config ./flowkit-mcp.local.json
@@ -59,9 +61,10 @@ bearer_token_env_var = "FLOWKIT_MCP_TOKEN"
 | `authorProvider`、`authorModelEnv` | `codex`、`FLOWKIT_AUTHOR_MODEL`。Codex 采用 CLI 登录态，`openai` 采用配置的 Responses 模型和 `OPENAI_API_KEY` |
 | `codexSkillsWorkspace` | 可选。授权 Codex 仓库的绝对目录。启用后用 Codex 的原生目录发现，批准的集合发布到该工作区的 `.agents/skills`，并保留集合入口及两类同级 Skill |
 | `capabilityGraph` | 默认关闭。`true` 注册 FlowKit Provider。用 `flowkit_match_capability` 查找起草、批准后交付、执行或恢复入口 |
-| `authorTaskTimeoutMs` | 内置模型请求与 API Agent 任务上限，默认 `90000`；外接 modelBinding 不自动消费此字段 |
-| `authorTurnDurationMs` | 省略时普通回合 `240000`、长材料回合 `900000`；显式值统一覆盖两类回合，独立请求数/字节策略不变 |
-| `designTurnDurationMs`、`resourceReadTimeoutMs` | 项目设计回合默认 `240000`。Run 产物读取、设计材料和证据再核验以及预览 Skill 复核的读取窗口默认 `90000` |
+| `authorTaskTimeoutMs` | 可选。限制内置模型请求和 API Agent 整个任务（含重试），并向内置 Graph 匹配传递明确上限。外接 modelBinding 自行管理传输 |
+| `authorTurnDurationMs` | 可选。统一限制普通与长材料 Author 回合，各自的请求数和字节额度独立 |
+| `designTurnDurationMs` | 可选。限制一次 Design 尝试 |
+| `resourceReadTimeoutMs` | 资源读取窗口默认 90000 毫秒，用于固定 Graph 文档、Run 产物读取、Design 交付的材料和证据再核验以及预览 Skill 复核 |
 | `trustedExportKeys` | 接收方接受的签名公钥。撤销源授权时，从该列表移除并重启接收服务 |
 
 本机服务 JSON 只接受上表字段及列出的 `listen` 子字段；未知或拼错的键、null、错误类型、超出范围的时限在创建服务数据目录前被拒绝。省略字段才使用默认值。该配置不等同于 SDK 的编译选项，也不接收 Host 的程序化依赖端口。
@@ -99,7 +102,7 @@ codex plugin list --marketplace flowkit-local
 2. 打开候选的预览链接。页面使用同次编译的 GraphSnapshot，核对步骤、分支和终点后确认候选。改稿后按新候选重新预览和确认。
 3. 确认当前候选后要求导出。打开 `workflow.html` 即可离线查看与预览相同的流程图。概览的「阅读 Mermaid」和「阅读根契约」支持查找，流程图可通过工具栏单独缩放。`workflow.mmd` 可交给 Mermaid 工具，`workflow.js` 可交给执行方。MCP 导出结果同时给出目录、文件链接及各自的 SHA-256。改稿后，使用新候选的预览链接重新复审和确认。
 
-已经打开过候选但需要重新排版时，可以对 Codex 说「为这个候选重新排版，打开结果」。本机工具 `flowkit_relayout_workflow` 接收候选、当前布局版本和请求 ID，并返回新版预览链接。导出时使用该预览的布局版本。旧导出仍可按各自的摘要和签名核验。模型重排失败时，预览服务保留已选布局。
+首次打开候选时，可选模型排版最多等待 60 秒，未返回可用排版时采用确定性的本地布局。已经打开过候选但需要重新排版时，可以对 Codex 说「为这个候选重新排版，打开结果」。本机工具 `flowkit_relayout_workflow` 接收候选、当前布局版本和请求 ID，最多等待 240 秒。模型重排成功会返回新版预览链接，失败时保留已选布局。导出时使用所选预览的布局版本，旧导出仍可按原摘要和签名核验。
 
 下载链接过期时，让 Codex 用原 `draftId`、`candidateHash` 和返回结果里的 `exportReceipt` 重新调用 `flowkit_export_workflow`。原候选和原文件仍可读取时，FlowKit 核验三个 SHA-256 后签发新链接，保留原 HTML 签名。此调用只传收据。要导出当前渲染版本，打开当前预览并使用它的 `layoutRevision`。原收据的文件内容改变或缺失时，补领会失败。
 
@@ -190,13 +193,13 @@ Standard Parallel 的成员各自只有一条通往汇合后节点的派生控�
 
 用项目或功能材料梳理流程时，可以请宿主调用 `flowkit_create_design_diagram`，只提供本次允许模型读取的文字材料。项目材料按 UTF-8 范围处理，整图不设节点、关系或缺口总数门槛。首次生成返回 `status: "running"`。使用相同 `requestId`、标题和来源查询，客户端连接可独立关闭。设计完成后返回 `status: "ready"` 及单份离线 `design.html`。
 
-本机 Host 的 `authorTaskTimeoutMs` 管实际模型请求。普通 Intent 请求的到期诊断为 `FKA_AUTHOR_MODEL_TIMEOUT`。Design 尝试创建后由 `designTurnDurationMs` 计时。初次材料准入由调用方和 Host 读端口负责，`resourceReadTimeoutMs` 适用于已有资源的读取和再核验。
+Host 显式配置时，`authorTaskTimeoutMs` 管内置模型请求，普通 Intent 请求到期为 `FKA_AUTHOR_MODEL_TIMEOUT`。`designTurnDurationMs` 管已接收的整次 Design 尝试。初次材料准入由调用方和 Host 读端口负责，`resourceReadTimeoutMs` 适用于已有资源的读取和再核验。
 
-轮询会在逻辑到期后返回 `timed-out`，或在 Host 停止时返回 `interrupted`。Design 的 `error.code` 区分单次模型请求与整轮截止。若响应仍为 `draining: true`，请用同一请求继续查询。物理清理结束后才会返回 `resumeToken`，用于原请求同一标题和材料的显式续办。令牌只能开启一次新尝试，仍获授权的分片会被复用。
+轮询按原请求读回 Design 尝试状态。已接收的尝试到期返回 `timed-out`，Host 停止或异常退出后返回 `interrupted`，其他生成或交付失败保存为 `failed`。Design 的 `error.code` 区分单次模型请求与整轮截止。用户明确要求停止时，用 `flowkit_cancel_design_attempt` 传入原 `requestId` 和对应的 `attemptId`。运行中或已中断且未交付的尝试接受精确取消，返回 `cancelled`。若响应带 `draining: true`，按原请求继续查询物理清理状态。停止后的继续请求须显式传入返回的 `resumeToken`，在当前权限下开启一次新尝试并复用仍有效的分片。
 
-最终文件发布前检查本轮截止。已经实际发布的结果通过原身份补齐回执。客户端停止等待时，共享 Design 可继续运行。业务方在运行已生成的工作流时声明独立的业务截止，由 FlowKit Runtime 执行。
+最终文件发布前检查本轮截止。已进入发布边界的尝试会先核对交付目录和文件摘要，匹配的结果按原身份补齐回执。有冲突的交付等待对账。客户端停止等待时，共享 Design 可继续运行。业务方在运行已生成的工作流时声明独立的业务截止，由 FlowKit Runtime 执行。
 
-打开大型图时，同一画布展示项目总览和已有的跨块关系。点击块可原位展开，点击跨块连线可看每条原始关系的起止节点、条件和材料依据。用工具栏搜索名称或标识可直接定位文件里的节点。总览或子流程可分层排版。同一 Design 尝试中的可选布局共享期限（至多 60000 毫秒，且不超过建立期限时父级剩余预算的一半），后续分层任务不会重新获得完整预算；到期后使用本地回退。MCP 回执通过 `layoutSource` 标明采用模型、采用部分模型或使用本地回退。原始节点、关系和待确认项保存在同一个离线文件中。静态图采用工作流详情组件显示取证说明和字段空态。需要推进实际任务时，用经授权的设计引用起草并复审可执行候选。节点详情内的来源分组标识是设计引用可用的 `groupId`。
+打开大型图时，同一画布展示项目总览和已有的跨块关系。点击块可原位展开，点击跨块连线可看每条原始关系的起止节点、条件和材料依据。用工具栏搜索名称或标识可直接定位文件里的节点。总览或子流程可分层排版。同一 Design 尝试的可选排版共享最多 60 秒的等待预算，有显式父级截止时还限于建立窗口时剩余时间的一半。布局超过窗口时，设计照常使用本地布局完成，仍在运行的布局调用继续占用物理槽。MCP 回执通过 `layoutSource` 标明采用模型、采用部分模型或使用本地回退。原始节点、关系和待确认项保存在同一个离线文件中。静态图采用工作流详情组件显示取证说明和字段空态。需要推进实际任务时，用经授权的设计引用起草并复审可执行候选。节点详情内的来源分组标识是设计引用可用的 `groupId`。
 
 本机 MCP 的设计与 Author 可以共用材料选择。普通材料用 `{kind:"text", id, title, content}`。宿主能重新授权读取的版本用 `{kind:"material", id, sha256}`，其中摘要是原始文字的 SHA-256。创建设计后，将结果里的 `designRef` 与 `designHash` 分别作为 `{kind:"design", ref, sha256}` 的两项引用，连同额外需求或方案在 `flowkit_prepare_workflow` 的 `sources` 传入。同一草稿沿用第一次选择的版本。每次起草以及通过本机链接下载设计时，服务会重新核对所需来源。读取权限被撤销、材料内容变更或设计交付版本不一致时，请先处理来源。选择其他材料版本可新建草稿。
 

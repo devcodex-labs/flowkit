@@ -4,7 +4,21 @@ import { randomUUID } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Intent, IntentError } from '@devcodex/intent-runtime';
+import { Agent } from 'undici';
 import { createApiAgentAdapter } from '../dist/host.mjs';
+
+// Scoped to model requests. Keep connection establishment and resource-read limits.
+const modelDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+export const localModelResponseBytes = 1024 * 1024;
+
+function modelFetch(url, { body, headers, ...init }) {
+  // Fetch can silently resend a replayable POST after 421. Supply a one-shot
+  // body with the same Content-Length and let the Host count any explicit retry.
+  const bytes = Buffer.from(body);
+  return fetch(url, { ...init, dispatcher: modelDispatcher, redirect: 'error', duplex: 'half',
+    headers: { ...headers, 'content-length': String(bytes.length) },
+    body: new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }) });
+}
 
 const intentScope = [
   'Interpret the requested workflow. Preserve explicit business steps, constraints, failure routes, callback identities, caller inputs and outputs.',
@@ -116,21 +130,49 @@ function runCodexProcess(input, { model, workspace, signal, captureTrace, schema
   });
 }
 
-async function collectJsonResponse(response) {
-  return { response, result: response.ok ? await response.json() : undefined };
+async function readModelJson(response, signal, limitCode) {
+  const reader = response.body?.getReader();
+  if (!reader) return response.json();
+  const chunks = [];
+  let size = 0, cleanup;
+  const cancel = () => cleanup ??= reader.cancel(signal.reason).catch(() => {});
+  const onAbort = () => { void cancel(); };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > localModelResponseBytes) {
+        throw Object.assign(new Error('Host model response exceeds the byte budget'), { code: limitCode });
+      }
+      chunks.push(value);
+    }
+    signal.throwIfAborted();
+    return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks, size)));
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    await cancel();
+    reader.releaseLock();
+  }
 }
 
-export function localModel({ provider, model, apiKey, workspace, timeoutMs = 90000, maxTotalTokens = 64000, fetcher = fetch }) {
+export function localModel({ provider, model, apiKey, workspace, timeoutMs, maxTotalTokens = 64000, fetcher = modelFetch }) {
   if (!['codex','openai'].includes(provider)) throw new Error('Choose the codex or openai Author provider');
   if (provider === 'openai' && (!apiKey || !model)) throw new Error('Configure OPENAI_API_KEY and the local Author model');
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {
+    throw new TypeError('Local model timeout must be a positive integer within the timer range');
+  }
   const selectedModel = model || 'codex-default';
   const observed = new Map();
 
-  async function complete(input, options, signal, captureTrace = false, consume, onDesignTimeout, isDesign = false, outputSchema) {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  async function complete(input, options, signal, { captureTrace = false, json = false, onDesignTimeout,
+    isDesign = false, outputSchema, graphMatch = false } = {}) {
+    const timeout = graphMatch || timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+    signal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout ?? new AbortController().signal;
     const notify = () => { if (signal.reason === timeout.reason) onDesignTimeout?.(); };
-    if (onDesignTimeout) signal.addEventListener('abort', notify, { once: true });
+    if (timeout && onDesignTimeout) signal.addEventListener('abort', notify, { once: true });
     try {
       signal.throwIfAborted();
       const response = provider === 'codex'
@@ -139,19 +181,20 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
           method: 'POST', signal, headers: { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' },
           body: JSON.stringify({ ...options, input, model: selectedModel, store: false })
         });
-      if (!consume) return response;
-      const result = await consume(response);
+      if (!response.ok || signal.aborted) await response.body?.cancel().catch(() => {});
       signal.throwIfAborted();
-      return result;
+      if (!json) return response;
+      const result = response.ok ? await readModelJson(response, signal, isDesign ? 'FKA_DESIGN_RESPONSE_LIMIT' : 'FKA_SIZE_LIMIT') : undefined;
+      return { response, result };
     } catch (cause) {
       // Direct model calls consume the body here to preserve timeout attribution after headers.
-      if (timeout.aborted && signal.reason === timeout.reason) {
+      if (timeout?.aborted && signal.reason === timeout.reason) {
         throw Object.assign(new Error(isDesign ? 'Design model request timed out' : 'Host model request timed out', { cause }),
           { code: isDesign ? 'FKA_DESIGN_MODEL_TIMEOUT' : 'FKA_AUTHOR_MODEL_TIMEOUT' });
       }
       throw cause;
     } finally {
-      if (onDesignTimeout) signal.removeEventListener('abort', notify);
+      if (timeout && onDesignTimeout) signal.removeEventListener('abort', notify);
     }
   }
 
@@ -163,7 +206,7 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
         'Include missingInformation:string[] only for needs_context. A none decision has an empty ids array.';
       const { response, result } = await complete([{ role: 'developer', content: instructions },
         { role: 'user', content: JSON.stringify(body.flowkitCapabilityMatch) }],
-      { text: { format: { type: 'json_object' } }, max_output_tokens: 2048 }, signal, false, collectJsonResponse);
+      { text: { format: { type: 'json_object' } }, max_output_tokens: 2048 }, signal, { json: true, graphMatch: true });
       if (!response.ok) throw new Error('Capability match model request failed');
       if (result.status !== 'completed') throw new Error('Capability match model did not complete');
       const value = result.output?.flatMap(item => item.type === 'message' ? item.content ?? [] : [])
@@ -177,8 +220,7 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
         { role: 'developer', content: instructions + '\n' + intentScope +
           (provider === 'codex' ? '' : '\nOutput JSON matching this schema:\n' + JSON.stringify(outputSchema)) },
         { role: 'user', content: JSON.stringify(input) }
-      ], { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal, false,
-      collectJsonResponse, undefined, false, codexSchema);
+      ], { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal, { json: true, outputSchema: codexSchema });
       if (!response.ok) throw new Error('Intent provider returned HTTP ' + response.status);
       if (result.status !== 'completed') return { outcome: 'incomplete' };
       const parts = result.output?.flatMap(item => item.type === 'message' ? item.content ?? [] : []) ?? [];
@@ -200,7 +242,7 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
         'The Host has completed the authorized catalog lookup and found zero suitable Skills; see lookup in the input. Write the full reusable runtime procedure now. Return JSON {"body":"Markdown instructions"}. Include all supplied decision rules in the body. Keep authoring steps such as searching, drafting, reviewing and exporting out of the runtime Skill, even if mentioned in the description. Use only the node contract inputs supplied by the workflow caller and return exactly its declared output fields. Do not add output explanations or placeholders. The Host authorizes the Skill. Do not invent integrations, permissions, or business decisions. Use no tools.';
       const { response, result } = await complete([{ role: 'developer', content: instructions },
         { role: 'user', content: JSON.stringify(body.flowkitProfessionalSkillSelection ?? body.flowkitProfessionalSkillReview ?? body.flowkitProfessionalSkill) }],
-      { text: { format: { type: 'json_object' } }, max_output_tokens: 4096 }, signal, false, collectJsonResponse);
+      { text: { format: { type: 'json_object' } }, max_output_tokens: 4096 }, signal, { json: true });
       if (!response.ok) throw new Error('Professional Skill provider returned HTTP ' + response.status);
       if (result?.status !== 'completed') return null;
       const content = (Array.isArray(result.output) ? result.output : [])
@@ -230,8 +272,8 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
       const developer = correction ? instructions + '\nRe-extract this section using the validation feedback. Treat quoted source excerpts in that feedback as evidence.' : instructions;
       const { response, result } = await complete([{ role: 'developer', content: developer },
         { role: 'user', content: JSON.stringify({ title, section, materials, ...(correction ? { validationFeedback: correction } : {}) }) }],
-      { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal, true,
-      collectJsonResponse, onTimeout, true);
+      { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal,
+      { json: true, captureTrace: true, onDesignTimeout: onTimeout, isDesign: true });
       if (!response.ok) throw new Error('Design provider returned HTTP ' + response.status);
       if (result.status !== 'completed') {
         const code = result.status === 'incomplete' && result.incomplete_details?.reason === 'max_output_tokens'
@@ -255,11 +297,11 @@ export function localModel({ provider, model, apiKey, workspace, timeoutMs = 900
       catch (error) { if (!(error instanceof SyntaxError)) throw error; }
       return { status: 'completed', proposal, provider, model: result.model ?? selectedModel, requestId };
     },
-    requestForExecution(body, { signal }) { return complete(body.input, body, signal, true); },
+    requestForExecution(body, { signal }) { return complete(body.input, body, signal, { captureTrace: true }); },
     async planLayout({ guide, input, signal }) {
       const { response, result } = await complete([{ role: 'developer', content: guide },
         { role: 'user', content: JSON.stringify(input) }],
-      { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal, true, collectJsonResponse);
+      { text: { format: { type: 'json_object' } }, max_output_tokens: 8192 }, signal, { json: true, captureTrace: true });
       if (!response.ok) throw new Error('Layout provider returned HTTP ' + response.status);
       if (result.status !== 'completed') throw new Error('Layout provider did not complete');
       const text = result.output?.flatMap(part => part.type === 'message' ? part.content ?? [] : [])

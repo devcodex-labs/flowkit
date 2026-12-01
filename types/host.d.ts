@@ -100,6 +100,7 @@ export interface ApiHostOptions {
   requiresTools?(task: PreparedAgentTask): boolean;
   ledger?: Map<string, { fingerprint: string; status: string; output?: string }>;
   retryDelaysMs?: number[];
+  /** timeoutMs is optional. The earliest declared Host or Task deadline applies. */
   limits?: Partial<Record<'maxRequests' | 'maxToolCalls' | 'maxInputBytes' | 'maxOutputBytes' | 'maxToolResultBytes' |
     'maxArgumentBytes' | 'maxOutputTokens' | 'maxTotalTokens' | 'maxLedgerEntries' | 'timeoutMs', number>>;
 }

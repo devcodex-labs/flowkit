@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,7 +14,7 @@ import { buildCodexMarketplace } from '../../scripts/build-codex-plugin.mjs';
 import { exportTrust, newExportKey, publicDelivery, readPortableExport } from '../../scripts/local-mcp-artifacts.mjs';
 import { createLocalCodexSkills } from '../../scripts/local-codex-skills.mjs';
 import { localOperationKey, selectLocalJournalKey, runModelInSlot, startLocalMcp } from '../../scripts/run-local-mcp.mjs';
-import { localModel } from '../../scripts/local-mcp-model.mjs';
+import { localModel, localModelResponseBytes } from '../../scripts/local-mcp-model.mjs';
 import { defaultLayout, readWorkflowPageData } from '../../scripts/workflow-viewer.mjs';
 import { generateLayout } from '../../scripts/workflow-viewer/auto-layout.mjs';
 import { runArtifact } from '../../src/runtime/run.mjs';
@@ -30,6 +31,59 @@ import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runAppr
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 
 const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
+
+test('local Codex provider accepts a completed CLI turn beyond the former request deadline', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const executable = path.join(root, process.platform === 'win32' ? 'codex.exe' : 'codex');
+  await copyFile(process.execPath, executable);
+  // The fixture executable is Node. It runs its first CLI argument as a script,
+  // while production still uses the normal spawn, stdin and JSONL exit protocol.
+  await writeFile(path.join(root, 'exec'), `
+    const fs = require('node:fs');
+    process.stdin.resume();
+    process.stdin.once('end', () => {
+      fs.writeFileSync('started', '');
+      const timer = setInterval(() => {
+        if (!fs.existsSync('complete')) return;
+        clearInterval(timer);
+        console.log(JSON.stringify({type:'thread.started',thread_id:'test'}));
+        console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{}'}}));
+        console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:10,output_tokens:1}}));
+      }, 5);
+    });
+  `);
+  const cwd = process.cwd(), originalPath = process.env.PATH;
+  const timeouts = [];
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 90_000) return nativeTimeout(ms);
+    const controller = new AbortController();
+    timeouts.push(controller);
+    return controller.signal;
+  });
+  try {
+    process.chdir(root);
+    process.env.PATH = root + path.delimiter + originalPath;
+    const model = localModel({ provider: 'codex', workspace: root });
+    const pending = model.requestForExecution({ input: [{ role: 'user', content: 'Fixture' }] }, {});
+    void pending.catch(() => {});
+    for (;;) {
+      try { await lstat('started'); break; }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        await Promise.race([new Promise(resolve => setTimeout(resolve, 5)), pending]);
+      }
+    }
+    for (const timer of timeouts) timer.abort(new DOMException('Former request deadline elapsed', 'TimeoutError'));
+    await writeFile('complete', '');
+    const result = await (await pending).json();
+    assert.equal(result.id, 'codex:test');
+    assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 1 });
+  } finally {
+    process.env.PATH = originalPath;
+    process.chdir(cwd);
+  }
+});
 
 // Acceptance observes approved versions through the existing standard resource
 // inventory, not a FlowKit-specific directory query tool.
@@ -118,10 +172,31 @@ test('local service rejects unknown and invalid configuration before creating da
 test('local Author default and all-turn override budgets are persisted by the actual MCP entry', async t => {
   const root = await ownedDirectory(t);
   const credential = 'test-effective-local-budget-credential';
-  for (const [index, durationMs, expected] of [[0, undefined, [240000, 900000]], [1, 120000, [120000, 120000]]]) {
+  let now = Date.now(), advanced = false;
+  t.mock.method(Date, 'now', () => now);
+  for (const [index, durationMs, expected] of [[0, undefined, [undefined, undefined]], [1, 120000, [120000, 120000]]]) {
     const dataDir = path.join(root, 'state-' + index);
     const modelBinding = monthlyTimesheetModel();
-    modelBinding.execution.request = async () => { throw new Error('Controlled stop after admission'); };
+    const request = modelBinding.execution.request;
+    modelBinding.execution.request = async input => {
+      if (durationMs !== undefined) throw new Error('Controlled stop after admission');
+      const task = input.prepared?.task;
+      let result;
+      if (task?.node.id === 'document-extract') {
+        if (!advanced) { now += 901_000; advanced = true; }
+        assert.equal(Object.hasOwn(task.execution, 'deadlineMs'), false);
+        result = { sectionId: task.input.id, classification: 'mixed', rules: ['Inspect the source'], links: [] };
+      } else if (task?.node.id === 'document-merge') {
+        result = { rules: ['Inspect and verify the copy'], links: [] };
+      } else if (task?.node.id === 'document-review') {
+        const { source, candidateHash, graphDigest, witness } = task.input;
+        result = { sectionId: source.id, candidateHash, graphDigest, passed: true, nodeIds: ['input'],
+          coverage: { nodes: witness.nodes.map((_, i) => i), edges: witness.edges.map((_, i) => i) }, findings: [] };
+      } else {
+        return request(input);
+      }
+      return { status: 'succeeded', result, events: [] };
+    };
     const service = await startLocalMcp({ listen: { port: 0 }, dataDir, exportDir: path.join(root, 'exports-' + index),
       ...(durationMs === undefined ? {} : { authorTurnDurationMs: durationMs }) }, { credential, modelBinding });
     const client = new Client({ name: 'local-budget-test', version: '1.0.0' });
@@ -130,7 +205,7 @@ test('local Author default and all-turn override budgets are persisted by the ac
         requestInit: { headers: { authorization: 'Bearer ' + credential } }
       }));
       for (const [turnId, sources] of [['ordinary', undefined], ['material', ['first', 'second'].map(id =>
-        ({ kind: 'text', id, title: id, content: 'x'.repeat(11500) }))]]) {
+        ({ kind: 'text', id, title: id, content: 'Inspect the source.\n'.repeat(575) }))]]) {
         const started = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
           requestId: turnId, goal: 'Inspect', operation: 'create', executionMode: 'standard'
         } });
@@ -140,17 +215,31 @@ test('local Author default and all-turn override budgets are persisted by the ac
           draftId: draft.id, turnId, expectedStateVersion: draft.stateVersion, input: 'Inspect'
         }, ...(sources ? { sources } : {}) } });
         assert.ok(!admitted.isError, JSON.stringify(admitted));
+        let state = JSON.parse(admitted.content[0].text);
+        if (durationMs === undefined) {
+          for (let i = 0; state.status === 'running' && i < 100; i++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+            const read = await client.callTool({ name: 'flowkit_get_workflow_draft', arguments: { draftId: draft.id } });
+            assert.ok(!read.isError, JSON.stringify(read));
+            state = JSON.parse(read.content[0].text);
+          }
+          assert.equal(state.status, 'candidate-ready', JSON.stringify(state.diagnostics));
+          if (sources) assert.equal(state.documentProgress.reviewed, state.documentProgress.sections);
+        }
       }
       const db = new DatabaseSync(path.join(dataDir, 'author.sqlite'));
       try {
-        const limits = id => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id=?').get(id).payload).budget.limits;
-        const ordinary = limits('ordinary'), material = limits('material');
+        const budget = id => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id=?').get(id).payload).budget;
+        assert.deepEqual([Object.hasOwn(budget('ordinary'), 'deadlineMs'), Object.hasOwn(budget('material'), 'deadlineMs')],
+          [durationMs !== undefined, durationMs !== undefined]);
+        const ordinary = budget('ordinary').limits, material = budget('material').limits;
         assert.deepEqual([ordinary.durationMs, material.durationMs], expected);
         assert.deepEqual([ordinary.maxRequests, material.maxRequests], [8, 168]);
         assert.equal(material.maxBytes, 48 * 1024 * 1024);
       } finally { db.close(); }
     } finally { await client.close(); await service.close(); }
   }
+  assert.equal(advanced, true);
 });
 
 test('local model queue cancellation does not release an outstanding physical slot', { timeout: 10000 }, async () => {
@@ -339,7 +428,7 @@ test('the local model deadline covers the formal Intent response body', async ()
 
 test('direct local model response-body timeouts are attributed to the model, including through Graph', async () => {
   const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
-  const graph = await createLocalCapabilityGraph(1000);
+  const graph = await createLocalCapabilityGraph(1000, 15);
   const keepAlive = setTimeout(() => {}, 200);
   try {
     const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', timeoutMs: 15,
@@ -359,6 +448,80 @@ test('direct local model response-body timeouts are attributed to the model, inc
     clearTimeout(keepAlive);
     await graph.registry.close();
   }
+});
+
+test('local Responses HTTP transport releases rejected, cancelled and oversized bodies without replaying POST', { timeout: 10000 }, async t => {
+  const nativeFetch = globalThis.fetch;
+  let scenario, entered, closed, posts;
+  const reset = name => {
+    scenario = name;
+    entered = Promise.withResolvers();
+    closed = Promise.withResolvers();
+    posts = 0;
+  };
+  const wire = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    wire.push({ method: req.method, bytes: Buffer.concat(chunks).length, length: Number(req.headers['content-length']) });
+    posts++;
+    res.once('close', closed.resolve);
+    res.setHeader('content-type', 'application/json');
+    if (scenario === '421' && posts === 1) return res.writeHead(421).end();
+    if (scenario === '503' || scenario === 'raw-503') {
+      res.writeHead(503);
+      res.write('{"error":');
+    } else if (scenario === 'oversize') {
+      res.write(Buffer.alloc(localModelResponseBytes + 1, 32));
+    } else if (scenario === 'cancel') {
+      res.write('{"status":');
+    } else {
+      const content = scenario === 'refusal' ? [{ type: 'refusal' }] : [{ type: 'output_text', text: '{}' }];
+      return res.end(JSON.stringify({ status: 'completed', id: 'fixture', output: [{ type: 'message', content }] }));
+    }
+    entered.resolve();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  t.mock.method(globalThis, 'fetch', (_url, init) =>
+    nativeFetch('http://127.0.0.1:' + server.address().port + '/responses', init));
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic' });
+  const input = { title: 'Fixture', materials: [], section: {} };
+  const parent = new AbortController();
+
+  reset('421');
+  await assert.rejects(model.planDesign({ ...input, signal: parent.signal }), /HTTP 421/);
+  await closed.promise;
+  assert.equal(posts, 1);
+  for (const [name, expected] of [['503', /HTTP 503/], ['oversize', { code: 'FKA_DESIGN_RESPONSE_LIMIT' }],
+    ['refusal', { code: 'FKA_DESIGN_RESPONSE_REFUSED' }]]) {
+    reset(name);
+    await assert.rejects(model.planDesign({ ...input, signal: parent.signal }), expected);
+    await closed.promise;
+    assert.equal(parent.signal.aborted, false);
+    assert.equal(posts, 1);
+  }
+  reset('raw-503');
+  const raw = await model.execution.request({ input: [{ role: 'user', content: 'Inspect' }] }, { signal: parent.signal });
+  assert.equal(raw.status, 503);
+  assert.equal((await raw.body.getReader().read()).done, true);
+  await closed.promise;
+  assert.equal(posts, 1);
+
+  reset('cancel');
+  const cancelled = model.planDesign({ ...input, signal: parent.signal });
+  const reason = new Error('Fixture parent cancelled');
+  const rejection = assert.rejects(cancelled, error => error === reason);
+  await entered.promise;
+  parent.abort(reason);
+  await rejection;
+  await closed.promise;
+  assert.equal(posts, 1);
+  assert.ok(wire.every(({ method, bytes, length }) => method === 'POST' && bytes === length));
 });
 
 test('the independent Author receives exact Host-resolved native Skill text as review evidence', async () => {
@@ -429,10 +592,10 @@ test('R8-01 Professional Skill model accepts only complete, unrefused text', asy
 
 test('Graph phase deadline and parent cancellation do not release a real model slot early', { timeout: 10000 }, async t => {
   const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
-  const graph = await createLocalCapabilityGraph(1000);
+  const graph = await createLocalCapabilityGraph(1000, 60_000);
   const nativeTimer = globalThis.setTimeout;
   let expire;
-  // The actual Graph 2.1.1 SDK creates its own 60-second matching timer.
+  // The Graph SDK must schedule the explicitly configured matching timer.
   // Capture that callback and expire it after dispatch rather than sleep a minute.
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
     if (ms > 59000 && ms <= 60000) expire = () => callback(...args);
@@ -485,6 +648,57 @@ test('Graph phase deadline and parent cancellation do not release a real model s
         await Promise.allSettled([matched, result, physical, queued]);
       }
     }
+  } finally { await graph.registry.close(); }
+});
+
+test('local Graph uses the public SDK match timeout for an explicit Host model policy', async t => {
+  const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
+  const duration = 2_147_483_647;
+  const graph = await createLocalCapabilityGraph(1000, duration);
+  const nativeTimer = globalThis.setTimeout;
+  let expire;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (ms > duration - 1000 && ms <= duration) expire = () => callback(...args);
+    return nativeTimer(callback, ms, ...args);
+  });
+  try {
+    const result = graph.match('Draft a workflow', { request: (_body, { signal }) => {
+      assert.equal(typeof expire, 'function');
+      expire();
+      signal.throwIfAborted();
+    } });
+    await assert.rejects(result, { code: 'CG_MODEL_TIMEOUT' });
+    await assert.rejects(graph.registry.match({ input: 'Draft a workflow' }, { timeoutMs: 0 }), { code: 'CG_INPUT_INVALID' });
+  } finally { await graph.registry.close(); }
+});
+
+test('the installed Graph SDK completes a local match past the old default and still honors cancellation', async t => {
+  const { createLocalCapabilityGraph } = await import('../../scripts/local-capability-graph.mjs');
+  const graph = await createLocalCapabilityGraph(1000);
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const scheduled = [];
+  const nativeTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    scheduled.push(ms);
+    return nativeTimer(callback, ms, ...args);
+  });
+  try {
+    const matched = await graph.match('Draft a workflow', { request: (_body, { signal }) => {
+      now += 61_000;
+      assert.equal(signal.aborted, false);
+      return { decision: 'selected', ids: ['flowkit::define-workflow'] };
+    } });
+    assert.equal(matched.status, 'matched');
+    assert.ok(matched.graph.nodes.some(node => node.capability.documents.some(doc => doc.id === 'flowkit-doc-authoring')));
+    assert.deepEqual(scheduled, []);
+    const parent = new AbortController();
+    await assert.rejects(graph.match('Draft a workflow', { signal: parent.signal, request: (_body, { signal }) => {
+      parent.abort();
+      assert.equal(signal.reason.code, 'CG_MODEL_CANCELLED');
+      signal.throwIfAborted();
+    } }), { code: 'CG_MODEL_CANCELLED' });
+    assert.deepEqual(scheduled, []);
   } finally { await graph.registry.close(); }
 });
 
@@ -1495,6 +1709,195 @@ async function finishedDesign(request) {
   }
 }
 
+test('accepted Author turns survive disconnect and an exact MCP cancel fences the physical attempt', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'author-cancel-fixture-token';
+  const modelBinding = monthlyTimesheetModel();
+  const raw = modelBinding.execution.request;
+  let entered = Promise.withResolvers(), release = Promise.withResolvers(), calls = 0, now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  modelBinding.execution.request = async (input, options) => {
+    if (input.flowkitIntent) {
+      calls++;
+      entered.resolve(options.signal);
+      await release.promise;
+    }
+    return raw(input, options);
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  let client, pending;
+  const connect = async () => {
+    client = new Client({ name: 'author-cancel-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  };
+  async function call(name, args, expectError = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, expectError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  const start = requestId => call('flowkit_start_workflow', { requestId, goal: '月度工时', operation: 'create' });
+  const prepare = (draft, turnId) => client.callTool({ name: 'flowkit_prepare_workflow', arguments: { turn: {
+    draftId: draft.id, turnId, expectedStateVersion: draft.stateVersion, input: '核对工时并验证副本。'
+  } } }).catch(() => {});
+  const read = draft => call('flowkit_get_workflow_draft', { draftId: draft.id });
+  async function readWhen(draft, predicate) {
+    for (let i = 0; i < 100; i++) {
+      const result = await read(draft);
+      if (predicate(result)) return result;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Did not observe the expected Author state');
+  }
+  try {
+    await connect();
+    const first = await start('first');
+    pending = prepare(first, 'generate');
+    const survivor = await entered.promise;
+    await client.close();
+    await pending;
+    await connect();
+    const running = await read(first);
+    assert.equal(running.status, 'running');
+    assert.equal(running.physicalOutstanding[0].turnId, 'generate');
+    now += 901_000;
+    assert.equal(survivor.aborted, false);
+    release.resolve();
+    const completed = await readWhen(first, value => value.status !== 'running');
+    assert.equal(completed.status, 'candidate-ready', JSON.stringify(completed));
+
+    entered = Promise.withResolvers();
+    release = Promise.withResolvers();
+    const second = await start('second');
+    pending = prepare(second, 'cancel-me');
+    const cancelledSignal = await entered.promise;
+    const active = await read(second);
+    const identity = { draftId: second.id, turnId: 'cancel-me', expectedStateVersion: active.stateVersion };
+    const cancel = args => call('flowkit_cancel_workflow_turn', args);
+    await call('flowkit_cancel_workflow_turn', { ...identity, collectionId: 'another-collection' }, true);
+    await call('flowkit_cancel_workflow_turn', { ...identity, turnId: 'other-turn' }, true);
+    await call('flowkit_cancel_workflow_turn', { ...identity, expectedStateVersion: active.stateVersion - 1 }, true);
+    assert.equal(cancelledSignal.aborted, false);
+    const cancelled = await cancel(identity);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.deepEqual(cancelled.physicalOutstanding, active.physicalOutstanding);
+    assert.equal(cancelledSignal.reason.code, 'FKA_CANCELLED');
+    assert.equal((await cancel(identity)).status, 'cancelled');
+    assert.deepEqual(await read(first), completed);
+    release.resolve();
+    await pending;
+    const done = await readWhen(second, value => !value.physicalOutstanding);
+    assert.equal(done.status, 'cancelled');
+    assert.equal(done.candidate, undefined);
+    assert.deepEqual(await cancel(identity), done);
+    assert.equal(calls, 2);
+  } finally {
+    release.resolve();
+    await client?.close();
+    await pending;
+    assert.equal((await service.close()).closed, true);
+  }
+});
+
+test('MCP can cancel one Design attempt without releasing it early or replaying it', { timeout: 10000 }, async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'design-cancel-fixture-token';
+  const modelBinding = monthlyTimesheetModel();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  modelBinding.planDesign = async ({ materials: [source], signal }) => {
+    if (++calls === 1) { entered.resolve(signal); await release.promise; }
+    return { status: 'completed', provider: 'test', model: 'test', requestId: 'fixture-design',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read source', description: 'Inspect the selected source.',
+        sources: [source.id] }], edges: [], unresolved: [],
+      coverage: [{ source: source.id, status: 'represented', reason: 'Inspected the source' }] } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  const client = new Client({ name: 'design-cancel-fixture', version: '1.0.0' });
+  async function call(name, args, expectError = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, expectError, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const input = { requestId: 'first', title: 'Design', materials: [{ id: 'source', title: 'Source', content: 'Inspect the source.' }] };
+    const request = (args = input) => call('flowkit_create_design_diagram', args);
+    const running = await request();
+    const physical = await entered.promise;
+    const identity = { requestId: input.requestId, attemptId: running.attemptId };
+    const cancel = args => call('flowkit_cancel_design_attempt', args);
+    await call('flowkit_cancel_design_attempt', { ...identity, collectionId: 'another-collection' }, true);
+    await call('flowkit_cancel_design_attempt', { ...identity, attemptId: 'other-attempt' }, true);
+    assert.equal(physical.aborted, false);
+    const cancelled = await cancel(identity);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.draining, true);
+    assert.equal(cancelled.error.code, 'FKA_DESIGN_CANCELLED');
+    assert.equal(physical.reason.code, 'FKA_DESIGN_CANCELLED');
+    assert.deepEqual(await cancel(identity), cancelled);
+    assert.deepEqual(await request(), cancelled);
+    const unaffected = { ...input, requestId: 'second' };
+    for (let result; !result || result.status === 'running';) {
+      result = await request(unaffected);
+      if (result.status !== 'running') assert.equal(result.status, 'ready');
+    }
+    assert.equal(calls, 2);
+    release.resolve();
+    let done;
+    for (let i = 0; i < 100; i++) {
+      done = await request();
+      if (!done.draining) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(done.status, 'cancelled');
+    assert.equal(done.resumeToken, running.attemptId);
+    assert.deepEqual(await cancel(identity), done);
+    assert.equal(calls, 2);
+  } finally { release.resolve(); await client.close(); assert.equal((await service.close()).closed, true); }
+});
+
+test('local Design without a Host deadline completes beyond the former Design turn limit', async t => {
+  const root = await ownedDirectory(t);
+  const credential = 'design-no-deadline-fixture';
+  const modelBinding = monthlyTimesheetModel();
+  const timers = [];
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms < 239_000 || ms > 240_000) return nativeTimeout(ms);
+    const timer = new AbortController();
+    timers.push(timer);
+    return timer.signal;
+  });
+  modelBinding.planDesign = async ({ materials }) => {
+    for (const timer of timers) timer.abort(new DOMException('Former Design deadline elapsed', 'TimeoutError'));
+    const [source] = materials;
+    return { status: 'completed', provider: 'test', model: 'test', requestId: 'fixture-design',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read source', description: 'Inspect the selected source.',
+        sources: [source.id] }], edges: [], unresolved: [],
+      coverage: [{ source: source.id, status: 'represented', reason: 'Inspected the source' }] } };
+  };
+  const service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
+    exportDir: path.join(root, 'exports') }, { credential, modelBinding });
+  const client = new Client({ name: 'design-no-deadline-fixture', version: '1.0.0' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const input = { requestId: 'design', title: 'Design', materials: [{ id: 'source', title: 'Source', content: 'Inspect the source.' }] };
+    const response = await finishedDesign(() => client.callTool({ name: 'flowkit_create_design_diagram', arguments: input }));
+    assert.ok(!response.isError, JSON.stringify(response));
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.status, 'ready', JSON.stringify(result));
+    assert.equal(result.files.length, 1);
+  } finally { await client.close(); await service.close(); }
+});
+
 for (const scope of ['model', 'turn']) {
   test('project design preserves the ' + scope + ' timeout and resumes each attempt at most once', async t => {
     let client, service;
@@ -1563,7 +1966,10 @@ for (const scope of ['model', 'turn']) {
     const expectedCode = scope === 'model' ? 'FKA_DESIGN_MODEL_TIMEOUT' : 'FKA_DESIGN_TURN_TIMEOUT';
 
     await connect();
-    assert.deepEqual(read(await request()), { status: 'running', requestId: input.requestId });
+    const admission = read(await request());
+    assert.equal(admission.status, 'running');
+    assert.equal(admission.requestId, input.requestId);
+    assert.ok(admission.attemptId);
     const first = read(await finishedDesign(request));
     assert.equal(first.status, 'timed-out');
     assert.equal(first.error.code, expectedCode);
@@ -1666,6 +2072,179 @@ test('disconnecting a Design client preserves work and orderly Host stop records
   assert.equal(calls, 1);
 });
 
+test('Design survives a killed Host as a stopped attempt and needs an authorized explicit resume', { timeout: 15000 }, async t => {
+  const root = await ownedDirectory(t);
+  const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
+  const credential = 'fixture-design-kill-and-reopen';
+  const source = { id: 'source', title: 'Source', content: 'Inspect the source.' };
+  const input = requestId => ({ requestId, title: 'Design after crash',
+    sources: [{ kind: 'material', id: source.id, sha256: artifactDigest(source.content) }] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', [
+    'const [serverFile, fixtureFile, configText, credential, sourceText] = process.argv.slice(1);',
+    'const { startLocalMcp } = await import(serverFile);',
+    'const { monthlyTimesheetModel } = await import(fixtureFile);',
+    'const modelBinding = monthlyTimesheetModel();',
+    'modelBinding.planDesign = () => { console.log("model-entered"); return new Promise(() => {}); };',
+    'const service = await startLocalMcp(JSON.parse(configText), {credential, modelBinding,',
+    '  readAuthoringMaterial: () => ({...JSON.parse(sourceText), authorized: true})});',
+    'console.log(service.url);'
+  ].join('\n'), new URL('../../scripts/run-local-mcp.mjs', import.meta.url).href,
+    new URL('./local-mcp-fixture.mjs', import.meta.url).href, JSON.stringify(config), credential, JSON.stringify(source)],
+  { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stderr.resume();
+  const exit = once(child, 'close');
+  const listening = Promise.withResolvers(), blocked = Promise.withResolvers();
+  let entries = 0;
+  createInterface({ input: child.stdout }).on('line', line => {
+    if (line.startsWith('http://127.0.0.1:')) listening.resolve(line);
+    if (line === 'model-entered' && ++entries === 2) blocked.resolve(true);
+  });
+  void exit.then(() => { listening.resolve(null); blocked.resolve(false); });
+  let client, service;
+  async function connect(url) {
+    assert.ok(url);
+    client = new Client({ name: 'design-abrupt-restart-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  async function call(name, args, success = true) {
+    const response = await client.callTool({ name, arguments: args });
+    assert.equal(response.isError === true, !success, JSON.stringify(response));
+    return JSON.parse(response.content[0].text);
+  }
+  const poll = args => call('flowkit_create_design_diagram', args);
+  const cancel = (attempt, success = true) => call('flowkit_cancel_design_attempt', {
+    requestId: attempt.requestId, attemptId: attempt.attemptId
+  }, success);
+  try {
+    await connect(await listening.promise);
+    const first = await poll(input('poll-first')), second = await poll(input('cancel-first'));
+    assert.equal(first.status, 'running');
+    assert.equal(second.status, 'running');
+    assert.equal(await blocked.promise, true);
+    child.kill('SIGKILL');
+    assert.equal((await exit)[1], 'SIGKILL');
+    await client.close();
+
+    const modelBinding = monthlyTimesheetModel();
+    let dispatches = 0, authorized = false;
+    modelBinding.planDesign = async ({ materials: [material] }) => {
+      dispatches++;
+      return { status: 'completed', provider: 'fixture', model: 'fixture', requestId: 'after-explicit-resume',
+        proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read', description: 'Inspect the selected source.', sources: [material.id] }],
+          edges: [], unresolved: [], coverage: [{ source: material.id, status: 'represented', reason: 'Inspected source' }] } };
+    };
+    service = await startLocalMcp(config, { credential, modelBinding, readAuthoringMaterial: () => ({ ...source, authorized }) });
+    await connect(service.url);
+    const cancelled = await cancel(second);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.resumeToken, second.attemptId);
+    assert.deepEqual(await cancel(second), cancelled);
+
+    await call('flowkit_create_design_diagram', { ...input(second.requestId), resumeToken: cancelled.resumeToken }, false);
+    authorized = true;
+    const stopped = await poll(input(first.requestId));
+    assert.equal(stopped.status, 'interrupted');
+    assert.equal(stopped.attemptId, first.attemptId);
+    assert.equal(stopped.resumeToken, first.attemptId);
+    assert.deepEqual(await poll(input(first.requestId)), stopped);
+    assert.deepEqual(await poll(input(second.requestId)), cancelled);
+    assert.equal((await cancel(first)).status, 'cancelled');
+    assert.equal(dispatches, 0);
+
+    const original = input(second.requestId);
+    const retry = { ...original, resumeToken: cancelled.resumeToken };
+    const [admitted, replay] = await Promise.all([poll(retry), poll(retry)]);
+    assert.equal(admitted.status, 'running');
+    assert.notEqual(admitted.attemptId, second.attemptId);
+    if (replay.status === 'running') assert.equal(replay.attemptId, admitted.attemptId);
+    assert.equal((await cancel(second, false)).error.code, 'FKA_DESIGN_ATTEMPT_UNAVAILABLE');
+    const ready = await finishedDesign(() => client.callTool({ name: 'flowkit_create_design_diagram', arguments: original }));
+    assert.ok(!ready.isError, JSON.stringify(ready));
+    const design = JSON.parse(ready.content[0].text);
+    assert.equal(design.status, 'ready');
+    assert.equal((await poll(retry)).designHash, design.designHash);
+    assert.equal((await poll(input(first.requestId))).status, 'cancelled');
+    assert.equal(dispatches, 1);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exit;
+    await client?.close();
+    if (service) assert.equal((await service.close()).closed, true);
+  }
+});
+
+test('Design recovery verifies a published file before cancelling or resuming an unrecorded delivery', { timeout: 15000 }, async t => {
+  const root = await ownedDirectory(t);
+  const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
+  const credential = 'fixture-design-publish-recovery';
+  let client, service, calls = 0;
+  const modelBinding = monthlyTimesheetModel();
+  modelBinding.planDesign = async ({ materials: [source] }) => {
+    calls++;
+    return { status: 'completed', provider: 'fixture', model: 'fixture', requestId: 'published-before-receipt',
+      proposal: { schemaVersion: 1, nodes: [{ id: 'read', name: 'Read', description: 'Inspect the source.', sources: [source.id] }],
+        edges: [], unresolved: [], coverage: [{ source: source.id, status: 'represented', reason: 'Inspected source' }] } };
+  };
+  const input = { requestId: 'publish-design', title: 'Design recovery', materials: [{ id: 'text', title: 'Text', content: 'Inspect it.' }] };
+  async function open() {
+    service = await startLocalMcp(config, { credential, modelBinding });
+    client = new Client({ name: 'design-publish-fixture', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+  }
+  function journal(action) {
+    const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+    try { return action(db); } finally { db.close(); }
+  }
+  async function call(name, args, success = true) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, !success, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await open();
+    const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
+    const filename = path.join(config.exportDir, key.replace(':', '-'), 'design.html');
+    journal(db => db.exec(`CREATE TRIGGER cut_design_receipt BEFORE UPDATE ON local_mcp
+      WHEN NEW.key = '${key}' AND json_type(NEW.value, '$.result') = 'object'
+      BEGIN SELECT RAISE(ABORT, 'cut-design-receipt'); END`));
+    const pending = await call('flowkit_create_design_diagram', input);
+    assert.equal(pending.status, 'running');
+    let delivered;
+    for (let index = 0; !delivered && index < 200; index++) {
+      delivered = await readFile(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (!delivered) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok(delivered);
+    await client.close();
+    assert.equal((await service.close()).closed, true);
+    journal(db => {
+      db.exec('DROP TRIGGER cut_design_receipt');
+      const record = JSON.parse(db.prepare('SELECT value FROM local_mcp WHERE key = ?').get(key).value);
+      assert.equal(record.attempt.commitAdmitted, true);
+      assert.equal(record.result, undefined);
+      record.attempt.deadlineMs = Date.now() - 1;
+      db.prepare('UPDATE local_mcp SET value = ? WHERE key = ?').run(JSON.stringify(record), key);
+    });
+    await open();
+    await writeFile(filename, 'conflicting bytes');
+    const cancel = { requestId: input.requestId, attemptId: pending.attemptId };
+    const replay = { ...input, resumeToken: pending.attemptId };
+    assert.equal((await call('flowkit_cancel_design_attempt', cancel, false)).error.code, 'FKA_CONFLICT');
+    assert.equal((await call('flowkit_create_design_diagram', replay, false)).error.code, 'FKA_CONFLICT');
+    await writeFile(filename, delivered);
+    assert.equal((await call('flowkit_cancel_design_attempt', cancel, false)).error.code, 'FKA_CONFLICT');
+    const ready = await call('flowkit_create_design_diagram', input);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.files[0].sha256, artifactDigest(delivered));
+    assert.equal((await call('flowkit_create_design_diagram', replay)).designHash, ready.designHash);
+    assert.equal(calls, 1);
+  } finally { await client?.close(); await service?.close(); }
+});
+
 test('local shutdown reports non-cooperative Design and Author work without releasing the service lease', { timeout: 25000 }, async t => {
   const root = await ownedDirectory(t);
   const config = { listen: { port: 0 }, dataDir: path.join(root, 'state'), exportDir: path.join(root, 'exports') };
@@ -1758,7 +2337,7 @@ for (const grouped of [false, true]) {
     // Only intercept the fixture's optional half-turn deadline after Design planning.
     // The parent deadline and unrelated transport timers remain real.
     const timeout = t.mock.method(AbortSignal, 'timeout', duration => {
-      if (modelCalls && duration >= parentDuration / 4 && duration <= parentDuration / 2) {
+      if (modelCalls && (grouped ? duration >= parentDuration / 4 && duration <= parentDuration / 2 : duration === 60_000)) {
         layoutDeadlines++;
         return optionalDeadline.signal;
       }
@@ -1794,7 +2373,8 @@ for (const grouped of [false, true]) {
     };
     const token = 'test-design-layout-timeout';
     service = await startLocalMcp({ listen: { port: 0 }, dataDir: path.join(root, 'state'),
-      exportDir: path.join(root, 'exports'), designTurnDurationMs: parentDuration }, { credential: token, modelBinding: model });
+      exportDir: path.join(root, 'exports'), ...(grouped ? { designTurnDurationMs: parentDuration } : {}) },
+    { credential: token, modelBinding: model });
     client = new Client({ name: 'flowkit-design-timeout-test', version: '1.0.0' });
     await client.connect(new StreamableHTTPClientTransport(new URL(service.url), { requestInit: { headers: { authorization: 'Bearer ' + token } } }));
     const arguments_ = { requestId: 'design-layout-timeout', title: 'Request', materials: [{ id: 'guide', title: 'Guide', content: 'Read' }] };
@@ -1993,30 +2573,47 @@ test('project design resumes authorized persisted fragments and delivers one com
   }
   await connect();
   const pending = JSON.parse((await request(input)).content[0].text);
-  assert.deepEqual(pending, { status: 'running', requestId: input.requestId });
-  assert.equal((await create(input)).isError, true);
+  assert.equal(pending.status, 'running');
+  assert.equal(pending.requestId, input.requestId);
+  assert.ok(pending.attemptId);
+  const failed = JSON.parse((await create(input)).content[0].text);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.attemptId, pending.attemptId);
+  assert.deepEqual(JSON.parse((await create(input)).content[0].text), failed);
   await noDelivery();
   const first = [...stats.keys()][0];
   await client.close();
   await service.close();
   await connect();
   fail = false;
+  const retry = { ...input, resumeToken: failed.resumeToken };
   unavailable = true;
-  assert.equal((await create(input)).isError, true);
+  assert.equal((await create(retry)).isError, true);
   assert.equal(calls, 2);
   unavailable = false;
   revokeDuringPlanning = true;
-  assert.equal((await create(input)).isError, true);
+  assert.equal((await create(retry)).isError, true);
+  const db = new DatabaseSync(path.join(config.dataDir, 'local-mcp.sqlite'));
+  try {
+    const key = localOperationKey('design', localOwnerScope, service.collectionId, input.requestId);
+    const read = db.prepare('SELECT value FROM local_mcp WHERE key = ?');
+    let status;
+    for (let index = 0; index < 100; index++) {
+      status = JSON.parse(read.get(key).value).attempt.status;
+      if (status === 'failed') break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(status, 'failed');
+  } finally { db.close(); }
   await noDelivery();
   assert.equal(stats.get(first), 1);
   const finished = calls;
   unavailable = false;
   revokeDuringPlanning = false;
-  let result = await create(input);
-  if (result.isError) {
-    assert.match(result.content[0].text, /authorize|unavailable/i);
-    result = await create(input);
-  }
+  const revoked = JSON.parse((await create(input)).content[0].text);
+  assert.equal(revoked.status, 'failed');
+  assert.ok(revoked.resumeToken);
+  const result = await create({ ...input, resumeToken: revoked.resumeToken });
   assert.ok(!result.isError, JSON.stringify(result));
   const delivered = JSON.parse(result.content[0].text);
   assert.equal(delivered.status, 'ready');
@@ -2107,17 +2704,26 @@ test('automatic layout keeps a parallel repair subtree in its loop without chang
   assert.deepEqual(new Set(layout.edges.map(edge => edge.edgeId)), new Set(referenceEdges.map(edge => edge.edgeId)));
 });
 
-test('relayout is versioned and idempotent and preserves old signed downloads on failure and restart', async t => {
+test('relayout is versioned and idempotent and preserves old signed downloads on failure and restart', { timeout: 15000 }, async t => {
   let service, client;
-  t.after(async () => { await client?.close(); await service?.close(); });
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await client?.close(); await service?.close(); });
   const root = await ownedDirectory(t);
   const config = { listen: { port: 0 }, dataDir: path.join(root, 'data'), exportDir: path.join(root, 'output') };
   const credential = 'fixture-credential-for-explicit-relayout';
   const modelBinding = monthlyTimesheetModel();
-  let calls = 0, available = false;
-  modelBinding.planLayout = async ({ input }) => {
+  let calls = 0, available = false, stalled = false;
+  const deadline = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => stalled && ms === 240_000 ? deadline.signal : nativeTimeout(ms));
+  modelBinding.planLayout = async ({ input, signal }) => {
     const generation = ++calls;
     if (!available) throw new Error('fixture model unavailable');
+    if (stalled) {
+      setImmediate(() => deadline.abort(new DOMException('Controlled explicit layout deadline', 'TimeoutError')));
+      await release.promise;
+      assert.equal(signal.reason, deadline.signal.reason);
+    }
     await new Promise(resolve => setTimeout(resolve, 10));
     const text = JSON.stringify({ schemaVersion: input.schemaVersion, graphDigest: input.graphDigest,
       phases: [{ id: 'p', title: 'Verified layout ' + generation, direction: 'TB' }],
@@ -2176,6 +2782,18 @@ test('relayout is versioned and idempotent and preserves old signed downloads on
   const winning = JSON.parse(concurrent.find(result => !result.isError).content[0].text);
   assert.equal(winning.status, 'relayout-complete');
   assert.equal((await fetch(replacement.previewUrl, { headers: { cookie } })).status, 409);
+  stalled = true;
+  const overBudget = { ...args, requestId: 'model-stalled', expectedLayoutRevision: winning.layoutRevision };
+  const fallback = await tool('flowkit_relayout_workflow', overBudget);
+  assert.deepEqual([fallback.status, fallback.layoutRevision, fallback.reason],
+    ['relayout-failed', winning.layoutRevision, 'layout-deadline']);
+  const fallbackCalls = calls;
+  const replay = await tool('flowkit_relayout_workflow', overBudget);
+  assert.deepEqual([replay.status, replay.layoutRevision, replay.reason, replay.candidateHash],
+    [fallback.status, fallback.layoutRevision, fallback.reason, fallback.candidateHash]);
+  assert.equal(calls, fallbackCalls);
+  release.resolve();
+  stalled = false;
   available = false;
   const failed = await tool('flowkit_relayout_workflow', { ...args, requestId: 'model-failed',
     expectedLayoutRevision: winning.layoutRevision });
@@ -2792,7 +3410,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
     'const { monthlyTimesheetModel } = await import(fixtureUrl);',
     'const modelBinding = monthlyTimesheetModel();',
     'const stopAfterReservation = () => { console.log("reserved"); return new Promise(() => {}); };',
-    'if (effect === "read") modelBinding.execution.request = stopAfterReservation;',
+    'if (effect !== "write") modelBinding.execution.request = stopAfterReservation;',
     'else {',
     '  modelBinding.execution.tool = stopAfterReservation;',
     '  const createSession = modelBinding.execution.createSession;',
@@ -2835,6 +3453,13 @@ async function verifyLocalRecovery(t, interruptedEffect) {
     draftId: draft.id, turnId: 'interrupted', input: goal, expectedStateVersion: draft.stateVersion
   } } }).catch(() => {});
   assert.equal(await reserved.promise, true);
+  if (interruptedEffect === 'cancelled') {
+    const running = await tool('flowkit_get_workflow_draft', { draftId: draft.id });
+    const cancelled = await tool('flowkit_cancel_workflow_turn', { draftId: draft.id, turnId: 'interrupted',
+      expectedStateVersion: running.stateVersion });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.physicalOutstanding.length, 1);
+  }
   worker.kill();
   await closed;
   await interrupted;
@@ -2858,7 +3483,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
   }
   await tool('flowkit_recover_workflow', { ...input, expectedStateVersion: before.stateVersion - 1 }, false);
   const settled = await tool('flowkit_recover_workflow', input);
-  assert.equal(settled.status, 'failed');
+  assert.equal(settled.status, interruptedEffect === 'cancelled' ? 'cancelled' : 'failed');
   assert.equal(settled.recovery, undefined);
   assert.equal((await tool('flowkit_recover_workflow', input)).stateVersion, settled.stateVersion);
   const result = await tool('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: 'after-recovery',
@@ -2867,7 +3492,7 @@ async function verifyLocalRecovery(t, interruptedEffect) {
   assert.equal(result.status, 'candidate-ready');
 }
 
-for (const interruptedEffect of ['read', 'write']) {
+for (const interruptedEffect of ['read', 'write', 'cancelled']) {
   test('local MCP recovers a stopped process only with verifiable effects: ' + interruptedEffect, { timeout: 30000 },
     t => verifyLocalRecovery(t, interruptedEffect));
 }

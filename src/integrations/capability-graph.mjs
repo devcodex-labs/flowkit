@@ -1,5 +1,5 @@
 // Keep references on the reviewed documentation snapshot rather than the moving main branch.
-const documentationCommit = '9960c03ea44405c44de7f3d22b4d1aae304a6546';
+const documentationCommit = 'f385b2e26119b33ea3f987ad1f38362f51aecc18';
 
 function document(id, page) {
   return {
@@ -16,14 +16,14 @@ function document(id, page) {
  * workflow runtime is created by FlowKit.
  */
 export const flowkitProvider = Object.freeze({
-  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.12',
+  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.13',
   description: 'Compile declarative JavaScript/TypeScript workflows and run them with an explicit host Runtime.',
   capabilities: [
     {
       id: 'define-workflow', name: 'Author or define a workflow',
       description: 'Turn natural-language requirements into a reviewable Workflow Skill candidate, or declare a static FlowKit DSL workflow.',
       whenToUse: 'The user describes a new workflow or revises a candidate before review and approval.',
-      usage: { instructions: 'Use literal JS/TS DSL. Author Hosts use /host.createWorkflowAuthorHost with guarded execution, exact review and user approval. Author targets Standard and Interactive P0-A, P0-B, P1 or P2. Declare the external effect of every Interactive Action explicitly when authoring. A read-only Action may write workflow state. Graph discovers and documents capabilities.' },
+      usage: { instructions: 'Use literal JS/TS DSL or /host.createWorkflowAuthorHost with guarded execution, exact review and user approval. Author supports Standard and Interactive P0-A, P0-B, P1 and P2. Declare every Interactive Action external effect. A read-only Action may write workflow state. Continue an accepted turn using its original draft identity. Use the current Host tools to read its state or explicitly cancel it. Semantic Graph matching is optional and applies a deadline only when the Host supplies one.' },
       documents: [
         document('flowkit-doc-dsl', 'dsl/index'),
         document('flowkit-doc-authoring', 'guide/workflow-authoring'),

@@ -82,9 +82,12 @@ function replacePlan(f, change, controlScope) {
 }
 
 test('I4 S05/S25/S88/S90/S91/S92: mode changes invalidate approval, new turns get fresh deadlines and independent review needs observed distinct identities', async t => {
-  const f = await setup(t); const ready = await advance(f, await f.start()); const approved = await approve(f, ready);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const f = await setup(t, { budgetPolicy: { durationMs: 300_000 } });
+  const ready = await advance(f, await f.start()); const approved = await approve(f, ready);
   const first = f.host.createMcpOptions().store.authorTransaction(state => state.turns(ready.id)[0]);
-  await new Promise(resolve => setTimeout(resolve, 5));
+  now += 1;
   const changed = await advance(f, approved, { choices: { executionMode: 'interactive-p0-a' } });
   assert.equal(changed.approvalReceipt, null); assert.equal(changed.reviewReceipt, null); assert.notEqual(changed.status, 'approved');
   const records = f.host.createMcpOptions().store.authorTransaction(state => state.turns(ready.id));

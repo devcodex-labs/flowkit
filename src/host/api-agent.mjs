@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalBytes } from '../interactive/canonical.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
-import { during } from '../runtime/tasks.mjs';
+import { activityDeadline, during, taskDeadlineSignal } from '../runtime/tasks.mjs';
 
 function fail(code, message, sideEffectStatus) {
   throw Object.assign(new Error(message), { code, sideEffectStatus });
@@ -52,13 +52,15 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
     typeof requiresTools !== 'function' || typeof supportsTools !== 'boolean') throw new TypeError('API adapter needs an explicit Host scope, model and request port');
   const defaults = { maxRequests: 4, maxToolCalls: 8, maxInputBytes: 262144, maxOutputBytes: 262144,
     maxToolResultBytes: 65536, maxArgumentBytes: 65536, maxOutputTokens: 1024,
-    maxLedgerEntries: 128, timeoutMs: 30000 };
+    maxLedgerEntries: 128 };
   if (!limits || typeof limits !== 'object' || Array.isArray(limits) ||
-      Reflect.ownKeys(limits).some(key => key !== 'maxTotalTokens' && !Object.hasOwn(defaults, key))) {
+      Reflect.ownKeys(limits).some(key => !['maxTotalTokens', 'timeoutMs'].includes(key) && !Object.hasOwn(defaults, key))) {
     throw new TypeError('Unknown API budget field');
   }
-  const budget = { ...defaults, ...limits };
+  const { timeoutMs, ...configured } = limits;
+  const budget = { ...defaults, ...configured };
   if (!Object.values(budget).every(value => Number.isSafeInteger(value) && value > 0) ||
+    timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) ||
     !Array.isArray(retryDelaysMs) || retryDelaysMs.some(value => !Number.isSafeInteger(value) || value < 0 || value > 2147483647)) {
     throw new TypeError('API limits and retry delays must be finite positive budgets');
   }
@@ -76,9 +78,13 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
   return Object.freeze({
     async runAgentTask(prepared, context = {}) {
       const started = Date.now();
-      const deadline = Math.min(started + budget.timeoutMs, context.deadlineMs ?? Infinity, prepared.task.execution.deadlineMs ?? Infinity);
-      const timer = AbortSignal.timeout(Math.max(1, Math.min(2147483647, deadline - started)));
-      const signal = context.signal ? AbortSignal.any([timer, context.signal]) : timer;
+      const taskDeadline = prepared.task.execution.deadlineMs;
+      const enclosingDeadline = taskDeadline === undefined ? context.deadlineMs :
+        Math.min(context.deadlineMs ?? taskDeadline, taskDeadline);
+      const deadline = activityDeadline(enclosingDeadline, timeoutMs);
+      const timer = deadline === undefined ? undefined : taskDeadlineSignal(deadline);
+      const signal = timer && context.signal ? AbortSignal.any([context.signal, timer]) :
+        timer ?? taskDeadlineSignal(undefined, context.signal);
       const usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, toolCalls: 0 };
       const observations = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
       let usageResponses = 0;
@@ -90,7 +96,7 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
       function check() {
         signal.throwIfAborted();
         context.budget?.check();
-        if (Date.now() >= deadline) fail('deadline-exceeded', 'API task deadline exceeded', sideEffects);
+        if (deadline !== undefined && Date.now() >= deadline) fail('deadline-exceeded', 'API task deadline exceeded', sideEffects);
       }
       const remainingTokens = () => (budget.maxTotalTokens ?? Infinity) - usage.inputTokens - usage.outputTokens;
       function canContinue() {
@@ -249,7 +255,7 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
         const effect = effectWithFailure(sideEffects, error?.sideEffectStatus);
         // The combined signal preserves the first cancellation source. A later
         // parent abort must not relabel an already expired API task.
-        const adapterExpired = timer.aborted && signal.reason === timer.reason;
+        const adapterExpired = timer?.aborted && signal.reason === timer.reason;
         if (!adapterExpired && context.signal?.aborted && signal.aborted && signal.reason === context.signal.reason) {
           return { status: 'cancelled', reason: 'Host cancelled the API task',
             sideEffectStatus: effect, usage: finalUsage(), events };

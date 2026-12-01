@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import { createWorkflowAuthorHost } from '../dist/host.mjs';
 import { checkProfessionalSkill, matchProfessionalCandidates, mergeProfessionalSearchResults, professionalSelection, resolveTrustedProfessionalPin } from '../src/author/professional-skills.mjs';
 import { collectDesignSections, mergeDesignSections, packDesignScope, planDesignCanvas, projectDesignLayoutGraph } from './workflow-viewer/project-design.mjs';
 import { createFlowkitHttpHandler } from '../src/mcp.mjs';
-import { during } from '../src/runtime/tasks.mjs';
+import { during, taskDeadlineSignal } from '../src/runtime/tasks.mjs';
 import { planNewCollection, verifiedCollectionPlan } from '../src/author/collections.mjs';
 import { planCollectionGeneration } from '../src/author/generation.mjs';
 import { stageCollectionForDiscovery } from '../src/author/collection-layout.mjs';
@@ -19,7 +19,7 @@ import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
 import { canExportPortable, commitDelivery, deliveryMatches, deliveryNames, escapeHtml, exportTrust, newExportKey, publicDelivery,
   readPortableExport } from './local-mcp-artifacts.mjs';
-import { localModel } from './local-mcp-model.mjs';
+import { localModel, localModelResponseBytes } from './local-mcp-model.mjs';
 import { createLocalCodexSkills } from './local-codex-skills.mjs';
 import { createLocalCapabilityGraph } from './local-capability-graph.mjs';
 import { defaultLayout, viewerHash, workflowPage, workflowRunArtifacts, workflowRunPage, workflowRunProgress, workflowTracePage } from './workflow-viewer.mjs';
@@ -315,7 +315,6 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
   const layoutAbort = new AbortController();
   const layoutRequests = new Map();
   const designRequests = new Map();
-  const designFailures = new Map();
   const legacyDesignNames = ['design.html', 'design.mmd'];
   const designNames = result => result.format === 2 ? ['design.html'] : legacyDesignNames;
   const designOwner = (context, targetCollectionId) => authorIdentity([context.principalId, context.workspaceId, targetCollectionId]);
@@ -521,7 +520,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     }
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
       model: process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'], apiKey: process.env.OPENAI_API_KEY, workspace: modelWorkspace });
-    if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs);
+    if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs, config.authorTaskTimeoutMs);
     const modelLayoutCalls = new Set();
     const runLocalModel = (operation, signal) => runModelInSlot(operation, signal, modelLayoutCalls, capacity.maxPhysicalExecutions);
     const planLayout = input => runLocalModel(() => model.planLayout(input), input.signal);
@@ -674,6 +673,71 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
     const designTurnTimeout = { code: 'FKA_DESIGN_TURN_TIMEOUT', message: 'Design turn timed out' };
     const designModelTimeout = { code: 'FKA_DESIGN_MODEL_TIMEOUT', message: 'Design model request timed out' };
     const designInterrupted = { code: 'FKA_DESIGN_INTERRUPTED', message: 'The local Host stopped the Design turn' };
+    const designCancelled = { code: 'FKA_DESIGN_CANCELLED', message: 'The operator cancelled the Design attempt' };
+
+    async function recoverDesignDelivery(key, record, signal) {
+      const { attempt, prepared } = record;
+      if (!attempt?.commitAdmitted || !prepared || designRequests.has(key)) return;
+      const { value, summary } = prepared;
+      const matches = await deliveryMatches(value.directory, value.hashes, designNames(value));
+      const conflictingDelivery = !matches && await lstat(value.directory).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      signal?.throwIfAborted();
+      const current = get(key);
+      if (designRequests.has(key) || current.attempt?.id !== attempt.id) return;
+      if (conflictingDelivery) throw materialError('FKA_CONFLICT', 'Reconcile the existing Design delivery before continuing');
+      if (matches) {
+        const { attempt: _active, prepared: _prepared, ...identity } = current;
+        put(key, { ...identity, summary, result: value });
+      }
+    }
+
+    function settleStoppedDesign(key, record, cancel = false) {
+      const { attempt } = record;
+      if (!attempt || designRequests.has(key)) return record;
+      let outcome;
+      if (attempt.status === 'running') {
+        const expired = attempt.deadlineMs !== undefined && attempt.deadlineMs <= Date.now();
+        outcome = attempt.observed ?? (expired ? { status: 'timed-out', error: designTurnTimeout } :
+          { status: 'interrupted', error: designInterrupted });
+      }
+      if (cancel && (outcome?.status ?? attempt.status) === 'interrupted') {
+        outcome = { status: 'cancelled', error: designCancelled };
+      }
+      if (!outcome) return record;
+      const settled = { ...record, attempt: { ...attempt, ...outcome } };
+      put(key, settled);
+      return settled;
+    }
+
+    async function cancelDesign({ collectionId: targetCollectionId, requestId, attemptId }, requestContext, signal) {
+      signal?.throwIfAborted();
+      assertGranted(targetCollectionId, requestContext);
+      const key = journalKey('design', requestContext, targetCollectionId, requestId);
+      let record = get(key);
+      if (!ownsDesign(record, requestContext, targetCollectionId) || record.attempt?.id !== attemptId) {
+        throw materialError('FKA_DESIGN_ATTEMPT_UNAVAILABLE', 'The exact Design attempt is unavailable');
+      }
+      if (record.attempt.commitAdmitted && !designRequests.has(key)) {
+        await recoverDesignDelivery(key, record, signal);
+        record = get(key);
+        if (record.result || record.attempt?.id !== attemptId) {
+          throw materialError('FKA_CONFLICT', 'The Design attempt is no longer cancellable');
+        }
+      }
+      const active = designRequests.get(key);
+      if (!active) record = settleStoppedDesign(key, record, true);
+      const { attempt } = record;
+      if (attempt.status !== 'cancelled' && attempt.observed?.status !== 'cancelled') {
+        if (!active || active.outcome || active.publishing) {
+          throw materialError('FKA_CONFLICT', 'The Design attempt is no longer cancellable');
+        }
+        active.cancel();
+      }
+      return { status: 'cancelled', requestId, attemptId, error: designCancelled,
+        ...(active ? { draining: true } : { resumeToken: attemptId }) };
+    }
 
     async function createDesign({ collectionId: targetCollectionId, requestId, title, materials, sources, resumeToken }, requestContext, signal) {
       assertGranted(targetCollectionId, requestContext);
@@ -691,65 +755,52 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           record.selection && authorIdentity(record.selection) !== authorIdentity(selection)) {
         throw new Error('Design request ID already belongs to different source material');
       }
-      // Rename is the irreversible boundary. A restart can find the published bytes
-      // before the final SQLite write, even after the attempt's admission deadline.
-      const prepared = record.attempt?.commitAdmitted && record.prepared;
-      if (!record.result && prepared && !designRequests.has(key)) {
-        const { value, summary } = prepared;
-        const matches = await deliveryMatches(value.directory, value.hashes, designNames(value));
-        const current = get(key);
-        if (matches && !designRequests.has(key) && current.attempt?.id === record.attempt.id) {
-          record = { collectionId: targetCollectionId, materialHash, title, selection, owner, identity, summary, result: value };
-          put(key, record);
-        } else {
-          record = current;
-        }
+      // Reconcile the actual published bytes before considering an explicit resume.
+      if (record.attempt?.commitAdmitted && !designRequests.has(key)) {
+        await recoverDesignDelivery(key, record, signal);
+        record = get(key);
       }
       const result = record.result;
       if (!result) {
-        const running = { status: 'running', requestId };
         const active = designRequests.get(key);
-        if (active?.outcome) return { ...active.outcome, requestId, draining: true };
+        if (active?.outcome) return { ...active.outcome, requestId, attemptId: record.attempt.id, draining: true };
         // Keep physical ownership until the operation (including the Codex child) actually settles.
         if (!designRequests.has(key)) {
+          record = settleStoppedDesign(key, record);
           let { attempt } = record;
-          if (attempt?.status === 'running' && (attempt.observed || attempt.deadlineMs <= Date.now())) {
-            // An expired attempt may have been left behind by an abrupt process exit.
-            attempt = { ...attempt, ...(attempt.observed ?? { status: 'timed-out', error: designTurnTimeout }) };
-            put(key, { ...record, attempt });
-          }
-          if (attempt && attempt.status !== 'running') {
-            if (resumeToken !== attempt.id) return { status: attempt.status, requestId, error: attempt.error, resumeToken: attempt.id };
-            attempt = undefined;
+          if (attempt) {
+            if (resumeToken !== attempt.id) return { status: attempt.status, requestId, attemptId: attempt.id,
+              error: attempt.error, resumeToken: attempt.id };
           } else if (resumeToken !== undefined) {
-            if (attempt) return running;
             throw materialError('FKA_DESIGN_RESUME_UNAVAILABLE', 'No Design attempt is available to resume');
-          }
-          const failure = designFailures.get(key);
-          if (failure) {
-            designFailures.delete(key);
-            throw failure;
           }
           if (designRequests.size >= capacity.maxPhysicalExecutions) throw new Error('Design Author capacity is busy');
           signal?.throwIfAborted();
           layoutAbort.signal.throwIfAborted();
-          const durationMs = config.designTurnDurationMs ?? 240_000;
-          attempt ??= { id: randomUUID(), status: 'running', deadlineMs: Date.now() + durationMs };
+          const durationMs = config.designTurnDurationMs;
+          attempt = { id: randomUUID(), status: 'running',
+            ...(durationMs === undefined ? {} : { deadlineMs: Date.now() + durationMs }) };
           put(key, { ...record, attempt });
-          const remaining = attempt.deadlineMs - Date.now();
-          const expiresAt = performance.now() + remaining;
-          const deadline = remaining > 0 ? AbortSignal.timeout(remaining) :
-            AbortSignal.abort(new DOMException(designTurnTimeout.message, 'TimeoutError'));
-          const workSignal = AbortSignal.any([deadline, layoutAbort.signal]);
-          const job = { outcome: undefined, publishing: false, pending: undefined };
+          const expiresAt = attempt.deadlineMs === undefined ? undefined : performance.now() + attempt.deadlineMs - Date.now();
+          const deadline = attempt.deadlineMs === undefined ? undefined : taskDeadlineSignal(attempt.deadlineMs);
+          const cancellation = new AbortController();
+          const signals = [layoutAbort.signal, cancellation.signal];
+          if (deadline) signals.push(deadline);
+          const workSignal = AbortSignal.any(signals);
+          const job = { outcome: undefined, publishing: false, pending: undefined, cancel() {
+            observe('cancelled', designCancelled);
+            cancellation.abort(materialError(designCancelled.code, designCancelled.message));
+          } };
           function observe(status, error) {
             if (job.publishing || job.outcome) return;
-            job.outcome = { status, error };
-            attempt = { ...attempt, observed: job.outcome };
-            put(key, { ...get(key), attempt });
+            const outcome = { status, error };
+            const observed = { ...attempt, observed: outcome };
+            put(key, { ...get(key), attempt: observed });
+            attempt = observed;
+            job.outcome = outcome;
           }
           const observeHostAbort = () => {
-            if (deadline.aborted && workSignal.reason === deadline.reason) observe('timed-out', designTurnTimeout);
+            if (deadline?.aborted && workSignal.reason === deadline.reason) observe('timed-out', designTurnTimeout);
             else if (layoutAbort.signal.aborted) observe('interrupted', designInterrupted);
           };
           workSignal.addEventListener('abort', observeHostAbort, { once: true });
@@ -761,7 +812,12 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               const original = new Map(materials.map(material => [material.id, artifactDigest(material.content)]));
               const sections = await collectDesignSections({ title, materials, signal: workSignal,
                 modelIdentity: identity, plan: input => model.planDesign({
-                  ...input, onTimeout: () => observe('timed-out', designModelTimeout)
+                  ...input, onTimeout: () => {
+                    observe('timed-out', designModelTimeout);
+                    if (job.outcome?.error === designModelTimeout) {
+                      cancellation.abort(materialError(designModelTimeout.code, designModelTimeout.message));
+                    }
+                  }
                 }),
                 load: section => get(key + ':' + section),
                 save: (section, receipt) => put(key + ':' + section, receipt),
@@ -781,11 +837,13 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
               function arrange(graph) {
                 if (!model.planLayout || workSignal.aborted) return;
                 if (!layoutSignal) {
-                  const layoutMs = Math.max(0, Math.min(60_000, Math.floor((expiresAt - performance.now()) / 2)));
+                  const layoutMs = expiresAt === undefined ? 60_000 :
+                    Math.max(0, Math.min(60_000, Math.floor((expiresAt - performance.now()) / 2)));
                   if (!layoutMs) return;
                   layoutSignal = AbortSignal.any([workSignal, AbortSignal.timeout(layoutMs)]);
                 }
-                return arrangeDesign(graph, layoutSignal);
+                const key = 'design-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
+                return waitForLayout(key, graph, layoutSignal);
               }
               let project, viewLayout, layoutSource = 'fallback';
               if (canvas) {
@@ -836,7 +894,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             workSignal.throwIfAborted();
             await commitDelivery(exportDir, value.directory, files, value.hashes, designNames(value), () => {
               workSignal.throwIfAborted();
-              if (Date.now() >= attempt.deadlineMs) {
+              if (attempt.deadlineMs !== undefined && Date.now() >= attempt.deadlineMs) {
                 observe('timed-out', designTurnTimeout);
                 throw new Error(designTurnTimeout.message);
               }
@@ -858,18 +916,16 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             let outcome = job.outcome;
             if (!outcome && error?.code === 'FKA_DESIGN_MODEL_TIMEOUT') {
               outcome = { status: 'timed-out', error: designModelTimeout };
-            } else if (!outcome && deadline.aborted && workSignal.reason === deadline.reason) {
+            } else if (!outcome && deadline?.aborted && workSignal.reason === deadline.reason) {
               outcome = { status: 'timed-out', error: designTurnTimeout };
             } else if (!outcome && layoutAbort.signal.aborted && workSignal.reason === layoutAbort.signal.reason) {
               outcome = { status: 'interrupted', error: designInterrupted };
             }
-            if (outcome) {
-              put(key, { ...current, attempt: { ...attempt, ...outcome } });
-            } else {
-              put(key, current);
-              if (designFailures.size >= capacity.maxDrafts) designFailures.delete(designFailures.keys().next().value);
-              designFailures.set(key, error);
-            }
+            outcome ??= { status: 'failed', error: {
+              code: typeof error?.code === 'string' ? error.code.slice(0, 64) : 'FKA_DESIGN_FAILED',
+              message: String(error?.message ?? 'Design failed').slice(0, 512)
+            } };
+            put(key, { ...current, attempt: { ...attempt, ...outcome } });
             throw error;
           }).finally(() => {
             workSignal.removeEventListener('abort', observeHostAbort);
@@ -879,7 +935,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           job.pending = pending;
           designRequests.set(key, job);
         }
-        return running;
+        return { status: 'running', requestId, attemptId: get(key).attempt.id };
       }
       signal?.throwIfAborted();
       if (selection.some(source => source.kind === 'material')) {
@@ -891,34 +947,25 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const { hashes: _hashes, ...rest } = result;
       return { status: 'ready', ...rest, designRef: ref, files };
     }
-    async function arrangeDesign(graph, signal) {
-      if (signal.aborted) return;
-      let expire;
-      const expired = new Promise(resolve => {
-        expire = () => resolve(undefined);
-        signal.addEventListener('abort', expire, { once: true });
-      });
+    async function waitForLayout(key, graph, signal) {
       try {
-        const key = 'design-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
-        return await Promise.race([layoutRequest(key, graph, signal), expired]);
-      } finally {
-        signal.removeEventListener('abort', expire);
+        return await during(signal, () => layoutRequest(key, graph, signal));
+      } catch {
+        return { reason: signal.reason?.name === 'TimeoutError' ? 'layout-deadline' : 'layout-unavailable' };
       }
     }
-    function layoutRequest(key, graph, optionalDeadline) {
+    function layoutRequest(key, graph, signal) {
       const cached = get(key);
       if (cached) return cached;
       let pending = layoutRequests.get(key);
       if (!pending && !layoutAbort.signal.aborted && layoutRequests.size < capacity.maxPhysicalExecutions) {
-        const deadline = optionalDeadline ?? AbortSignal.timeout(240_000);
-        const signal = AbortSignal.any([layoutAbort.signal, deadline]);
         pending = Promise.resolve().then(async () => {
           const result = await generateLayout(graph, defaultLayout(graph), planLayout, signal);
           signal.throwIfAborted();
           if (!result.layout) return result;
           return insert(key, { ...result, graphDigest: graph.graphDigest, layoutContractHash,
             layoutHash: artifactDigest(JSON.stringify(result.layout)) });
-        }).catch(() => ({ reason: deadline.aborted ? 'layout-deadline' : 'layout-unavailable' }))
+        }).catch(() => ({ reason: signal.reason?.name === 'TimeoutError' ? 'layout-deadline' : 'layout-unavailable' }))
           .finally(() => layoutRequests.delete(key));
         layoutRequests.set(key, pending);
       }
@@ -928,7 +975,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const selectionKey = selectedLayoutKey(hash);
       if (get(selectionKey) || !authorized || !model.planLayout || layoutAbort.signal.aborted) return;
       const key = 'preview-layout:' + viewerHash + ':' + layoutContractHash + ':' + graph.graphDigest;
-      const cached = await layoutRequest(key, graph);
+      const cached = await waitForLayout(key, graph, AbortSignal.any([layoutAbort.signal, AbortSignal.timeout(60_000)]));
       if (layoutAbort.signal.aborted) return;
       insert(selectionKey, cached?.layout ? { source: 'model', key } :
         { source: 'fallback', reason: cached?.reason, receipts: cached?.receipts ?? [] });
@@ -1057,12 +1104,10 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         return { id: exact.logicalId, version: exact.resolvedVersion, digest: exact.digest, source: exact.source, approved: true,
           ...(requested.source.startsWith('codex-skill:') ? { reviewMaterial: { text, contentHash: artifactDigest(text) } } : {}) };
       },
-      // The existing local authorTurnDurationMs is an explicit all-Author-turn override.
-      // Without it, normal and material-based turns keep their independent defaults.
-      budgetPolicy: { durationMs: config.authorTurnDurationMs ?? 240000, maxRequests: 8,
+      budgetPolicy: { durationMs: config.authorTurnDurationMs, maxRequests: 8,
         // The internal compile port returns a candidate with Program, Mermaid and GraphSnapshot.
-        maxResponseBytes: 1024 * 1024 },
-      documentBudgetPolicy: { durationMs: config.authorTurnDurationMs ?? 900000, maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
+        maxResponseBytes: localModelResponseBytes },
+      documentBudgetPolicy: { maxRequests: 168, maxBytes: 48 * 1024 * 1024 },
       execution: model.execution,
       resolveImportSource({ sourceRef }) {
         const source = trustedImport(sourceRef);
@@ -1240,7 +1285,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const graph = checkCandidate(draft.candidate);
       const key = 'relayout-result:' + viewerHash + ':' + layoutContractHash + ':' +
         artifactDigest(operationKey.startsWith('relayout-v2:') ? operationKey : requestId);
-      const planned = await layoutRequest(key, graph);
+      const planned = await waitForLayout(key, graph, AbortSignal.any([layoutAbort.signal, AbortSignal.timeout(240_000)]));
       draft = await readDraft(draftId, candidateHash, signal, requestContext, targetCollectionId);
       if (!draft.savedReceipt && !trustedDraft(draft)) throw new Error(untrustedReason);
       if (layoutAbort.signal.aborted) throw new Error('布局服务已停止。');
@@ -1513,6 +1558,8 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       const attempt = recoveryAttempt(draft);
       return { id: draft.id, draftId: draft.id, stateVersion: draft.stateVersion, status: draft.status,
         collectionId: draft.collectionId, previousHash: draft.previousHash, questions: draft.questions,
+        ...(draft.physicalOutstanding.length ? { physicalOutstanding: draft.physicalOutstanding } : {}),
+        ...(draft.pendingTurnIds?.length ? { pendingTurnIds: draft.pendingTurnIds } : {}),
         diagnostics: draft.diagnostics?.map(({ code, message }) => ({ code, message })),
         review: publicReview({ receipt: draft.reviewReceipt, rejection: draft.reviewRejection }),
         ...(draft.documentProgress ? { documentProgress: draft.documentProgress } : {}),
@@ -1577,7 +1624,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
             runLocalModel(() => model.execution.request(body, { signal: selected }), selected) });
           return { ...discovery, hostBindings };
         } } : {}),
-        ...(model.planDesign ? { design: createDesign } : {}),
+        ...(model.planDesign ? { design: createDesign, cancelDesign } : {}),
         ...(model.planLayout ? { relayout: relayoutCandidate } : {}) } } : null);
 
     async function web(req, res) {
