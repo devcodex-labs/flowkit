@@ -90,6 +90,7 @@ export type HostExecutionContract = { id: string; version: string; implementatio
   { kind: 'verification'; effect?: never; reads?: never; writes?: never; resultRoutes?: never; noEffectFailureRoute?: never });
 
 export interface AuthorHostOptions {
+  /** Optional trusted catalog for matching and pinning existing Action and Verification implementations. */
   hostExecutionContracts?: readonly HostExecutionContract[];
   namespace: string; storageFile: string; collectionIds: string[];
   hostProfile: { id: string; digest: string; [key: string]: unknown };

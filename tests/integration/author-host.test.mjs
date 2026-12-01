@@ -64,6 +64,103 @@ test('Author graph preselection, Plan and binding share authorized match facts',
   assert.equal(reads, 1);
 });
 
+test('Author repairs coverage and compiles logical callbacks without a target execution catalog', async t => {
+  const goal = 'Read the ticket, verify it is ready, draft a recommendation and save it to the ticket. An unready ticket or a reconciled save failure stops the workflow.';
+  const output = { type: 'object', properties: { recommendation: { type: 'string' } }, required: ['recommendation'], additionalProperties: false };
+  const plan = {
+    entryNodeId: 'read-ticket', edges: [],
+    nodes: [
+      { id: 'read-ticket', kind: 'action', name: 'Read ticket', options: {
+        action: 'lookup-ticket', effect: 'read-only', writes: ['ticket'], next: 'verify-ticket'
+      } },
+      { id: 'verify-ticket', kind: 'verification', name: 'Verify ticket', options: {
+        verifier: 'ticket-ready', onSuccess: 'recommend', onFailure: 'stopped'
+      } },
+      { id: 'recommend', kind: 'agent', name: 'Draft recommendation', options: {
+        description: 'Draft a recommendation based on the ticket.', inputs: ['ticket'], output, next: 'save-ticket'
+      } },
+      { id: 'save-ticket', kind: 'action', name: 'Save recommendation', options: {
+        action: 'record-recommendation', effect: 'write', reads: ['recommendation'], next: 'done', onError: 'stopped'
+      } },
+      { id: 'done', kind: 'terminal', name: 'Done', options: { status: 'succeeded' } },
+      { id: 'stopped', kind: 'terminal', name: 'Stopped', options: { status: 'failed' } }
+    ],
+    coverage: [{ intentId: 'goal', status: 'covered', coveredBy: ['read-ticket', 'verify-ticket', 'recommend', 'save-ticket', 'stopped'] }]
+  };
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true });
+  const request = f.options.execution.request;
+  f.options.execution.request = async input => {
+    if (input.stage === 'intent') {
+      assert.equal(input.request.input, goal);
+      assert.equal(input.request.context, undefined);
+      const intent = await request(input);
+      intent.effective.intents[0].goal = goal;
+      return intent;
+    }
+    const task = input.prepared.task;
+    if (task.node.id === 'semantic-review') return request(input);
+    f.calls.push(input);
+    assert.equal(Object.hasOwn(task.input.catalogSnapshot, 'hostExecutionContracts'), false);
+    const proposal = task.node.id === 'proposal' ? {
+      entryNodeId: 'stopped', nodes: [plan.nodes.at(-1)], edges: [], coverage: []
+    } : plan;
+    return { status: 'succeeded', result: { rawText: JSON.stringify(proposal) }, events: [] };
+  };
+  const draft = await f.start({ goal, choices: { executionMode: 'interactive-p2' } });
+  const ready = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'design', input: goal }, context);
+  assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+  const tasks = f.calls.flatMap(call => call.prepared?.task ? [call.prepared.task] : []);
+  assert.deepEqual(tasks.map(task => task.node.id), ['proposal', 'plan-repair', 'semantic-review']);
+  const [proposal, repair, review] = tasks;
+  assert.match(proposal.task.description, /Absence of a target execution Host, registration, implementation digest or credential is not a business blocker/);
+  assert.match(proposal.input.catalogSnapshot.generalDocumentation.text, /没有目标业务执行 Host 时，仍可依据明确需求设计/);
+  assert.match(repair.task.description, /Fix missing mappings for decided behavior using logical callbacks even without target execution bindings/);
+  assert.deepEqual(repair.input.planDiagnostics.map(item => item.code), ['FKA_PLAN_COVERAGE_REQUIRED']);
+  assert.match(review.task.description, /Logical callbacks do not prove implementation, authorization or execution/);
+  const { candidate } = ready;
+  assert.equal(candidate.manifest.implementedStage, 'P2');
+  assert.equal(Object.hasOwn(candidate.manifest, 'nodeExecutionContracts'), false);
+  assert.deepEqual(candidate.manifest.professionalSkills, []);
+  assert.equal(ready.reviewReceipt.qualified, true);
+  assert.equal(ready.reviewReceipt.candidateHash, candidate.hash);
+  assert.equal(ready.approvalReceipt, null);
+  assert.deepEqual(ready.plan.coverage, plan.coverage);
+  assert.deepEqual(ready.plan.edges.map(({ from, to }) => [from, to]).sort(), [
+    ['read-ticket', 'verify-ticket'], ['recommend', 'save-ticket'], ['save-ticket', 'done'],
+    ['save-ticket', 'stopped'], ['verify-ticket', 'recommend'], ['verify-ticket', 'stopped']
+  ]);
+  const evidence = review.input.candidateDiff.compilerEvidence;
+  assert.equal(Object.hasOwn(evidence, 'hostExecutionContracts'), false);
+  assert.deepEqual(evidence.actionEffects.map(({ action, effectiveEffect, stateWrites }) => [action, effectiveEffect, stateWrites]), [
+    ['lookup-ticket', 'read-only', ['ticket']], ['record-recommendation', 'write', []]
+  ]);
+  const nodes = candidate.manifest.workflowDefinition.nodes;
+  assert.equal(nodes.find(node => node.id === 'verify-ticket').verifier, 'ticket-ready');
+  assert.deepEqual(nodes.find(node => node.id === 'save-ticket').reads, ['recommendation']);
+});
+
+test('Author clarification preserves an undecided external effect and blocks an incomplete Plan', async t => {
+  const goal = 'Prepare a ticket recommendation. Whether to write it to the external ticket is undecided.';
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true, proposal: {
+    entryNodeId: 'waiting', edges: [], coverage: [],
+    nodes: [{ id: 'waiting', kind: 'terminal', name: 'Waiting', options: { status: 'failed' } }],
+    unresolvedIssues: [{ id: 'delivery-effect', kind: 'business-decision', blocking: true,
+      description: 'Should the recommendation be returned for review or written to the external ticket?',
+      recommended: 'preview', options: [
+        { value: 'preview', label: 'Return a preview', reason: 'Avoid external writes' },
+        { value: 'record', label: 'Write to the ticket', reason: 'The recommendation becomes part of the ticket' }
+      ] }]
+  } });
+  const draft = await f.start({ goal, choices: { executionMode: 'interactive-p2' } });
+  const waiting = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'effect', input: goal }, context);
+  assert.equal(waiting.status, 'needs-clarification');
+  assert.equal(waiting.candidate, null);
+  assert.deepEqual(waiting.plan.coverage, []);
+  assert.deepEqual(waiting.plan.unresolvedIssues.map(({ kind }) => kind), ['business-decision', 'coverage-gap']);
+  assert.deepEqual(waiting.questions.map(({ id, recommended }) => [id, recommended]), [['delivery-effect', 'preview']]);
+  assert.deepEqual(f.calls.flatMap(call => call.prepared?.task ? [call.prepared.task.node.id] : []), ['proposal']);
+});
+
 test('Author pins trusted callbacks, exports exact node notes and closes omitted nested output objects', async t => {
   const implementationDigest = artifactDigest('isolated inspect implementation');
   const hostExecutionContracts = [{ id:'inspect', version:'fixture-1', kind:'action', effect:'read-only',
@@ -85,6 +182,9 @@ test('Author pins trusted callbacks, exports exact node notes and closes omitted
   const intentRequest = f.calls.find(call => call.stage === 'intent').request;
   assert.equal(intentRequest.input, 'Inspect and return the typed report');
   assert.deepEqual(intentRequest.context, { suppliedContext: null, hostExecutionContracts: executionContracts(hostExecutionContracts) });
+  const proposalTask = f.calls.find(call => call.prepared?.task.node.id === 'proposal').prepared.task;
+  assert.match(proposalTask.task.description, /When trusted hostExecutionContracts are supplied, use their exact applicable bindings/);
+  assert.deepEqual(proposalTask.input.catalogSnapshot.hostExecutionContracts, executionContracts(hostExecutionContracts));
   assert.equal(candidate.manifest.workflowDefinition.contract.output.properties.report.items.additionalProperties,false);
   assert.equal(candidate.manifest.nodeExecutionContracts[0].id,'inspect');
   const review = f.calls.find(call=>call.prepared?.task.node.id==='semantic-review');
@@ -187,6 +287,11 @@ test('ledger-backed Author contracts check normal settlements and the separate o
   }
   const definition=await compile('failed');
   assert.equal(pinExecutionContracts(definition,catalog,[],mode)[0].digest,catalog[0].digest);
+  for (const difference of [{ id:'another-save' }, { reads:['different-input'] }, { writes:['outcome','extra-result'] }, { effect:'read-only' }]) {
+    const drifted=executionContracts([{...save,...difference},notify]);
+    assert.throws(()=>pinExecutionContracts(definition,drifted,[],mode),
+      { code:'FKA_EXECUTION_CONTRACT',message:/Node save does not match the trusted Host contract/ });
+  }
   const impossible=structuredClone(save);
   impossible.resultRoutes.cases[1].settlement='no-effect';
   assert.throws(()=>pinExecutionContracts(definition,executionContracts([impossible,notify]),[],mode),
@@ -199,17 +304,22 @@ test('long-document fallback retries malformed assumptions, completes omitted co
   const calls=[];
   const work=authorDocumentWork({context:{materials:[{id:'spec',title:'Contract',content:'Constraint text.\n'.repeat(1600)}]},
     request:{input:'Outline the workflow'},readStep:()=>null,saveStep(){},
-    async runModel(kind,_instruction,input) {
+    async runModel(kind,instruction,input) {
       calls.push(kind);
-      if (kind==='outline') return { value:{entryNodeId:'done',nodes:[{id:'done',kind:'terminal',name:'Done',purpose:'Finish'}],
-        assumptions:input.previousError?[{id:'fixture',statement:'Use an isolated fixture',requiresConfirmation:false}]:['Use an isolated fixture'],
-        coverage:[{intentId:'goal',status:'covered',coveredBy:['done']}]},execution:{} };
+      if (kind==='outline') {
+        assert.match(instruction, /Represent logical callback obligations and guards from decided business behavior/);
+        return { value:{entryNodeId:'done',nodes:[{id:'done',kind:'terminal',name:'Done',purpose:'Finish'}],
+          assumptions:input.previousError?[{id:'fixture',statement:'Use an isolated fixture',requiresConfirmation:false}]:['Use an isolated fixture'],
+          coverage:[{intentId:'goal',status:'covered',coveredBy:['done']}]},execution:{} };
+      }
       if (kind==='coverage') {
+        assert.match(instruction, /Credit explicit workflow logic and logical callback obligations/);
         assert.deepEqual(input.requirements.map(item=>item.id),['known','missing']);
         return {value:{coverage:[{intentId:'known',status:'covered',coveredBy:['done']},
           {intentId:'missing',status:'gap',coveredBy:[]}]},execution:{}};
       }
       assert.equal(kind,'fragment');
+      assert.match(instruction, /Without a trusted catalog, define logical callback IDs/);
       return {value:{nodes:[{id:'done',options:{status:'succeeded'}}]},execution:{}};
     }
   });
