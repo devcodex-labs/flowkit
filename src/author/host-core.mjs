@@ -11,6 +11,7 @@ import { bindProfessionalNeeds } from './workflow-professional-bindings.mjs';
 import { professionalSelection } from './professional-skills.mjs';
 import { runArtifact } from '../runtime/run.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
+import { authorDiagnostic } from '../shared/contracts.mjs';
 import { authorError, isIntentModelOutputError } from './host-budget.mjs';
 import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
@@ -582,9 +583,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           compiledPlan = await materializePlan(draft, proposal, { filename: path.join(workspace, 'candidate.workflow.js'), projectRoot: workspace });
           if (confirmedSource && compiledPlan.sourceHash !== confirmedSource) throw authorError('author-conflict', 'Confirmed Plan source changed');
           if (compiledPlan.diagnostics) {
-            ctx.state.planDiagnostics = compiledPlan.diagnostics.map(({ code, message, nodeId }) => ({
-              code, message, ...(typeof nodeId === 'string' ? { nodeId } : {})
-            }));
+            ctx.state.planDiagnostics = compiledPlan.diagnostics.map(authorDiagnostic);
             return;
           }
           if (trustedContracts.length) {

@@ -6,8 +6,8 @@ import { EXIT } from '../../src/compiler/graph-algorithms.mjs';
 const imports = "import {defineWorkflow,node,action,verification,parallel,condition,loop,human,terminal} from '@devcodex-labs/flowkit/dsl';";
 const end = (id='done') => `terminal('${id}',{name:'${id}',status:'succeeded'})`;
 const action = (id,next,extra='') => `action('${id}',{name:'${id}',action:'save',next:'${next}'${extra}})`;
-const analyze = nodes => analyzeSource(`${imports}\nexport default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[${nodes.join(',')}]});`,
-  {filename:'graph.workflow.js',skillCheck:false});
+const analyze = (nodes, interactiveStage) => analyzeSource(`${imports}\nexport default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[${nodes.join(',')}]});`,
+  {filename:'graph.workflow.js',skillCheck:false}, {interactiveStage});
 const issues = async nodes => (await analyze(nodes)).diagnostics.map(d=>d.code);
 const loop = ["loop('l',{name:'Loop',maxIterations:3,body:'v',onSuccess:'done',onMaxExceeded:'failed'})",
   "verification('v',{name:'Verify',verifier:'test',onSuccess:'l',onFailure:'repair'})", action('repair','v'), end(), end('failed')];
@@ -101,6 +101,45 @@ test('rejects human nonreturning and forbidden repair chains', async () => {
   const human="human('h',{name:'H',onApprove:'done',onReject:'repair'})";
   assert.ok((await issues([human,action('repair','done'),end()])).includes('FK_C060'));
   assert.ok((await issues([human,"condition('repair',{name:'Repair',branches:[{when:'true',next:'h'}]})",end()])).includes('FK_C061'));
+});
+
+test('locates the real forbidden edge for two Humans sharing a failed terminal in Standard and P2', async () => {
+  const approvals = [
+    "human('first',{name:'First',onApprove:'second',onReject:'check',onDecline:'blocked',maxRevisions:1})",
+    "verification('check',{name:'Check',verifier:'test',onSuccess:'first',onFailure:'blocked'})",
+    "human('second',{name:'Second',onApprove:'done',onReject:'fix',onDecline:'blocked',maxRevisions:0})"
+  ];
+  const suffix = [end(), "terminal('blocked',{name:'Blocked',status:'failed'})"];
+  const invalid = "condition('fix',{name:'Fix',branches:[{when:'ok',next:'second'},{when:'true',next:'blocked'}]})";
+  const valid = "action('fix',{name:'Fix',action:'save',effect:'read-only',next:'second',onError:'blocked'})";
+  const edge = {from:'fix',to:'blocked',role:'condition-branch',optionPath:'/branches/1/next'};
+  for (const stage of [undefined, 'P2']) {
+    const { diagnostics } = await analyze([...approvals, invalid, ...suffix], stage);
+    assert.deepEqual(diagnostics.map(({ code }) => code), ['FK_C061', 'FK_C060']);
+    for (const { repair } of diagnostics) {
+      assert.equal(repair.ownerHumanId, 'second');
+      assert.equal(repair.expectedReturn, 'second');
+      assert.equal(repair.expectedFailureExit, 'blocked');
+      assert.deepEqual(repair.edge, edge);
+      assert.deepEqual(repair.witness, [{from:'second',to:'fix',role:'human-reject',optionPath:'/onReject'}, edge]);
+    }
+    assert.equal(diagnostics[0].repair.rule, 'repair-failure-exit');
+    assert.equal(diagnostics[1].repair.rule, 'repair-return');
+    assert.deepEqual((await analyze([...approvals, valid, ...suffix].map(node =>
+      stage ? node : node.replace(",effect:'read-only'", '')), stage)).diagnostics, []);
+  }
+});
+
+test('bounds long repair witnesses and keeps the offending option at the end', async () => {
+  const nodes = ["human('review',{name:'Review',onApprove:'done',onReject:'fix-0'})",
+    ...Array.from({length:12}, (_, index) => action('fix-'+index,index===11?'done':'fix-'+(index+1))), end()];
+  const { diagnostics } = await analyze(nodes);
+  const detail = diagnostics.find(({code}) => code === 'FK_C061').repair;
+  assert.equal(detail.witnessTruncated, true);
+  assert.equal(detail.witness.length, 8);
+  assert.equal(detail.witness.at(-1).from, 'fix-11');
+  assert.deepEqual(detail.witness.at(-1), detail.edge);
+  assert.ok(detail.witness.slice(1).every((edge, index) => detail.witness[index].to === edge.from));
 });
 
 test('preserves legal human repair prefixes, alternate entries and the actual initial target', async () => {

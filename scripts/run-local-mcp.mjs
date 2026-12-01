@@ -17,6 +17,7 @@ import { validateSkillName } from '../src/author/skill-document.mjs';
 import { authorIdentity, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from '../src/author/host-target.mjs';
 import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-artifact.mjs';
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
+import { authorDiagnostic } from '../src/shared/contracts.mjs';
 import { canExportPortable, commitDelivery, deliveryMatches, deliveryNames, escapeHtml, exportTrust, newExportKey, publicDelivery,
   readPortableExport } from './local-mcp-artifacts.mjs';
 import { localModel, localModelResponseBytes } from './local-mcp-model.mjs';
@@ -1586,7 +1587,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         collectionId: draft.collectionId, previousHash: draft.previousHash, questions: draft.questions,
         ...(draft.physicalOutstanding.length ? { physicalOutstanding: draft.physicalOutstanding } : {}),
         ...(draft.pendingTurnIds?.length ? { pendingTurnIds: draft.pendingTurnIds } : {}),
-        diagnostics: draft.diagnostics?.map(({ code, message }) => ({ code, message })),
+        diagnostics: draft.diagnostics?.map(authorDiagnostic),
         review: publicReview({ receipt: draft.reviewReceipt, rejection: draft.reviewRejection }),
         ...(draft.documentProgress ? { documentProgress: draft.documentProgress } : {}),
         ...(attempt ? { recovery: { tool: 'flowkit_recover_workflow', turnId: attempt.turnId } } : {}),

@@ -3,6 +3,8 @@ import { declaredWrites } from './dataflow.mjs';
 import { EXIT, adjacency, reachableFrom, findBackEdges, dominators, forwardAnalysis } from './graph-algorithms.mjs';
 
 const edgeKey = edge => JSON.stringify([edge.from, edge.to, edge.role, edge.path]);
+const repairWitnessLimit = 8;
+const repairEdge = ({ from, to, role, path }) => ({ from, to, role, optionPath: path });
 
 /** Build reference, execution and folded graphs separately; they have different edge semantics. */
 export function analyzeGraph(literal, context) {
@@ -17,9 +19,10 @@ export function analyzeGraph(literal, context) {
   const parallelOwners = new Map();
   const subflowBranches = new Map();
   const loops = new Map(nodes.filter(node => node.type === 'loop').map(node => [node.id, node]));
-  const report = (code, id, path, message) => {
-    const pointer = `/nodes/${indices.get(id)}`;
-    diagnostics.push(diagnostic(context.source, code, message, literal.locations.get(pointer + path) ?? literal.locations.get(pointer), id));
+  const report = (code, id, path, message, repair) => {
+    const pointer = `/nodes/${indices.get(repair?.edge?.from ?? id)}`;
+    const location = literal.locations.get(pointer + (repair?.edge?.optionPath ?? path)) ?? literal.locations.get(pointer);
+    diagnostics.push(diagnostic(context.source, code, message, location, id, repair));
   };
   const add = (node, target, role, path) => {
     if (target === undefined) return;
@@ -45,16 +48,34 @@ export function analyzeGraph(literal, context) {
     }
   }
   if (diagnostics.length) return { graph: null, diagnostics };
-  for (const node of nodes) if (node.type==='human'&&node.onDecline) {
+  function humanRepair(node, rule, edge, incoming) {
+    const decline = byId.get(node.onDecline);
+    const detail = { ownerHumanId: node.id, rule, expectedReturn: node.id,
+      ...(decline?.type === 'terminal' && decline.status === 'failed' ? { expectedFailureExit: decline.id } : {}),
+      ...(edge ? { edge: repairEdge(edge) } : {}) };
+    if (edge && incoming) {
+      const witness = [detail.edge];
+      let previous = incoming.get(edge.from);
+      while (previous && witness.length < repairWitnessLimit) {
+        witness.push(repairEdge(previous));
+        previous = incoming.get(previous.from);
+      }
+      detail.witness = witness.reverse();
+      if (previous) detail.witnessTruncated = true;
+    }
+    return detail;
+  }
+  for (const edge of edges.filter(edge => edge.role === 'human-decline')) {
+    const node = byId.get(edge.from);
     const decline=byId.get(node.onDecline);
     if (decline.type!=='terminal' || decline.status!=='failed') {
-      report('FK_C060',node.id,'/onDecline','Decline must route to a failed terminal');
+      report('FK_C060',node.id,'/onDecline','Decline must route to a failed terminal',humanRepair(node,'decline-failed-terminal',edge));
     }
   }
   const reached = reachableFrom(ids[0], adjacency(ids, edges));
   for (const id of ids) if (!reached.has(id)) report('FK_C017', id, '/id', 'Node is unreachable from the first declaration');
-  function own(region, id, code) {
-    if (owners.has(id) && owners.get(id) !== region.id) report(code, region.id, '', `Node ${id} belongs to multiple regions`);
+  function own(region, id, code, repair) {
+    if (owners.has(id) && owners.get(id) !== region.id) report(code, region.id, '', `Node ${id} belongs to multiple regions`, repair);
     else owners.set(id, region.id);
     region.members.add(id);
   }
@@ -120,17 +141,21 @@ export function analyzeGraph(literal, context) {
     if (kind === 'loop') own(region, stop, 'FK_C042');
     const failureEdge = edges.find(edge => edge.from === (kind === 'loop' ? stop : node.id) &&
       edge.role === (kind === 'loop' ? 'verification-failure' : 'human-reject'));
+    const incoming = new Map();
+    const humanDetail = (rule, edge) => kind === 'human' ? humanRepair(node, rule, edge, incoming) : undefined;
     if (!failureEdge) {
       report(kind === 'loop' ? 'FK_C042' : 'FK_C060', node.id, kind === 'loop' ? '/body' : '/onReject',
-        'Repair must begin with a declared failure route outside a leaf parallel group');
+        'Repair must begin with a declared failure route outside a leaf parallel group', humanDetail('repair-entry'));
       return region;
     }
     const stack = [failureEdge];
     const repair = new Set();
+    let invalidEdge;
+    let failureExitEdge;
     while (stack.length) {
       const item = stack.pop();
       if (item.to === stop) { region.backEdges.add(edgeKey(item)); continue; }
-      if (isFailureExit(item)) { region.hasFailureExit = true; continue; }
+      if (isFailureExit(item)) { region.hasFailureExit = true; failureExitEdge ??= item; continue; }
       if (repair.has(item.to)) continue;
       const current = byId.get(item.to);
       if (kind === 'loop' && item.to === node.id) { report('FK_C047', item.from, '', 'Repair must return to the body, not the loop container'); continue; }
@@ -139,9 +164,17 @@ export function analyzeGraph(literal, context) {
       if (!allowed.includes(current.type) && !(context.subflows && kind==='loop' && current.type==='parallel')) {
         const code = kind === 'human' ? 'FK_C061' : current.type === 'parallel' ? 'FK_C043'
           : current.type === 'loop' ? 'FK_C045' : current.type === 'human' ? 'FK_C046' : 'FK_C042';
-        report(code, current.id, '', `Invalid ${kind} repair member: ${current.type}`); continue;
+        invalidEdge ??= item;
+        const failureExit = kind === 'human' && item.to === node.onDecline;
+        const message = failureExit ? 'Only Verification.onFailure or Action.onError can use the declared repair failure exit'
+          : `Invalid ${kind} repair member: ${current.type}`;
+        report(code, current.id, '', message, humanDetail(failureExit ? 'repair-failure-exit' : 'repair-member', item));
+        continue;
       }
-      repair.add(current.id); own(region, current.id, kind === 'loop' ? 'FK_C042' : 'FK_C060');
+      repair.add(current.id);
+      if (kind === 'human') incoming.set(current.id, item);
+      own(region, current.id, kind === 'loop' ? 'FK_C042' : 'FK_C060',
+        owners.has(current.id) && owners.get(current.id) !== node.id ? humanDetail('repair-region-owner', item) : undefined);
       for (const edge of repairEdges(current.id)) stack.push(edge);
     }
     // A repair must be able to return. Failure exits must share the Human's failed terminal.
@@ -157,8 +190,13 @@ export function analyzeGraph(literal, context) {
       }
     }
     if (!region.backEdges.size || !returning.has(start) || [...repair].some(id => !returning.has(id))) {
+      const blocked = kind === 'human' && [...repair].find(id => !returning.has(id));
+      const edge = invalidEdge ?? (blocked ? repairEdges(blocked).find(edge => !returning.has(edge.to) && !isFailureExit(edge)) : undefined)
+        ?? failureExitEdge ?? failureEdge;
       report(kind === 'loop' ? 'FK_C042' : 'FK_C060', node.id, kind === 'loop' ? '/body' : '/onReject',
-        'Repair paths must return to their owner or use the declared failure exit');
+        kind === 'human' && !region.backEdges.size ? 'Human repair needs a path back to its owner'
+          : 'Repair paths must return to their owner or use the declared failure exit',
+        humanDetail('repair-return', edge));
     }
     return region;
   }
@@ -185,7 +223,7 @@ export function analyzeGraph(literal, context) {
       }
       const review = byId.get(owner);
       if (region.kind === 'human' && review.onDecline && edge.to !== review.onReject) {
-        report('FK_C060',edge.from,edge.path,'A bounded repair can only be entered at onReject');
+        report('FK_C060',edge.from,edge.path,'A bounded repair can only be entered at onReject',humanRepair(review,'repair-entry',edge));
       }
     }
     if (loops.has(edge.to)) {
@@ -199,7 +237,8 @@ export function analyzeGraph(literal, context) {
     const review = byId.get(owner.id);
     if (owner.kind !== 'human' || review.onDecline && ids[0] !== review.onReject) {
       report(owner.kind==='parallel'?'FK_C024':owner.kind==='human'?'FK_C060':'FK_C042',
-        ids[0],'/id','Workflow entry cannot be an interior region member');
+        ids[0],'/id','Workflow entry cannot be an interior region member',
+        owner.kind==='human' ? humanRepair(review,'repair-workflow-entry') : undefined);
     }
   }
   // A repair return may be shared, but normal approval/success/exhaustion cannot use it to loop.

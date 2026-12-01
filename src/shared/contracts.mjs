@@ -1,6 +1,12 @@
 /** 已确认的公共契约基线；内部使用，不增加包导出。 */
 export const PUBLIC_FUNCTIONS = Object.freeze(['run', 'runArtifact', 'compile', 'compileSource', 'compileArtifact', 'check', 'evalWhen', 'isControlSignal']);
 export const OPTION_KEYS = Object.freeze(['projectRoot', 'outDir', 'skillsRoot', 'skillCheck', 'remoteSkillHosts', 'trace', 'mermaid', 'fetch', 'signal', 'runId', 'dump']);
+
+/** Project compiler diagnostics for Author and authorized MCP clients without local source locations. */
+export function authorDiagnostic({ code, message, nodeId, repair }) {
+  return { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}),
+    ...(repair && (code === 'FK_C060' || code === 'FK_C061') ? { repair } : {}) };
+}
 export const DSL_FIELDS = Object.freeze(Object.fromEntries(Object.entries({
   defineWorkflow: ['id', 'version', 'name', 'nodes', 'contract'],
   node: ['name', 'agent', 'skill', 'description', 'descriptionRefs', 'requiredSkills', 'output', 'inputs', 'retries', 'verify', 'overview', 'integrity', 'next'],
@@ -72,8 +78,8 @@ export const ERROR_CATALOG = Object.freeze({
   FK_C057: Object.freeze({ severity: 'error', reserved: false, message: "远程主机未放行" }),
   FK_C058: Object.freeze({ severity: 'error', reserved: false, message: "integrity 格式 / 使用位置非法" }),
   FK_C059: Object.freeze({ severity: 'warning', reserved: false, message: "warning：远程 Skill 无 integrity" }),
-  FK_C060: Object.freeze({ severity: 'error', reserved: false, message: "驳回链不回本 human" }),
-  FK_C061: Object.freeze({ severity: 'error', reserved: false, message: "驳回链含非 agent / action" }),
+  FK_C060: Object.freeze({ severity: 'error', reserved: false, message: "Human 修订区域或失败路由不合法" }),
+  FK_C061: Object.freeze({ severity: 'error', reserved: false, message: "Human 修订区域含非法节点或失败边" }),
   FK_C070: Object.freeze({ severity: 'error', reserved: false, message: "terminal status 非法" }),
   FK_C080: Object.freeze({ severity: 'error', reserved: false, message: "非法回边" }),
   FK_C090: Object.freeze({ severity: 'error', reserved: false, message: "Mermaid id 撞名" }),

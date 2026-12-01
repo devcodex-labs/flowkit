@@ -66,14 +66,39 @@ Host 只在声明 `budgetPolicy.durationMs` 或长材料的 `documentBudgetPolic
 | parallel | name、branches: [节点 ID]、join: {strategy: 'all_succeeded' 或 'any', next}；Interactive P1/P2 可用 branchMode: 'subflow' |
 | loop | name、maxIterations、body、onSuccess、onMaxExceeded；修复区域遵循实际编译器检查 |
 | verification | name、verifier、onSuccess、onFailure；返回布尔 |
-| human | name、onApprove、onReject、有限 maxRevisions；Interactive 可用独立 onDecline 区分拒绝终止和要求修订 |
+| human | name、onApprove、onReject；声明 onDecline 启用三结果审批，并要求 maxRevisions |
 | terminal | name、status: 'succeeded' 或 'failed' |
 
 ### 根输入和业务输出
 
 在 Plan 的顶层 `contract` 使用与 `defineWorkflow` 相同的 JSON 对象。按已授权请求填写根 `input` 和 `output` 的对象 Schema，分别核对字段名、类型及必填性。必填输出必须来自已声明的根输入或成功路径上确实产出该键的节点。例如成功返回 `receipt` 时，由对应 Action 的 `writes: ["receipt"]` 或 Agent 的输出 Schema 声明该字段，并将业务要求映射到实际生产节点。运行时按根输出 Schema 投影结果，供执行过程使用的内部状态留在运行内。验证失败、拒绝、取消和待对账状态按原语义结束或等待。
 
-Interactive Human 的 `onReject` 可进入有界修订再回到原审批，`onDecline` 直接进入独立终止。审批前的产物不得当作已批准结果。外部写入需要 Host 已授权的效果和对账能力。
+### Human 审批与 Plan 修订
+
+- Standard 和 Interactive P2 都支持两结果与三结果。无 `onDecline` 时，布尔 `approved` 决定批准或修订，修订区只用 Agent、Action 并返回本 Human。声明 `onDecline` 时，`approve` 走 `onApprove`，`revise` 走 `onReject`，`decline` 走本 Human 声明的 `failed` Terminal。三结果要求 `maxRevisions` 为 0–100，`onDecline` 与另外两个目标不同。即使为 0，也要声明合法 `onReject` 路径。此时实际请求修订会直接走失败终点。
+- 三结果修订区只含 Agent、Action、Condition、Verification。正常路径返回本 Human。仅 Verification 的 `onFailure` 或 Action 的 `onError` 可进入本 Human 声明的失败终点。可从 `onReject` 入口做首次准备。不同 Human 可以共用失败终点，修订区仍各自独立。
+- Standard 通过受信 Host 的 `runHuman` 等待。Interactive P2 通过持久待办和经授权的回执恢复，核对审核主体与摘要。审批前的产物仍是候选，外部写入由 Host 授权并结算。
+
+合法的 node-options Plan 片段（仅列拓扑）。`maxRevisions: 0` 仍保留 `check` 回到 `review` 的路径。
+
+```json
+{
+  "entryNodeId": "review",
+  "nodes": [
+    {"id":"review","kind":"human","name":"Review","options":{"onApprove":"done","onReject":"check","onDecline":"blocked","maxRevisions":0}},
+    {"id":"check","kind":"verification","name":"Check revision","options":{"verifier":"check-revision","onSuccess":"review","onFailure":"blocked"}},
+    {"id":"done","kind":"terminal","name":"Done","options":{"status":"succeeded"}},
+    {"id":"blocked","kind":"terminal","name":"Blocked","options":{"status":"failed"}}
+  ],
+  "edges": []
+}
+```
+
+非法替换：`check` 改为 Condition，使用 `{"branches":[{"when":"ok","next":"review"},{"when":"true","next":"blocked"}]}`。第二条 Condition 边不能直接走 `blocked`。应按业务契约让正常修订回到 `review`，或由真实 Verification 的 `onFailure`、Action 的 `onError` 表达失败。修复时按诊断的 `repair.ownerHumanId`、`repair.edge.optionPath` 和目标修正实际节点选项。
+
+业务选择或澄清用受信 Host Action 取得选择，通过 Verification 校验，再由 Condition 分流。选择仅交报告或不发布可正常交付或归档，只有实际写入或发布路径才请求对应授权。候选批准与 Host 验收属于 Author/Host 流程，留在目标工作流之外。
+
+### Standard 并行
 
 下面的 Standard 并行示例使用 `all_succeeded` 等待两个分支均正常完成，再进入 `done`。Standard 并行成员的布尔校验返回 `false` 属于正常完成。
 

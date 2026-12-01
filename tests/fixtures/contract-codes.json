@@ -196,11 +196,11 @@
     },
     {
       "code": "FK_C060",
-      "message": "驳回链不回本 human"
+      "message": "Human 修订区域或失败路由不合法"
     },
     {
       "code": "FK_C061",
-      "message": "驳回链含非 agent / action"
+      "message": "Human 修订区域含非法节点或失败边"
     },
     {
       "code": "FK_C070",

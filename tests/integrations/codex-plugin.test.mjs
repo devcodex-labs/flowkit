@@ -32,6 +32,71 @@ import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './
 
 const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
 
+test('Human repair diagnostics reach the Author task, persisted draft and authorized local MCP', async t => {
+  const root = await ownedDirectory(t);
+  const dataDir = path.join(root, 'data');
+  const credential = 'controlled-human-repair-fixture';
+  const model = monthlyTimesheetModel();
+  const request = model.execution.request;
+  const observed = [];
+  const nodes = [
+    { id: 'review', kind: 'human', name: 'Review', options: {
+      onApprove: 'done', onReject: 'fix', onDecline: 'blocked', maxRevisions: 0 } },
+    { id: 'fix', kind: 'condition', name: 'Fix', options: {
+      branches: [{ when: 'ok', next: 'review' }, { when: 'true', next: 'blocked' }] } },
+    { id: 'done', kind: 'terminal', name: 'Done', options: { status: 'succeeded' } },
+    { id: 'blocked', kind: 'terminal', name: 'Blocked', options: { status: 'failed' } }
+  ];
+  model.execution.request = async (body, context) => {
+    const task = body.prepared?.task;
+    if (!['proposal', 'plan-repair'].includes(task?.node.id)) return request(body, context);
+    observed.push(task);
+    const { goals, constraints } = task.input.effectiveIntent;
+    return { status: 'succeeded', result: { rawText: JSON.stringify({ entryNodeId: 'review', nodes, edges: [],
+      coverage: [...goals, ...constraints].map(({ id }) => ({ intentId: id, status: 'covered', coveredBy: ['review'] })) }) }, events: [] };
+  };
+  const service = await startLocalMcp({ dataDir, exportDir: path.join(root, 'exports'), listen: { port: 0 } },
+    { credential, modelBinding: model });
+  const client = new Client({ name: 'human-repair', version: '1' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const tool = async (name, args) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      return JSON.parse(result.content[0].text);
+    };
+    const draft = await tool('flowkit_start_workflow', { operation: 'create', requestId: 'human-repair',
+      goal: 'Inspect and ask for approval.' });
+    const failed = await tool('flowkit_prepare_workflow', { turn: {
+      draftId: draft.id, turnId: 'invalid-repair', expectedStateVersion: draft.stateVersion,
+      input: 'Inspect and ask for approval.', target: { name: 'human-repair' }
+    } });
+    assert.equal(failed.status, 'needs-revision', JSON.stringify(failed));
+    assert.equal(failed.candidate, undefined);
+    assert.deepEqual(observed.map(task => task.node.id), ['proposal', 'plan-repair', 'plan-repair']);
+    for (const task of observed) {
+      assert.match(task.task.description, /A Condition branch to the failed Terminal is invalid/);
+      assert.match(task.input.catalogSnapshot.generalDocumentation.text, /Human 审批与 Plan 修订/);
+    }
+
+    const expected = { from: 'fix', to: 'blocked', role: 'condition-branch', optionPath: '/branches/1/next' };
+    const fromRepair = observed[1].input.planDiagnostics.find(diagnostic => diagnostic.code === 'FK_C061');
+    assert.equal(fromRepair.nodeId, 'blocked');
+    assert.equal(fromRepair.repair.ownerHumanId, 'review');
+    assert.deepEqual(fromRepair.repair.edge, expected);
+    assert.deepEqual(observed[2].input.planDiagnostics, observed[1].input.planDiagnostics);
+    assert.deepEqual(failed.diagnostics.find(diagnostic => diagnostic.code === 'FK_C061'), fromRepair);
+    assert.deepEqual(Object.keys(fromRepair).sort(), ['code', 'message', 'nodeId', 'repair']);
+    const reopened = await tool('flowkit_get_workflow_draft', { draftId: draft.id });
+    assert.deepEqual(reopened.diagnostics, failed.diagnostics);
+  } finally {
+    await client.close();
+    assert.equal((await service.close()).closed, true);
+  }
+});
+
 test('local Codex provider accepts a completed CLI turn beyond the former request deadline', { timeout: 10000 }, async t => {
   const root = await ownedDirectory(t);
   const executable = path.join(root, process.platform === 'win32' ? 'codex.exe' : 'codex');

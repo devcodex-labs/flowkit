@@ -14,11 +14,11 @@ export { isSemVer };
 export function validateFields(literal, context) {
   const { definition, locations, keyLocations, constructors } = literal;
   const diagnostics = [];
-  function report(code, pointer, message, nodeId, key = false) {
+  function report(code, pointer, message, nodeId, key = false, repair) {
     let parent = pointer;
     while (!locations.has(parent) && parent) parent = parent.slice(0, parent.lastIndexOf('/'));
     diagnostics.push(diagnostic(context.source, code, message,
-      (key ? keyLocations.get(pointer) : undefined) ?? locations.get(pointer) ?? locations.get(parent), nodeId));
+      (key ? keyLocations.get(pointer) : undefined) ?? locations.get(pointer) ?? locations.get(parent), nodeId, repair));
   }
   function unknown(value, allowed, pointer, code, nodeId) {
     for (const key of Object.keys(value)) if (!allowed.includes(key)) {
@@ -235,7 +235,12 @@ export function validateFields(literal, context) {
       if (present('onDecline')) {
         successor('onDecline');
         if (!present('maxRevisions') || [node.onApprove,node.onReject].includes(node.onDecline)) {
-          emit('FK_C060','onDecline','A decline route must be distinct and requires maxRevisions');
+          const repair = { ownerHumanId: node.id, rule: 'decline-options', expectedReturn: node.id };
+          if (isWorkflowId(node.onDecline) && definition.nodes.some(target => target?.id === node.onDecline)) {
+            repair.edge = { from: node.id, to: node.onDecline, role: 'human-decline', optionPath: '/onDecline' };
+          }
+          report('FK_C060', at('onDecline'), 'A decline route must be distinct and requires maxRevisions',
+            node.id, false, isWorkflowId(node.id) ? repair : undefined);
         }
       }
       if (present('maxRevisions') && (!Number.isInteger(node.maxRevisions) || node.maxRevisions < 0 || node.maxRevisions > 100)) {

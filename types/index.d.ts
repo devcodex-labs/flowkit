@@ -13,10 +13,30 @@ export interface FlowkitOptions {
   runId?: string;
   dump?: string;
 }
+interface HumanRepairEdge {
+  from: string;
+  to: string;
+  role: string;
+  /** JSON pointer relative to the source node options. */
+  optionPath: string;
+}
+interface HumanRepairDiagnostic {
+  ownerHumanId: string;
+  rule: 'decline-options' | 'decline-failed-terminal' | 'repair-entry' | 'repair-workflow-entry'
+    | 'repair-member' | 'repair-failure-exit' | 'repair-region-owner' | 'repair-return';
+  expectedReturn: string;
+  expectedFailureExit?: string;
+  /** Absent if the rule has no offending edge. */
+  edge?: HumanRepairEdge;
+  /** At most eight consecutive edges, ending with the offending edge. */
+  witness?: HumanRepairEdge[];
+  witnessTruncated?: true;
+}
 export interface Diagnostic {
   code: string | null;
   message: string;
   nodeId?: string;
+  repair?: HumanRepairDiagnostic;
   file: string;
   line: number;
   column: number;

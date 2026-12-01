@@ -1,4 +1,4 @@
-import type {Runtime, PreparedAgentTask, TaskPolicy, GraphSnapshotV1, InteractiveHumanDecision} from './index.js';
+import type {Runtime, PreparedAgentTask, TaskPolicy, GraphSnapshotV1, InteractiveHumanDecision, Diagnostic} from './index.js';
 import type {WorkflowContract} from './dsl.js';
 
 /**
@@ -37,6 +37,8 @@ export interface InteractiveDiagnostic {
   code: string;
   severity: 'error' | 'warning';
   message: string;
+  nodeId?: string;
+  repair?: Diagnostic['repair'];
   [key: string]: unknown;
 }
 export interface InteractiveCompileResult {

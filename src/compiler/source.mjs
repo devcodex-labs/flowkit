@@ -71,11 +71,11 @@ export function nodeLocation(node) {
 }
 
 /** Centralize severity and one-based positions; callers cannot invent new FK codes. */
-export function diagnostic(snapshot, code, message, location = { line: 1, column: 1 }, nodeId) {
+export function diagnostic(snapshot, code, message, location = { line: 1, column: 1 }, nodeId, repair) {
   const entry = ERROR_CATALOG[code];
   if (!entry) throw new Error(`Unknown internal diagnostic code: ${code}`);
   return { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}), file: snapshot.absFilename,
-    line: location.line, column: location.column, severity: entry.severity };
+    line: location.line, column: location.column, severity: entry.severity, ...(repair ? { repair } : {}) };
 }
 
 export function sortDiagnostics(diagnostics) {
