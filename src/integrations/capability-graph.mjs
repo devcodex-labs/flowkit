@@ -1,5 +1,5 @@
 // Keep references on the reviewed documentation snapshot rather than the moving main branch.
-const documentationCommit = 'f385b2e26119b33ea3f987ad1f38362f51aecc18';
+const documentationCommit = '122639bfbe8fec9925cd8fdd6cf08a44d8eeedac';
 
 function document(id, page) {
   return {
