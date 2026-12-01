@@ -13,7 +13,14 @@ export interface AuthorBudgetPolicy {
   durationMs?: number;
   maxRequests: number; maxToolCalls: number; maxIoCalls: number; maxBytes: number; maxResponseBytes: number;
 }
-export interface AuthorPortContext { signal: AbortSignal; requestContext: AuthorRequestContext; [key: string]: unknown }
+export interface AuthorPortContext {
+  signal: AbortSignal; requestContext: AuthorRequestContext;
+  /** Available in execution.request. Call when the actual transport is invoked. */
+  onProviderDispatch?(transport: 'http' | 'codex-cli'): void;
+  /** Available in execution.request. Report before reducing a Provider response to a business value. */
+  onProviderResponse?(result: unknown, response?: Response): void;
+  [key: string]: unknown;
+}
 export interface AuthorGuardedPorts {
   request(input: unknown, context?: object): Promise<unknown>;
   tool(input: unknown, context: { sideEffect: 'read' | 'write'; toolName: string; operationKey?: string; [key: string]: unknown }): Promise<unknown>;
@@ -108,6 +115,8 @@ export interface AuthorHostOptions {
       Promise<{ generationId: string; evidenceRef: string; referenced: boolean; closedForNewRuns: boolean }>;
   };
   execution: {
+    /** A trusted binding uses the request context hook to identify actual dispatches. */
+    reportsProviderDispatch?: boolean;
     request(input: unknown, context: AuthorPortContext): Promise<unknown>;
     tool?(input: unknown, context: AuthorPortContext): Promise<unknown>;
     io?(input: unknown, context: AuthorPortContext): Promise<unknown>;

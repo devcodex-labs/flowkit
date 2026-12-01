@@ -42,13 +42,16 @@ test('local Codex provider accepts a completed CLI turn beyond the former reques
     const fs = require('node:fs');
     process.stdin.resume();
     process.stdin.once('end', () => {
+      fs.writeFileSync('argv', JSON.stringify(process.argv.slice(2)));
       fs.writeFileSync('started', '');
       const timer = setInterval(() => {
         if (!fs.existsSync('complete')) return;
         clearInterval(timer);
         console.log(JSON.stringify({type:'thread.started',thread_id:'test'}));
         console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{}'}}));
-        console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:10,output_tokens:1}}));
+        const usage = {input_tokens:10,output_tokens:1,cached_input_tokens:3};
+        if (fs.existsSync('conflict')) usage.input_tokens_details = {cached_tokens:4};
+        console.log(JSON.stringify({type:'turn.completed',usage}));
       }, 5);
     });
   `);
@@ -78,7 +81,29 @@ test('local Codex provider accepts a completed CLI turn beyond the former reques
     await writeFile('complete', '');
     const result = await (await pending).json();
     assert.equal(result.id, 'codex:test');
-    assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 1 });
+    assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 1, cached_input_tokens: 3 });
+    assert.throws(() => localModel({ provider: 'codex', workspace: root, maxOutputTokens: 25 }), /cannot send/);
+    const cappedBody = { input: [{ role: 'user', content: 'Fixture' }], max_output_tokens: 25 };
+    await assert.rejects(model.requestForExecution(cappedBody, {}), /cannot send/);
+    await assert.rejects(model.execution.request(cappedBody), /cannot send/);
+    for (const [maxTotalTokens, expected] of [[11, 'succeeded'], [10, 'failed'], [12, 'failed']]) {
+      if (maxTotalTokens === 12) await writeFile('conflict', '');
+      const binding = localModel({ provider: 'codex', workspace: root, maxTotalTokens });
+      const { runtime } = await binding.execution.createSession({ request: binding.execution.request });
+      const execution = await runtime.runAgentTask({ task: { node: { id: 'proposal' },
+        execution: { requestId: 'fake-cli' }, task: { description: 'Synthetic task' } }, descriptionResources: [], skills: [] });
+      assert.deepEqual(JSON.parse(await readFile('argv', 'utf8')),
+        ['--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+          '--sandbox', 'read-only', '-C', root, '-c', 'mcp_servers={}', '-']);
+      assert.equal(execution.status, expected);
+      assert.equal(execution.usage.providerRequests, 1);
+      assert.equal(execution.events[0].transport, 'codex-cli');
+      assert.equal(execution.events[0].traceId, 'codex:test');
+      assert.equal(Object.hasOwn(execution.events[0], 'httpStatus'), false);
+      assert.equal(execution.events[0].providerStatus, 'completed');
+      assert.equal(execution.usage.cachedInputTokens, maxTotalTokens === 12 ? undefined : 3);
+      if (execution.status === 'failed') assert.equal(execution.failure.code, maxTotalTokens === 10 ? 'token-limit' : 'invalid-usage');
+    }
   } finally {
     process.env.PATH = originalPath;
     process.chdir(cwd);
@@ -149,6 +174,9 @@ test('local service rejects unknown and invalid configuration before creating da
     [{ listen: { port: null } }, /Invalid listen field: port/],
     [{ namespace: null }, /namespace/],
     [{ authorTaskTimeoutMs: null }, /authorTaskTimeoutMs/],
+    [{ maxTotalTokens: null }, /maxTotalTokens/],
+    [{ maxOutputTokens: 0 }, /maxOutputTokens/],
+    [{ maxTotalTokens: 100 }, /injected modelBinding/],
     [{ authorTurnDurationMs: 2147483648 }, /authorTurnDurationMs/],
     [{ designTurnDurationMs: 1.5 }, /designTurnDurationMs/],
     [{ resourceReadTimeoutMs: 0 }, /resourceReadTimeoutMs/],
@@ -165,8 +193,12 @@ test('local service rejects unknown and invalid configuration before creating da
   for (const invalid of [null, [], 'invalid']) {
     await assert.rejects(startLocalMcp(invalid, { credential, modelBinding }), /local config must be an object/);
   }
+  await assert.rejects(startLocalMcp({ ...base, maxOutputTokens: 88 }, { credential }), /Codex CLI cannot send/);
+  await assert.rejects(lstat(dataDir), { code: 'ENOENT' });
   const service = await startLocalMcp({ ...base, capabilityGraph: false }, { credential, modelBinding });
   assert.equal((await service.close()).closed, true);
+  const builtin = await startLocalMcp({ ...base, maxTotalTokens: 76000 }, { credential });
+  assert.equal((await builtin.close()).closed, true);
 });
 
 test('local Author default and all-turn override budgets are persisted by the actual MCP entry', async t => {
@@ -359,7 +391,7 @@ test('the default local Author uses the formal Intent SDK for validation and sta
       requests++;
       const request = JSON.parse(options.body);
       const [instructions, material] = request.input;
-      assert.equal(request.max_output_tokens, 8192);
+      assert.equal(Object.hasOwn(request, 'max_output_tokens'), false);
       assert.equal(instructions.role, 'developer');
       assert.match(instructions.content, /candidate-2/);
       assert.match(instructions.content, /A Human decision required before a business action is a workflow constraint/);

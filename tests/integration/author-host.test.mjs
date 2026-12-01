@@ -8,6 +8,7 @@ import { fixture, context, executableProposal } from './author-host-fixture.mjs'
 import { authorDocumentWork, splitAuthorMaterials } from '../../src/author/document-work.mjs';
 import { budgetPolicy, createTurnPorts, newTurnBudget } from '../../src/author/host-budget.mjs';
 import { createApiAgentAdapter } from '../../src/host/api-agent.mjs';
+import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { executionContracts, pinExecutionContracts } from '../../src/author/execution-contracts.mjs';
 import { materializePlan } from '../../src/author/workflow-plan.mjs';
@@ -258,9 +259,189 @@ test('preflight and outstanding adapter abort keep their phase and are never acc
   assert.equal(outer.signal.aborted, false);
   const [reservation] = Object.values(turn.budget.reservations);
   assert.equal(reservation.status, 'unknown');
-  finish(Response.json({ status: 'completed' }));
+  finish(Response.json({ id: 'late-response', status: 'completed', usage: { input_tokens: 2, output_tokens: 0 } }));
   await physical;
   assert.equal(reservation.status, 'late-completed');
+  assert.equal(reservation.stage, 'in-flight');
+  assert.equal(reservation.provider.responseId, 'late-response');
+  assert.deepEqual(turn.budget.observedTokens, { inputTokens: 2, outputTokens: 0 });
+});
+
+test('S1 the fourth completed receipt reaches real Plan validation when the Host omits token policy', async t => {
+  const sourceRef = { root: 'input', pointer: '' };
+  const intentCandidate = {
+    version: 'candidate-2', kind: 'request', normalizedInput: 'Inspect', relatedKeys: ['inspect'],
+    historyCoverage: 'complete', usedHistory: false,
+    messages: Object.fromEntries(['changed', 'notApplicable', 'noValue', 'noDeclaration', 'explicitNull', 'invalid',
+      'open', 'mixed', 'semanticUnknown', 'unresolved', 'relationConflict'].map(key => [key, 'Use the supplied evidence.'])),
+    nodes: [{ key: 'inspect', parentKey: null, priorRef: null, domain: 'records', action: 'inspect', target: 'record',
+      goal: 'Inspect', understanding: 'clear', optional: null, expectedOutput: [], sources: [sourceRef] }],
+    changes: [{ operation: 'add', effect: 'applied', targetKind: 'intent', targetKey: 'inspect', conditionKey: null,
+      description: 'Inspect', sources: [sourceRef], deltaHints: [] }],
+    constraints: [], references: [], relations: [], priorTargets: [], observations: [], issues: [], inferences: [],
+    evidence: [], suggestions: []
+  };
+  const reported = [undefined, [37180, 11183], [46363, 11387], [64661, 12301], [20, 5]];
+  for (const maxTotalTokens of [64000, undefined]) {
+    const stages = [];
+    let planDiagnostics;
+    const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic', maxTotalTokens,
+      async fetcher(_url, { body }) {
+        const wire = JSON.parse(body);
+        assert.equal(Object.hasOwn(wire, 'max_output_tokens'), maxTotalTokens !== undefined && stages.length > 0);
+        const task = stages.length ? JSON.parse(wire.input.at(-1).content.split('\n').at(-1)).task : undefined;
+        const stage = task?.node.id ?? 'intent';
+        const counts = reported[stages.length];
+        const responseId = 'receipt-' + (stages.length + 1);
+        stages.push(stage);
+        let value = intentCandidate;
+        if (stage === 'semantic-review') value = { passed: true, findings: [] };
+        if (stage === 'proposal' || stage === 'plan-repair') {
+          const repairedPlan = structuredClone(executableProposal);
+          const [{ id }] = task.input.effectiveIntent.goals;
+          repairedPlan.coverage[0].intentId = id;
+          if (task.input.planDiagnostics) {
+            planDiagnostics = task.input.planDiagnostics;
+            if (stages.length === 3) assert.equal(planDiagnostics[0].code, 'FKA_PLAN_JSON_INVALID');
+          }
+          // The first two Provider returns have legal TaskV2 envelopes and invalid Plans.
+          value = { rawText: stages.length === 4 ? JSON.stringify(repairedPlan) :
+            stages.length === 2 ? '{' : JSON.stringify({ entryNodeId: 'missing', nodes: [] }) };
+        }
+        return Response.json({ id: responseId, status: 'completed',
+          ...(counts ? { usage: { input_tokens: counts[0], output_tokens: counts[1] } } : {}),
+          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(value) }] }] },
+        { headers: { 'x-request-id': 'http-' + responseId } });
+      } });
+    const f = await setup(t, { useNodeOptionsForNewDrafts: true, execution: model.execution });
+    f.options.authorization.observeReview = model.observeReview;
+    const result = await candidate(f);
+    assert.deepEqual(stages.slice(0, 4), ['intent', 'proposal', 'plan-repair', 'plan-repair'], JSON.stringify(result.diagnostics));
+    assert.ok(planDiagnostics.length > 0);
+    assert.notEqual(planDiagnostics[0].code, 'FKA_PLAN_JSON_INVALID');
+    const stored = f.host.createMcpOptions().store.authorTransaction(state => state.readTurn(result.id, 'turn'));
+    const requests = Object.entries(stored.budget.reservations).filter(([, receipt]) => receipt.kind === 'request');
+    assert.equal(requests.length, stages.length);
+    assert.equal(new Set(requests.map(([id]) => id)).size, stages.length);
+    assert.deepEqual(requests.map(([, receipt]) => receipt.stage), stages);
+    const fourth = requests[3][1];
+    assert.deepEqual(fourth.usage, { inputTokens: 64661, outputTokens: 12301 });
+    assert.equal(fourth.provider.providerStatus, 'completed');
+    assert.equal(fourth.provider.requestId, 'http-receipt-4');
+    assert.equal(fourth.provider.responseId, 'receipt-4');
+    assert.deepEqual(stored.budget.tokenCoverage, { inputTokens: 'partial', outputTokens: 'partial', cachedInputTokens: 'unknown' });
+    assert.equal(requests[0][1].usageStatus, 'unknown');
+    assert.equal(stored.budget.repairs.length, 2);
+    if (maxTotalTokens) {
+      assert.equal(stages.length, 4);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.diagnostics[0].code, 'FK_R004');
+      assert.match(result.diagnostics[0].message, /plan-repair \(token-limit\).*exceeded/);
+      assert.deepEqual(stored.budget.observedTokens, { inputTokens: 148204, outputTokens: 34871 });
+      assert.equal(result.candidate, undefined);
+    } else {
+      assert.equal(stages[4], 'semantic-review');
+      assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+      assert.ok(result.candidate.files['workflow.js']);
+      assert.equal(result.reviewReceipt.qualified, true);
+      assert.equal(result.approvalReceipt, null);
+    }
+  }
+});
+
+test('S1 explicit token exhaustion cannot dispatch document Plan fallback', async t => {
+  for (const tokens of [15, 16]) {
+    const f = await setup(t);
+    const fixtureRequest = f.options.execution.request;
+    let dispatched = 0;
+    f.options.execution.request = body => {
+      if (body.stage === 'intent') return fixtureRequest(body);
+      dispatched++;
+      return Response.json({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+        usage: { input_tokens: tokens - 1, output_tokens: 1 }, output: [] });
+    };
+    f.options.execution.createSession = async ports => {
+      const adapter = createApiAgentAdapter({ scope: 'fallback', model: 'fixture', request: ports.request, limits: { maxTotalTokens: 15 } });
+      return { intentRuntime: { parse: request => ports.request({ stage: 'intent', request }) },
+        runtime: { validateResult: () => [], runAgentTask: adapter.runAgentTask } };
+    };
+    const draft = await f.start();
+    const result = await f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion,
+      turnId: 'document-no-budget-reset', input: 'Inspect',
+      context: { materials: [{ id: 'spec', title: 'Contract', content: 'Constraint text.\n'.repeat(1600) }] } }, context);
+    assert.equal(dispatched, 1, JSON.stringify(result.diagnostics));
+    assert.equal(result.status, 'failed');
+    assert.equal(result.diagnostics[0].code, 'FK_R004');
+    assert.match(result.diagnostics[0].message, /proposal \(token-limit\)/);
+  }
+});
+
+test('S1 direct model object paths record usage before returning business values', async () => {
+  const source = { root: 'input', pointer: '' };
+  const cases = [
+    ['intent', { flowkitIntentCandidate: { instructions: 'Test', input: source, outputSchema: {} } }, { candidate: true }, undefined],
+    ['capability-match', { flowkitCapabilityMatch: { goal: 'Test' } }, { decision: 'none', ids: [], reason: 'Test' }, 2048],
+    ['professional-skill-selection', { flowkitProfessionalSkillSelection: {} }, { keys: [] }, 4096],
+    ['professional-skill-review', { flowkitProfessionalSkillReview: {} }, { applicable: true }, 4096],
+    ['professional-skill-draft', { flowkitProfessionalSkill: {} }, { body: 'Use the declared result fields. '.repeat(250) }, undefined]
+  ];
+  for (const maxOutputTokens of [undefined, 18000]) {
+    let next = 0;
+    const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic', maxOutputTokens,
+      async fetcher(_url, { body }) {
+        const [stage, , value, cap] = cases[next++];
+        const expected = cap ?? maxOutputTokens;
+        const wire = JSON.parse(body);
+        assert.equal(Object.hasOwn(wire, 'max_output_tokens'), expected !== undefined);
+        assert.equal(wire.max_output_tokens, expected);
+        return Response.json({ id: 'reply-' + stage, status: 'completed',
+          usage: { input_tokens: 10, ...(stage === 'capability-match' ? {} : { output_tokens: 0 }),
+            input_tokens_details: { cached_tokens: stage === 'intent' ? 0 : 3 } },
+          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(value) }] }] },
+        { headers: { 'x-request-id': 'request-' + stage } });
+      } });
+    const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy()) };
+    const ports = createTurnPorts({ changeTurn(operation) { return operation(turn); }, signal: new AbortController().signal,
+      requestContext: context, execution: model.execution, track() {}, beforeDispatch() {} });
+    for (const [stage, request, expected] of cases) {
+      const result = await ports.request(request, { stage });
+      assert.deepEqual(result, stage === 'intent' ? { outcome: 'complete', text: JSON.stringify(expected) } : expected);
+    }
+    const receipts = Object.values(turn.budget.reservations);
+    assert.equal(turn.budget.used.requests, 5);
+    assert.deepEqual(receipts.map(receipt => receipt.stage), cases.map(([stage]) => stage));
+    assert.deepEqual(receipts[0].usage, { inputTokens: 10, outputTokens: 0, cachedInputTokens: 0 });
+    assert.equal(receipts[1].usageStatus, 'partial');
+    assert.equal(receipts[4].provider.requestId, 'request-professional-skill-draft');
+    assert.deepEqual(turn.budget.observedTokens, { inputTokens: 50, outputTokens: 0, cachedInputTokens: 12 });
+    assert.deepEqual(turn.budget.tokenCoverage, { inputTokens: 'known', outputTokens: 'partial', cachedInputTokens: 'known' });
+  }
+});
+
+test('S1 pre-transport rejection is refunded and a duplicate report settles one reservation', async () => {
+  const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy({ maxResponseBytes: 16 })) };
+  const ports = createTurnPorts({ changeTurn(operation) { return operation(turn); }, signal: new AbortController().signal,
+    requestContext: context, track() {}, beforeDispatch() {}, execution: { reportsProviderDispatch: true,
+      async request(input, { onProviderDispatch, onProviderResponse }) {
+        if (input.reject) throw new Error('synthetic preflight rejection');
+        for (let index = 0; index < 2; index++) {
+          onProviderDispatch('http');
+          onProviderResponse({ status: 'completed', usage: { input_tokens: 4, output_tokens: 2 } });
+        }
+        return input.oversize ? new Response(' '.repeat(17)) : { ok: true };
+      } } });
+  await assert.rejects(ports.request({ reject: true }), /preflight/);
+  assert.equal(turn.budget.used.requests, 0);
+  assert.equal(turn.budget.used.bytes, 0);
+  assert.equal(Object.values(turn.budget.reservations)[0].status, 'not-sent');
+  assert.deepEqual(await ports.request({ reject: false }), { ok: true });
+  assert.equal(turn.budget.used.requests, 1);
+  assert.deepEqual(turn.budget.observedTokens, { inputTokens: 4, outputTokens: 2 });
+  assert.deepEqual(turn.budget.tokenCoverage, { inputTokens: 'known', outputTokens: 'known', cachedInputTokens: 'unknown' });
+  await assert.rejects(ports.request({ oversize: true }), { code: 'FKA_SIZE_LIMIT' });
+  assert.equal(turn.budget.used.requests, 2);
+  assert.equal(Object.values(turn.budget.reservations).at(-1).provider.providerStatus, 'completed');
+  assert.deepEqual(turn.budget.observedTokens, { inputTokens: 8, outputTokens: 4 });
 });
 
 test('section inventory preserves original UTF-8 bytes across repeated headings, tables and fenced examples', () => {

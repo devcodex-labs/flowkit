@@ -164,6 +164,7 @@ async function verifyApprovedSkillRun(exported, saved) {
   const transport = localModel({ provider, model, apiKey: process.env.OPENAI_API_KEY, workspace: cwd, timeoutMs: 150000 });
   const calls = [];
   const adapter = createApiAgentAdapter({ scope: 'flowkit-delivery-acceptance', model: model ?? 'codex-default', supportsTools: false,
+    transport: provider === 'codex' ? 'codex-cli' : 'http', reportsProviderDispatch: true,
     limits: { timeoutMs: 150000, maxTotalTokens: 64000 }, async request(body, context) {
       const response = await transport.requestForExecution(body, context);
       const data = await response.clone().json();

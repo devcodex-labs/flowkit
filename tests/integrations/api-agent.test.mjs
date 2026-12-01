@@ -151,6 +151,98 @@ test('Host token policy accepts an equal valid final response and reports explic
   assert.equal(unknown.status, 'succeeded');
   assert.deepEqual(unknown.usage.tokenCoverage, { inputTokens: 'known', outputTokens: 'unknown', cachedInputTokens: 'unknown' });
   assert.equal(unknown.usage.providerRequests, 1);
+  assert.equal(unknown.usage.inputTokens, 0);
+  assert.equal(Object.hasOwn(unknown.usage, 'outputTokens'), false);
+});
+
+test('S1 OpenAI output policy uses only explicit limits or exact remaining TaskV2 tokens', async () => {
+  for (const [limits, expected] of [[{}, [undefined, undefined]],
+    [{ maxOutputTokens: 60 }, [60, 60]], [{ maxTotalTokens: 100 }, [100, 85]],
+    [{ maxOutputTokens: 90, maxTotalTokens: 100 }, [90, 85]]]) {
+    const wire = [];
+    const adapter = createApiAgentAdapter({ scope: 'policy', model: 'fixture', limits,
+      tools: [{ name: 'inspect', description: 'Read', parameters: {}, sideEffect: 'read',
+        validate: () => [], execute: async () => ({ ok: true }) }], authorizeTool: () => true,
+      request: async body => {
+        wire.push(JSON.parse(JSON.stringify(body)));
+        return Response.json(wire.length === 1 ? answer([call()]) : terminal());
+      } });
+    const result = await adapter.runAgentTask(prepared);
+    assert.equal(result.status, 'succeeded', JSON.stringify(result));
+    assert.deepEqual(wire.map(body => body.max_output_tokens), expected);
+    assert.deepEqual(wire.map(body => Object.hasOwn(body, 'max_output_tokens')), expected.map(value => value !== undefined));
+  }
+  for (const value of [null, Infinity, 0, -1, 1.5, '8']) {
+    for (const key of ['maxTotalTokens', 'maxOutputTokens']) {
+      assert.throws(() => createApiAgentAdapter({ scope: 'policy', model: 'fixture', request: async () => null,
+        limits: { [key]: value } }), /finite positive budgets/);
+    }
+  }
+});
+
+test('S1 HTTP attempts contribute to per-field coverage and identify Provider and JSON failure stages', async () => {
+  const responses = [new Response(null, { status: 429, headers: { 'x-request-id': 'retry-429' } }),
+    new Response(null, { status: 503, headers: { 'x-request-id': 'retry-503' } }),
+    Response.json({ ...terminal(), usage: { input_tokens: 10, output_tokens: 0, input_tokens_details: { cached_tokens: 4 } } },
+      { headers: { 'x-request-id': 'completed-request' } })];
+  const adapter = createApiAgentAdapter({ scope: 'coverage', model: 'fixture', retryDelaysMs: [0, 0],
+    request: async () => responses.shift() });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.usage.providerRequests, 3);
+  assert.deepEqual(result.usage.tokenCoverage, { inputTokens: 'partial', outputTokens: 'partial', cachedInputTokens: 'partial' });
+  assert.equal(result.usage.outputTokens, 0);
+  assert.equal(result.usage.cachedInputTokens, 4);
+  assert.deepEqual(result.events.map(({ providerStatus, requestId, httpStatus }) => [providerStatus, requestId, httpStatus]),
+    [['http-error', 'retry-429', 429], ['http-error', 'retry-503', 503], ['completed', 'completed-request', 200]]);
+  assert.equal(new Set(result.events.map(event => event.dispatchId)).size, 3);
+
+  for (const [response, status, code, message] of [
+    [{ ...terminal(), status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, 'truncated', 'invalid-result', /truncated/],
+    [answer([{ type: 'message', content: [{ type: 'refusal', refusal: 'Synthetic refusal' }] }]), 'refused', 'provider-refused', /refused/],
+    [answer([{ type: 'message', content: [{ type: 'output_text', text: '{invalid' }] }]), 'completed', 'invalid-result', /Agent result is not valid JSON/],
+    [{ ...terminal(), usage: { input_tokens: 5, output_tokens: 1, input_tokens_details: { cached_tokens: 6 } } },
+      'completed', 'invalid-usage', /invalid or conflicting/]
+  ]) {
+    const rejected = await createApiAgentAdapter({ scope: 'coverage', model: 'fixture',
+      request: async () => Response.json(response) }).runAgentTask(prepared);
+    assert.equal(rejected.events[0].providerStatus, status);
+    assert.equal(rejected.failure.code, code);
+    assert.match(rejected.failure.message, message);
+    assert.equal(rejected.usage.inputTokens, response.usage.input_tokens);
+  }
+});
+
+test('S1 a declared cumulative policy fences unknown continuations and exact exhaustion on invalid output', async () => {
+  let attempts = 0;
+  const options = { scope: 'policy', model: 'fixture', retryDelaysMs: [0], limits: { maxTotalTokens: 15 } };
+  const unknown = await createApiAgentAdapter({ ...options, request: async () => {
+    attempts++; return new Response(null, { status: 429 });
+  } }).runAgentTask(prepared);
+  assert.equal(unknown.failure.code, 'token-usage-unknown');
+  assert.equal(unknown.usage.providerRequests, 1);
+  assert.equal(attempts, 1);
+  assert.equal(Object.hasOwn(unknown.usage, 'inputTokens'), false);
+  const invalid = await createApiAgentAdapter({ ...options, request: async () =>
+    Response.json(answer([{ type: 'message', content: [{ type: 'output_text', text: '{invalid' }] }]))
+  }).runAgentTask(prepared);
+  assert.equal(invalid.failure.code, 'token-limit');
+  assert.match(invalid.failure.message, /exhausted.*not valid JSON/);
+  assert.equal(invalid.usage.inputTokens + invalid.usage.outputTokens, 15);
+});
+
+test('S1 the adapter retains a completed trusted receipt when the response body fails its byte limit', async () => {
+  const adapter = createApiAgentAdapter({ scope: 'coverage', model: 'fixture', transport: 'codex-cli', reportsProviderDispatch: true,
+    limits: { maxOutputBytes: 128 }, request: async (_body, { onProviderDispatch, onProviderResponse }) => {
+      onProviderDispatch('codex-cli');
+      onProviderResponse({ ...terminal(), id: 'codex:bounded' });
+      return new Response(' '.repeat(129));
+    } });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.failure.code, 'size-limit');
+  assert.equal(result.events[0].providerStatus, 'completed');
+  assert.equal(result.events[0].traceId, 'codex:bounded');
+  assert.equal(result.usage.inputTokens + result.usage.outputTokens, 15);
 });
 
 test('both prepared input and full request limits fail before invoking the Provider', async () => {

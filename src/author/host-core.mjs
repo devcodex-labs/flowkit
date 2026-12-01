@@ -438,7 +438,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       const match = graph && (ids.length || discover) ? await readGraphContext() : undefined;
       const discovery = discover ? await options.discoverCapabilities({
         input: ctx.state.authorizedRequest.draftInputs?.join('\n\n') ?? ctx.state.authorizedRequest.input, requested,
-        graph, context: match, requestContext, signal, request: ports.request,
+        graph, context: match, requestContext, signal,
+        request: (input, context) => ports.request(input, { ...context, stage: 'capability-match' }),
         readDocumentUrl: options.readDocumentUrl && (url => ports.read({ url }, () => options.readDocumentUrl(url, { requestContext, signal })))
       }) : undefined;
       if (requested === true && !discovery) {
@@ -498,7 +499,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       ctx.state.planSource = null; ctx.state.planHasSource = false;
       let proposal;
       try { proposal = JSON.parse(ctx.state.rawText); }
-      catch (error) { ctx.state.planDiagnostics = [{ message: error.message }]; return; }
+      catch (error) { ctx.state.planDiagnostics = [{ code: 'FKA_PLAN_JSON_INVALID', message: error.message }]; return; }
       try {
         if (Array.isArray(proposal.nodes)) {
           const invalidRoles = proposal.nodes.filter(node => node?.requiredRole !== undefined &&
@@ -561,17 +562,17 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
                 draft.plan?.resourceRequirements?.find(pin => pin.nodeId === nodeId && pin.needId === needId)?.selection;
             },
             async selectCandidates(need, entries) {
-              const result = await ports.request({ flowkitProfessionalSkillSelection: { need, entries } });
+              const result = await ports.request({ flowkitProfessionalSkillSelection: { need, entries } }, { stage: 'professional-skill-selection' });
               return Array.isArray(result?.keys) && result.keys.every(key => typeof key === 'string') ? result.keys : null;
             },
             async verifyApplicability(need, candidate) {
               const text = candidate.files['SKILL.md'];
               if (text.length > 24000) return null;
-              const result = await ports.request({ flowkitProfessionalSkillReview: { need, text } });
+              const result = await ports.request({ flowkitProfessionalSkillReview: { need, text } }, { stage: 'professional-skill-review' });
               return typeof result?.applicable === 'boolean' ? result.applicable : null;
             },
             async draftSkill(need) {
-              const response = await ports.request({ flowkitProfessionalSkill: need });
+              const response = await ports.request({ flowkitProfessionalSkill: need }, { stage: 'professional-skill-draft' });
               const body = response?.body;
               return typeof body === 'string' && body.trim() && body.length <= 12000 ? body : null;
             } });
@@ -763,8 +764,9 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         documentReview = receipt;
       }
       result = await observed(() => session.runtime.runAgentTask(prepared, context), id);
+      // A fresh document TaskV2 must not reset the explicit token budget of a failed Plan task.
       if (documentWork && ['proposal', 'plan-repair'].includes(id) &&
-          result?.status === 'failed' && ['invalid-result', 'token-limit'].includes(result.failure?.code)) {
+          result?.status === 'failed' && result.failure?.code === 'invalid-result') {
         try {
           const plan = await documentWork.plan(prepared.task.input, prepared.task.task.description, trustedContracts);
           result = { status: 'succeeded', result: { rawText: JSON.stringify(plan) }, events: result.events };
@@ -772,6 +774,10 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           documentFailure = Object.assign(error, { outcome: 'needs-revision' });
           throw error;
         }
+      }
+      if (result?.status === 'failed' && typeof result.failure?.code === 'string' && typeof result.failure.message === 'string') {
+        const { failure } = result;
+        result = { ...result, failure: { ...failure, message: `Model stage ${id} (${failure.code}): ${failure.message}` } };
       }
       if (result?.status === 'succeeded' && (id === 'semantic-review' ?
         typeof result.result?.passed !== 'boolean' || !Array.isArray(result.result?.findings) || result.result.findings.some(item => !isReviewFinding(item)) :

@@ -103,6 +103,7 @@ export async function runModelInSlot(operation, signal, activeCalls, limit) {
 const localStringFields = ['namespace', 'workspaceId', 'dataDir', 'exportDir', 'mcpTokenEnv',
   'defaultCollection', 'authorProvider', 'authorModelEnv', 'codexSkillsWorkspace'];
 const localTimeoutFields = ['authorTaskTimeoutMs', 'authorTurnDurationMs', 'designTurnDurationMs', 'resourceReadTimeoutMs'];
+const localTokenFields = ['maxTotalTokens', 'maxOutputTokens'];
 
 function checkedConfigObject(value, keys, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -136,7 +137,7 @@ export function selectLocalJournalKey(kind, context, collectionId, requestId, or
 
 /** Validate the documented local service input, not the independent Host dependency ports. */
 function validateLocalConfig(config) {
-  checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
+  checkedConfigObject(config, [...localStringFields, ...localTimeoutFields, ...localTokenFields, 'listen', 'capabilityGraph', 'trustedExportKeys'], 'local config');
   for (const key of localStringFields) {
     if (config[key] !== undefined && !nonblank(config[key])) throw new TypeError('Invalid local config field: ' + key);
   }
@@ -144,6 +145,12 @@ function validateLocalConfig(config) {
     const value = config[key];
     if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 2147483647)) {
       throw new TypeError('Local service timeouts must be positive integer milliseconds within the timer range: ' + key);
+    }
+  }
+  for (const key of localTokenFields) {
+    const value = config[key];
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+      throw new TypeError('Local model token policies must be finite positive integers: ' + key);
     }
   }
   if (config.listen !== undefined) {
@@ -168,6 +175,12 @@ function validateLocalConfig(config) {
 
 export async function startLocalMcp(config, dependencies = {}) {
   validateLocalConfig(config);
+  if (dependencies.modelBinding && localTokenFields.some(key => config[key] !== undefined)) {
+    throw new TypeError('Token policies for an injected modelBinding must be configured by its Host');
+  }
+  if ((config.authorProvider ?? 'codex') === 'codex' && config.maxOutputTokens !== undefined) {
+    throw new TypeError('Codex CLI cannot send an explicit maxOutputTokens policy');
+  }
   // Additional grants are supplied by the trusted embedding Host, not by
   // model arguments or by creating a name in local JSON configuration.
   const additionalCollectionIds = dependencies.collectionIds ?? [];
@@ -519,6 +532,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       }
     }
     const model = dependencies.modelBinding ?? localModel({ provider, timeoutMs: config.authorTaskTimeoutMs,
+      maxTotalTokens: config.maxTotalTokens, maxOutputTokens: config.maxOutputTokens,
       model: process.env[config.authorModelEnv ?? 'FLOWKIT_AUTHOR_MODEL'], apiKey: process.env.OPENAI_API_KEY, workspace: modelWorkspace });
     if (config.capabilityGraph) localGraph = await createLocalCapabilityGraph(resourceReadTimeoutMs, config.authorTaskTimeoutMs);
     const modelLayoutCalls = new Set();

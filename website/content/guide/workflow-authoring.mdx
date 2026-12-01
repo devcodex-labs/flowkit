@@ -62,6 +62,8 @@ bearer_token_env_var = "FLOWKIT_MCP_TOKEN"
 | `codexSkillsWorkspace` | 可选。授权 Codex 仓库的绝对目录。启用后用 Codex 的原生目录发现，批准的集合发布到该工作区的 `.agents/skills`，并保留集合入口及两类同级 Skill |
 | `capabilityGraph` | 默认关闭。`true` 注册 FlowKit Provider。用 `flowkit_match_capability` 查找起草、批准后交付、执行或恢复入口 |
 | `authorTaskTimeoutMs` | 可选。限制内置模型请求和 API Agent 整个任务（含重试），并向内置 Graph 匹配传递明确上限。外接 modelBinding 自行管理传输 |
+| `maxTotalTokens` | 可选正安全整数。内置绑定按单个 TaskV2 累计实际观测到的输入及输出用量，省略时无本机累计 token 上限 |
+| `maxOutputTokens` | 可选正安全整数。内置 OpenAI 绑定用于 TaskV2、Intent 和完整 Professional Skill 起草。Codex CLI 绑定拒绝此配置 |
 | `authorTurnDurationMs` | 可选。统一限制普通与长材料 Author 回合，各自的请求数和字节额度独立 |
 | `designTurnDurationMs` | 可选。限制一次 Design 尝试 |
 | `resourceReadTimeoutMs` | 资源读取窗口默认 90000 毫秒，用于固定 Graph 文档、Run 产物读取、Design 交付的材料和证据再核验以及预览 Skill 复核 |

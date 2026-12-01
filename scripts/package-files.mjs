@@ -19,7 +19,7 @@ export const packageFiles = [
     'professional-skills', 'workflow-professional-bindings', 'approved-run', 'offline-dependencies', 'documentation', 'openai-native-skills', 'document-work', 'execution-contracts']
     .map(name => [`src/author/${name}.mjs`, `dist/author/${name}.mjs`]),
   ['src/author/flowkit-workflow-author/SKILL.md', 'dist/author/flowkit-workflow-author/SKILL.md'],
-  ...['contracts', 'control', 'skill-ref', 'task-spec', 'artifact-identity', 'workflow-contract'].map(name => [`src/shared/${name}.mjs`, `dist/shared/${name}.mjs`]),
+  ...['contracts', 'control', 'skill-ref', 'task-spec', 'artifact-identity', 'workflow-contract', 'provider-response'].map(name => [`src/shared/${name}.mjs`, `dist/shared/${name}.mjs`]),
   ...['source', 'extract', 'validate', 'skill-check', 'analyze', 'graph-algorithms', 'graph', 'graph-snapshot', 'dataflow', 'values', 'paths', 'mermaid', 'emit-plan', 'helpers', 'emit', 'compile', 'api', 'output'].map(name => [`src/compiler/${name}.mjs`, `dist/compiler/${name}.mjs`]),
   ...['feature-gate', 'lower', 'validate-ir', 'parallel-inputs'].map(name => [`src/compiler/interactive/${name}.mjs`, `dist/compiler/interactive/${name}.mjs`]),
   ['src/compiler/interactive/emit.mjs', 'dist/compiler/interactive/emit.mjs'],

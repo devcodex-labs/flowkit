@@ -1,5 +1,6 @@
 import type { FlowkitOptions, Runtime, AgentStep, Ctx, RunResult, Diagnostic } from '../../types/index.js';
 import type * as Public from '../../types/index.js';
+import type { ApiHostOptions, AuthorHostOptions } from '../../types/host.js';
 const keys: Record<keyof FlowkitOptions, true> = { projectRoot: true, outDir: true, skillsRoot: true, skillCheck: true, remoteSkillHosts: true, trace: true, mermaid: true, fetch: true, signal: true, runId: true, dump: true };
 const options: FlowkitOptions = { fetch, signal: new AbortController().signal, remoteSkillHosts: ['example.com:443'] };
 declare const api: typeof Public;
@@ -30,3 +31,23 @@ api.run('x', runtime, {}, { trace: null });
 const badValidator: NonNullable<Runtime['validateResult']> = async () => [];
 // @ts-expect-error verification必须严格布尔
 const badVerification: NonNullable<Runtime['runVerification']> = async () => 'yes';
+
+const providerRequest: ApiHostOptions['request'] = async (_body, context) => {
+  context.onProviderDispatch?.('http');
+  const response = new Response(JSON.stringify({ status: 'completed' }));
+  context.onProviderResponse?.({ status: 'completed' }, response);
+  return response;
+};
+const omittedTokenPolicy: ApiHostOptions = { scope: 'fixture', model: 'fixture', request: providerRequest };
+const explicitTokenPolicy: ApiHostOptions = { ...omittedTokenPolicy, limits: { maxTotalTokens: 100, maxOutputTokens: 50 } };
+// @ts-expect-error token policies are numeric when declared
+const invalidTokenPolicy: ApiHostOptions = { ...omittedTokenPolicy, limits: { maxOutputTokens: null } };
+const observedAuthorRequest: AuthorHostOptions['execution']['request'] = async (_body, context) => {
+  context.onProviderDispatch?.('codex-cli');
+  context.onProviderResponse?.({ status: 'completed', usage: { cached_input_tokens: 0 } });
+  return { ok: true };
+};
+const observedUsage: NonNullable<Public.AgentExecutionResult['usage']> = {
+  providerRequests: 2, inputTokens: 0, tokenCoverage: { inputTokens: 'partial', outputTokens: 'unknown', cachedInputTokens: 'unknown' }
+};
+void [explicitTokenPolicy, observedAuthorRequest, observedUsage];

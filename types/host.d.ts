@@ -93,14 +93,20 @@ export interface ApiHostTool {
 export interface ApiHostOptions {
   scope: string;
   model: string;
-  request(body: TaskJsonObject, context: { signal: AbortSignal; idempotencyKey: string }): Promise<Response>;
+  request(body: TaskJsonObject, context: { signal: AbortSignal; idempotencyKey: string;
+    onProviderDispatch?(transport?: 'http' | 'codex-cli' | 'host-port', reservationId?: string): void;
+    onProviderResponse?(result: unknown, response?: Response): void }): Promise<Response>;
+  /** Codex CLI reports a process dispatch and cannot enforce maxOutputTokens on the wire. Defaults to HTTP. */
+  transport?: 'http' | 'codex-cli';
+  /** A trusted request binding reports its actual dispatch through onProviderDispatch. */
+  reportsProviderDispatch?: boolean;
   tools?: ApiHostTool[];
   authorizeTool?(context: { scope: string; task: AgentTaskV2; name: string; args: unknown; signal: AbortSignal }): boolean | Promise<boolean>;
   supportsTools?: boolean;
   requiresTools?(task: PreparedAgentTask): boolean;
   ledger?: Map<string, { fingerprint: string; status: string; output?: string }>;
   retryDelaysMs?: number[];
-  /** timeoutMs is optional. The earliest declared Host or Task deadline applies. */
+  /** Optional finite Host strategies. Token fields have no defaults. maxTotalTokens applies per TaskV2. */
   limits?: Partial<Record<'maxRequests' | 'maxToolCalls' | 'maxInputBytes' | 'maxOutputBytes' | 'maxToolResultBytes' |
     'maxArgumentBytes' | 'maxOutputTokens' | 'maxTotalTokens' | 'maxLedgerEntries' | 'timeoutMs', number>>;
 }

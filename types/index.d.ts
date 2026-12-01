@@ -144,8 +144,15 @@ export interface HostPreparationContext {
     dispatchProvider?(reservation:{operationId:string}): void | Promise<unknown> };
 }
 export type SideEffectStatus = 'none' | 'known' | 'unknown';
-type TokenCoverage = 'known' | 'partial' | 'unknown';
+export type TokenCoverage = 'known' | 'partial' | 'unknown';
 type TaskUsageObservation = TaskJsonObject & {
+  /** Optional observed counts. Explicit zero is valid. Cached input is included in inputTokens. */
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
+  /** Actual binding dispatches: HTTP requests or Codex CLI invocations, including retries. */
+  readonly providerRequests?: number;
+  /** Per-field coverage over all actual dispatches. Partial counts include the known observations. */
   readonly tokenCoverage?: Readonly<Record<'inputTokens' | 'outputTokens' | 'cachedInputTokens', TokenCoverage>>;
 };
 interface ExecutionObservations { readonly events: readonly TaskJsonObject[]; readonly usage?: TaskUsageObservation }
