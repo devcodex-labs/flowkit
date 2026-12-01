@@ -1,7 +1,7 @@
 import {buildCoordinator} from './coordinator.mjs';
 import {compileInteractive} from './compile.mjs';
-import {createSqliteCheckpointStore,sqliteAdminTerminate,sqliteOperationLedger,sqliteArtifactLedger} from './sqlite-store.mjs';
-import {hasStepFrame,isInteractiveStage,isHumanProof,publishedInteractivePending,parallelPendingEntries,laneRequestIds} from './protocol.mjs';
+import {createSqliteCheckpointStore,sqliteAdminTerminate,sqlitePauseControl,sqliteOperationLedger,sqliteArtifactLedger} from './sqlite-store.mjs';
+import {hasStepFrame,isInteractiveStage,isHumanProof,publishedInteractivePending,parallelPendingEntries,laneRequestIds,userPauseActive} from './protocol.mjs';
 import {assertSHA256,canonicalBytes,safeJSONSnapshot,sha256Bytes} from './canonical.mjs';
 import {verifyGraphSnapshot} from '../compiler/graph-snapshot.mjs';
 import {loadInteractiveProgram} from './load.mjs';
@@ -12,6 +12,7 @@ const authCallbacks=new WeakMap();
 const operationLedgers=new WeakMap();
 const artifactLedgers=new WeakMap();
 const cancellableStores=new WeakMap();
+const pauseStores=new WeakMap();
 const forkStores=new WeakMap();
 const adminCallbacks=new WeakMap();
 const hash=value=>sha256Bytes(canonicalBytes(value));
@@ -217,6 +218,7 @@ export function createSqliteInteractivePersistence(file,{namespace}={}) {
   const artifacts=backend[sqliteArtifactLedger];
   artifactLedgers.set(store,artifacts);
   cancellableStores.set(store,backend[sqliteAdminTerminate]);
+  pauseStores.set(store,backend[sqlitePauseControl]);
   function operation(action, fields, readOrWrite, optional=[]) {
     return async (input,auth) => {
       const snapshot=safeJSONSnapshot(input);
@@ -360,7 +362,7 @@ function executionStore(store,registry) {
       } catch (error) {
         if (['FK_I_CHECKPOINT_CAPACITY','FK_I_INVALID_TRANSITION','FK_I_INVALID_RECEIPT',
           'FK_I_TERMINAL_IMMUTABLE','FK_I_REVISION_EXHAUSTED','FK_I_RUN_NOT_FOUND','FK_I_HOST_DENIED',
-          'FK_I_OPERATION_CHANGED','FK_I_RUN_DEADLINE'].includes(error?.code)) throw error;
+          'FK_I_OPERATION_CHANGED','FK_I_RUN_DEADLINE','FK_I_RUN_PAUSED'].includes(error?.code)) throw error;
         if (error?.code==='FK_I_STALE_RECEIPT' && artifactLedgers.has(store)) throw error;
         let saved,latest;
         try {
@@ -453,9 +455,10 @@ async function readRunView(input,options) {
   options=operationOptions(options);
   const {ref,callbacks,persisted,graph}=await viewerTarget(input,options,'viewer:read');
   const cp=decodeCheckpoint(persisted);
+  const paused=userPauseActive(cp)&&!['succeeded','failed','errored','cancelled'].includes(cp.status);
   const scopes=cp.parallel?new Map(parallelPendingEntries(cp.parallel).map(entry=>[entry.pending.requestId,pendingScope(entry)])):null;
   const pending=[];
-  for (const task of persisted.pending) {
+  for (const task of paused?[]:persisted.pending) {
     if (!await allowsPending(callbacks,options.auth,persisted,task)) continue;
     pending.push({nodeId:task.nodeId,kind:task.kind,activation:task.activation,attempt:task.attempt,
       requestId:task.requestId,scope:scopes?.get(task.requestId)??[]});
@@ -468,9 +471,10 @@ async function readRunView(input,options) {
     } catch (error) {if (error.code!=='FK_I_HOST_DENIED') throw error;}
   }
   await checkAccess(options,'viewer:read',ref);
+  const pauseReason=paused?pauseControl(options,cp.runId,cp.revision).reason(cp.runId,cp.revision):cp.pauseReason;
   return safeJSONSnapshot({schemaVersion:1,graphDigest:graph.graphDigest,artifactHash:cp.artifactHash,
-    namespace:cp.namespace,runId:cp.runId,revision:cp.revision,status:cp.status,pending,
-    ...(cp.pauseReason?{pauseReason:cp.pauseReason}:{}),
+    namespace:cp.namespace,runId:cp.runId,revision:cp.revision,status:paused?'paused':cp.status,pending,
+    ...(pauseReason?{pauseReason}:{}),...(paused?{userPauseRevision:cp.userPause.revision}:{}),
     ...(publicOutput===undefined?{}:{publicOutput})});
 }
 
@@ -624,7 +628,10 @@ async function publicFrame(frame,options,callbacks) {
   if (frame.acceptedRevision!==undefined) {
     output.acknowledgement={acceptedRevision:frame.acceptedRevision,repeated:frame.duplicate};
   }
-  if (status==='waiting') {
+  if (frame.userPauseRevision!==undefined) {
+    output.pauseReason=pauseControl(options,runId,revision).reason(runId,revision);
+    output.userPauseRevision=frame.userPauseRevision;
+  } else if (status==='waiting') {
     const checkpoint=await options.store.load(runId);
     if (checkpoint?.namespace!==options.auth.namespace || checkpoint.revision!==revision
       || checkpoint.status!=='waiting' || !checkpoint.pending.length) throw uncertain();
@@ -851,6 +858,41 @@ export async function resume(runId,runtime,options) {
   options=operationOptions(options);
   const coordinator=bind(runtime,options);
   const callbacks=await checkAccess(options,'run:resume',{runId});
+  return publicFrame(await coordinator.resume({runId}),options,callbacks);
+}
+
+function pauseControl(options,runId,revision) {
+  if (typeof runId!=='string' || !runId || runId.length>256 || !Number.isSafeInteger(revision) || revision<0) {
+    throw fail('FK_I_INVALID_OPERATION','invalid Run pause control request');
+  }
+  const control=pauseStores.get(options.store);
+  if (!control) throw fail('FK_I_BINDING_MISSING','Store does not support atomic Run pause control');
+  return control;
+}
+
+/** Close execution admission without replacing the current Pending or receipt. */
+export async function pauseInteractiveRun(runId,expectedRevision,options) {
+  options=operationOptions(options);
+  const control=pauseControl(options,runId,expectedRevision);
+  const callbacks=await checkAccess(options,'run:pause',{runId,revision:expectedRevision});
+  const cp=control.change(runId,expectedRevision,options.auth.subjectId,hash(options.policy),false);
+  if (['succeeded','failed','errored','cancelled'].includes(cp.status)) {
+    const frame=terminalFrame(runId,cp.revision,cp.status,cp.terminal);
+    if (cp.cancelledRequests?.length) frame.cancelledRequests=[...cp.cancelledRequests];
+    return frame;
+  }
+  return publicFrame({runId,revision:cp.revision,status:'paused',userPauseRevision:cp.userPause.revision,
+    cancelledRequests:cp.cancelledRequests},options,callbacks);
+}
+
+/** Reopen only the specified user pause under current Host authorization. */
+export async function resumePausedInteractiveRun(runId,userPauseRevision,runtime,options) {
+  options=operationOptions(options);
+  const control=pauseControl(options,runId,userPauseRevision);
+  const callbacks=await checkAccess(options,'run:resume-paused',{runId,revision:userPauseRevision});
+  const coordinator=bind(runtime,options);
+  await coordinator.load({runId});
+  control.change(runId,userPauseRevision,options.auth.subjectId,hash(options.policy),true);
   return publicFrame(await coordinator.resume({runId}),options,callbacks);
 }
 

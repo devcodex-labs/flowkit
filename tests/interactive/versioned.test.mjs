@@ -13,7 +13,8 @@ import {canonicalBytes,sha256Bytes} from '../../src/interactive/canonical.mjs';
 import {
   compileInteractive,complete,cancelInteractiveRun,createInteractiveAdminContext,createInteractiveHostContext,
   createInteractiveCoordinator,
-  createSqliteCheckpointStore,createSqliteInteractivePersistence,forkInteractiveRun,listInteractiveForkPoints,resume,start,
+  createSqliteCheckpointStore,createSqliteInteractivePersistence,forkInteractiveRun,listInteractiveForkPoints,
+  pauseInteractiveRun,resumePausedInteractiveRun,reserveInteractiveDispatch,resume,start,
 } from '../../src/interactive/index.mjs';
 
 const ns='p0a-compatible';
@@ -463,6 +464,123 @@ test('Host cancellation fences new claims and leaves prior claims available for 
   assert.deepEqual(await resume(pending.runId,runtime,f.options),cancelled);
 });
 
+test('P2 user pause wins a pending claim race and differs from cancellation',async t=>{
+  const f=await fixture(t);
+  const file=path.join(f.dir,'pause-pending.workflow.js');
+  await writeFile(file,`import {defineWorkflow,action,terminal} from '@devcodex-labs/flowkit/dsl';
+export default defineWorkflow({id:'pause-pending',name:'Pause pending',version:'1.0.0',nodes:[
+action('read',{name:'Read',action:'read',effect:'read-only',reads:[],writes:[],next:'done'}),
+terminal('done',{name:'Done',status:'succeeded'})
+]});`);
+  const authorize=({action,subjectId})=>!['run:pause','run:resume-paused'].includes(action)||subjectId==='operator';
+  const auth=context({subjectId:'operator',authorize,authorizeTask:()=>true});
+  const cfg={...f.options,auth,policy:{...policy,capabilityStage:'P2',bindingManifest:{}}};
+  const waiting=await start(file,{}, {},cfg), {runId,revision}=waiting, [task]=waiting.pending;
+  const claim={runId,requestId:task.requestId,operationKey:task.task.operationKey,inputHash:sha256Bytes(canonicalBytes(task.task))};
+  const worker=createSqliteInteractivePersistence(f.file,{namespace:ns});
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const workerAuth=context({authorizeTask:async()=>{entered.resolve();await release.promise;return true;}});
+  const claimOutcome=worker.operationController.claim(claim,workerAuth).then(result=>result,error=>error.code);
+  await entered.promise;
+  let paused;
+  try {
+    await assert.rejects(pauseInteractiveRun(runId,revision,{...cfg,auth:context({authorize})}),{code:'FK_I_HOST_DENIED'});
+    paused=await pauseInteractiveRun(runId,revision,cfg);
+  } finally {release.resolve();await claimOutcome;worker.close();}
+  assert.equal(await claimOutcome,'FK_I_RUN_PAUSED');
+  assert.equal(paused.status,'paused');
+  assert.equal(paused.pauseReason,'user-requested');
+  assert.equal(paused.userPauseRevision,revision+1);
+  assert.deepEqual(paused.pending,[]);
+  assert.deepEqual(await pauseInteractiveRun(runId,revision,cfg),paused);
+  assert.deepEqual(await start(file,{}, {},cfg),paused);
+  assert.deepEqual(await resume(runId,{},cfg),paused);
+  assert.equal((await cfg.store.load(runId)).pending[0].requestId,task.requestId);
+  assert.deepEqual(await cfg.operationController.list({runId},auth),[]);
+  await assert.rejects(resumePausedInteractiveRun(runId,paused.userPauseRevision,{}, {...cfg,auth:context({authorize})}),
+    {code:'FK_I_HOST_DENIED'});
+  const reopened=await resumePausedInteractiveRun(runId,paused.userPauseRevision,{},cfg);
+  assert.equal(reopened.pending[0].requestId,task.requestId);
+  assert.deepEqual(await resumePausedInteractiveRun(runId,paused.userPauseRevision,{},cfg),reopened);
+  await assert.rejects(pauseInteractiveRun(runId,revision,cfg),{code:'FK_I_CAS_CONFLICT'});
+  const again=await pauseInteractiveRun(runId,reopened.revision,cfg);
+  await assert.rejects(resumePausedInteractiveRun(runId,paused.userPauseRevision,{},cfg),{code:'FK_I_CAS_CONFLICT'});
+  const cancelled=await cancelInteractiveRun(runId,'OPERATOR_CANCEL',cfg);
+  assert.equal(cancelled.status,'cancelled');
+  assert.ok(cancelled.cancelledRequests.includes(task.requestId));
+  assert.deepEqual(await resumePausedInteractiveRun(runId,again.userPauseRevision,{},cfg),cancelled);
+  await assert.rejects(cfg.operationController.claim(claim,auth),{code:'FK_I_STALE_RECEIPT'});
+});
+
+test('P2 user pause retains parallel operation claims and late receipts across SQLite reopen',async t=>{
+  const f=await fixture(t);
+  const file=path.join(f.dir,'pause-parallel.workflow.js');
+  await writeFile(file,`import {defineWorkflow,parallel,verification,action,terminal} from '@devcodex-labs/flowkit/dsl';
+export default defineWorkflow({id:'pause-parallel',name:'Pause parallel',version:'1.0.0',nodes:[
+parallel('work',{name:'Work',branchMode:'subflow',branches:['write','read'],join:{strategy:'all_succeeded',next:'done'}}),
+action('write',{name:'Write',action:'external-write',effect:'write',reads:[],writes:['receipt'],next:'check'}),
+verification('check',{name:'Check',verifier:'check-write',onSuccess:'done',onFailure:'failed'}),
+action('read',{name:'Read',action:'read',effect:'read-only',reads:[],writes:[],next:'done'}),
+terminal('failed',{name:'Failed',status:'failed'}),
+terminal('done',{name:'Done',status:'succeeded'})
+]});`);
+  let canResume=true;
+  const auth=context({authorize:({action})=>action!=='run:resume-paused'||canResume,authorizeTask:()=>true});
+  const cfg={...f.options,auth,policy:{...policy,capabilityStage:'P2',bindingManifest:{}}};
+  const waiting=await start(file,{}, {},cfg), {runId}=waiting;
+  const original=await cfg.store.load(runId);
+  const claimFor=nodeId=>{
+    const task=waiting.pending.find(item=>item.nodeId===nodeId);
+    const inputHash=sha256Bytes(canonicalBytes(task.task));
+    return {runId,requestId:task.requestId,operationKey:task.task.operationKey,inputHash,
+      ...(nodeId==='write'?{businessKey:inputHash}:{})};
+  };
+  const write=claimFor('write'), read=claimFor('read');
+  for (const claim of [write,read]) assert.equal((await cfg.operationController.claim(claim,auth)).claimed,true);
+  const paused=await pauseInteractiveRun(runId,waiting.revision,cfg);
+  assert.equal(paused.pauseReason,'reconciliation');
+  assert.deepEqual(paused.pending,[]);
+  assert.equal((await cfg.operationController.claim(write,auth)).claimed,false);
+  const submit=(claim,result)=>({kind:'action',runId,requestId:claim.requestId,operationKey:claim.operationKey,
+    outcome:'succeeded',result});
+  const writeResult={set:{receipt:'upstream-write'}}, readResult={set:{}};
+  await assert.rejects(complete(submit(write,writeResult),{},cfg),{code:'FK_I_INVALID_OPERATION'});
+  f.closePersistence();
+  const reopened=createSqliteInteractivePersistence(f.file,{namespace:ns});
+  try {
+    const options={...cfg,...reopened};
+    assert.deepEqual(await resume(runId,{},options),paused);
+    assert.equal((await options.operationController.load({runId,operationKey:write.operationKey},auth)).settlement,null);
+    const settle=(claim,effect,result)=>options.operationController.settle({
+      runId,operationKey:claim.operationKey,inputHash:claim.inputHash,evidenceHash:claim.inputHash,effect,result},auth);
+    await settle(write,'applied',writeResult);
+    const written=await complete(submit(write,writeResult),{},options);
+    assert.equal(written.pauseReason,'reconciliation');
+    const checkpoint=await options.store.load(runId);
+    assert.deepEqual(checkpoint.program,original.program);
+    assert.deepEqual(checkpoint.policyIdentity,original.policyIdentity);
+    assert.deepEqual(checkpoint.pending.map(task=>task.requestId),[read.requestId]);
+    assert.equal((await complete(submit(write,writeResult),{},options)).acknowledgement.repeated,true);
+    await settle(read,'no-effect',readResult);
+    const settled=await complete(submit(read,readResult),{},options);
+    assert.deepEqual(settled.pending,[]);
+    assert.equal(settled.pauseReason,'user-requested');
+    assert.equal(settled.userPauseRevision,paused.userPauseRevision);
+    canResume=false;
+    await assert.rejects(resumePausedInteractiveRun(runId,paused.userPauseRevision,{},options),{code:'FK_I_HOST_DENIED'});
+    canResume=true;
+    assert.equal((await resume(runId,{},options)).revision,settled.revision);
+    const check=await resumePausedInteractiveRun(runId,paused.userPauseRevision,{},options);
+    assert.equal(check.runId,runId);
+    assert.deepEqual(check.pending.map(task=>task.nodeId),['check']);
+    const done=await complete({kind:'verification',runId,requestId:check.pending[0].requestId,
+      outcome:'succeeded',result:{passed:true}}, {},options);
+    assert.equal(done.status,'succeeded');
+    assert.equal((await auth.readTerminalResult(done.resultRef,options)).state.receipt,'upstream-write');
+    assert.equal((await options.operationController.list({runId},auth)).length,2);
+  } finally {reopened.close();}
+});
+
 test('P1 publishes independent Pending and commits all patches only after the last success',async t=>{
   const f=await fixture(t);
   const file=path.join(f.dir,'parallel-success.workflow.js');
@@ -701,6 +819,25 @@ terminal('done',{name:'Done',status:'succeeded'})
     {code:'FK_I_OPERATION_CONFLICT'});
   assert.equal((await cfg.operationController.claim(newClaim,cfg.auth)).claimed,true);
   assert.equal((await cfg.operationController.claim(newClaim,cfg.auth)).claimed,false);
+
+  const pauseCfg={...retryCfg,startKey:'pause-retry',policy:{...retryCfg.policy,capabilityStage:'P2'}};
+  const pauseStart=await start(file,callbacks,{},pauseCfg);
+  const [pauseLeft,pauseRight]=pauseStart.pending;
+  const reservation={runId:pauseStart.runId,requestId:pauseRight.requestId,operationId:'before-pause'};
+  const reserved=await reserveInteractiveDispatch(reservation,callbacks,pauseCfg);
+  const beforePause=await pauseCfg.store.load(pauseStart.runId);
+  const stopped=await pauseInteractiveRun(pauseStart.runId,beforePause.revision,pauseCfg);
+  assert.deepEqual(await reserveInteractiveDispatch(reservation,callbacks,pauseCfg),reserved);
+  await assert.rejects(reserveInteractiveDispatch({...reservation,operationId:'after-pause'},callbacks,pauseCfg),
+    {code:'FK_I_RUN_PAUSED'});
+  const savedPaused=await complete({runId:pauseStart.runId,requestId:pauseLeft.requestId,kind:'agent',
+    outcome:'failed',error:permittable},callbacks,pauseCfg);
+  assert.deepEqual(savedPaused.pending,[]);
+  assert.equal(savedPaused.userPauseRevision,stopped.userPauseRevision);
+  assert.deepEqual((await pauseCfg.store.load(pauseStart.runId)).pending.map(task=>task.requestId),[pauseRight.requestId]);
+  const retryResumed=await resumePausedInteractiveRun(pauseStart.runId,stopped.userPauseRevision,callbacks,pauseCfg);
+  assert.equal(retryResumed.pending.find(item=>item.nodeId==='left').attempt,2);
+  assert.equal(retryResumed.pending.find(item=>item.nodeId==='right').requestId,pauseRight.requestId);
 
   let enteredRetry, releaseRetry;
   const entered=new Promise(resolve=>{enteredRetry=resolve;});

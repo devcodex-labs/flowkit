@@ -54,6 +54,7 @@ export function encodeCheckpoint(cp) {
     execution:{blockId:cp.blockId,phase,activationSeq:cp.activationSeq,agentStepCounter:cp.agentStepCounter??cp.activationSeq,
       controlStack:phase==='finished'?[]:cp.controlStack,contextError:cp.contextError??null,
       ...(cp.businessDeadlineMs===undefined?{}:{businessDeadlineMs:cp.businessDeadlineMs}),
+      ...(cp.userPause?{userPause:cp.userPause}:{}),
       ...(cp.candidate?.activityDeadlineMs===undefined?{}:{activityDeadlineMs:cp.candidate.activityDeadlineMs}),
       ...(cp.taskContext?{taskContext:cp.taskContext}:{}),
       ...(cp.regionCounters?{regionCounters:cp.regionCounters}:{}),
@@ -109,7 +110,7 @@ export function decodeCheckpoint(cp) {
     || !keys(cp.policyIdentity,['id','version','policyHash','bindingManifestHash'],['skillManifestHash'])
     || ![cp.policyIdentity.id,cp.policyIdentity.version].every(text)
     || !keys(cp.execution,['blockId','phase','activationSeq','agentStepCounter','controlStack','contextError'],
-      ['taskContext','regionCounters','skillSnapshot','parallel','cancelledRequests','unavailableParallelKeys','businessDeadlineMs','activityDeadlineMs'])
+      ['taskContext','regionCounters','skillSnapshot','parallel','cancelledRequests','unavailableParallelKeys','businessDeadlineMs','activityDeadlineMs','userPause'])
     || !text(cp.execution.blockId) || !phases.has(cp.execution.phase)
     || !count(cp.execution.activationSeq) || !count(cp.execution.agentStepCounter)
     || cp.execution.agentStepCounter>cp.execution.activationSeq
@@ -125,6 +126,9 @@ export function decodeCheckpoint(cp) {
     receivedSubmission,lastTransitionId}=cp;
   const {phase,blockId,controlStack,activationSeq,agentStepCounter,contextError}=execution;
   const parallel=execution.parallel;
+  if (execution.userPause!==undefined && (!keys(execution.userPause,['revision'],['resumed'])
+    || !count(execution.userPause.revision) || execution.userPause.revision<1 || execution.userPause.revision>revision
+    || execution.userPause.resumed!==undefined && (execution.userPause.resumed!==true || execution.userPause.revision===revision))) throw invalid();
   if (execution.unavailableParallelKeys!==undefined && (!Array.isArray(execution.unavailableParallelKeys)
     || execution.unavailableParallelKeys.some(key=>!text(key))
     || new Set(execution.unavailableParallelKeys).size!==execution.unavailableParallelKeys.length)) throw invalid();
@@ -245,6 +249,7 @@ export function decodeCheckpoint(cp) {
     candidate,receivedSubmission,lastTransitionId,stageCount:cp.limits.stageCount,receiptCount:cp.limits.receiptCount,
     ...(execution.taskContext?{taskContext:execution.taskContext}:{}),
     ...(execution.businessDeadlineMs===undefined?{}:{businessDeadlineMs:execution.businessDeadlineMs}),
+    ...(execution.userPause?{userPause:execution.userPause}:{}),
     ...(execution.regionCounters?{regionCounters:execution.regionCounters}:{}),
     ...(skillSnapshot?{skillSnapshot}:{}),
     ...(parallel?{parallel}:{}),

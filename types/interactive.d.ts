@@ -423,6 +423,7 @@ export type RunCheckpointV1 = {
   execution:{blockId:string;phase:'enter'|'prepare'|'dispatch-ready'|'awaiting'|'validate'|'commit'|'route'|'finished';
     activationSeq:number;agentStepCounter:number;controlStack:readonly Record<string,unknown>[];
     contextError:InteractiveContextError|null;
+    userPause?:{revision:number;resumed?:true};
     businessDeadlineMs?:number;
     activityDeadlineMs?:number;
     regionCounters?:Record<string,number>;
@@ -574,7 +575,7 @@ export interface InteractiveForkPoint {
 }
 export interface RunViewerSnapshot {
   schemaVersion:1;namespace:string;runId:string;artifactHash:string;graphDigest:string;revision:number;
-  status:InteractiveRunStatus;pauseReason?:string;publicOutput?:Record<string,unknown>;
+  status:InteractiveRunStatus;pauseReason?:string;userPauseRevision?:number;publicOutput?:Record<string,unknown>;
   pending:Array<{nodeId:string;kind:InteractiveStepKind;activation:number;attempt:number;requestId:string;
     scope:Array<{groupId:string;laneId:string}>}>;
 }
@@ -614,7 +615,9 @@ export interface InteractiveFrameV1 {
   terminal?:{nodeId:string;status:'succeeded'|'failed'};
   resultRef?:InteractiveTerminalResultRef;
   acknowledgement?:{requestId:string;acceptedRevision:number;repeated:boolean};
-  pauseReason?:'reconciliation';
+  pauseReason?:'reconciliation'|'user-requested';
+  /** Present during an active user pause, including while it is awaiting reconciliation. */
+  userPauseRevision?:number;
   cancelledRequests?:readonly string[];
   diagnostics?:readonly InteractiveDiagnostic[];
 }
@@ -622,7 +625,7 @@ export interface InteractiveFrameV1 {
 export declare function createInteractiveHostContext(options:{
   namespace:string;
   subjectId:string;
-  authorize(request:Readonly<{namespace:string;subjectId:string;action:'run:create'|'run:complete'|'run:resume'|'run:cancel'|'result:read'|
+  authorize(request:Readonly<{namespace:string;subjectId:string;action:'run:create'|'run:complete'|'run:resume'|'run:pause'|'run:resume-paused'|'run:cancel'|'result:read'|
     'run:fork'|'run:fork:redo-writes'|
     'viewer:read'|'viewer:events'|'viewer:output'|'viewer:artifacts'|'viewer:artifact-content'|'artifact:register'|'artifact:freeze'|
     'operation:claim'|'operation:read'|'operation:settle'|'operation:list'|'operation:compensate'|
@@ -701,6 +704,9 @@ export declare function start(source:string|TrustedProgramRefV1,runtime:Interact
 export declare function complete(submission:HostSubmissionV1,runtime:InteractiveRuntimeV1,
   options:InteractiveOptionsV1):Promise<InteractiveFrameV1>;
 export declare function resume(runId:string,runtime:InteractiveRuntimeV1,options:InteractiveOptionsV1):Promise<InteractiveFrameV1>;
+export declare function pauseInteractiveRun(runId:string,expectedRevision:number,options:InteractiveOptionsV1):Promise<InteractiveFrameV1>;
+export declare function resumePausedInteractiveRun(runId:string,userPauseRevision:number,runtime:InteractiveRuntimeV1,
+  options:InteractiveOptionsV1):Promise<InteractiveFrameV1>;
 export declare function listInteractiveForkPoints(input:{ref:RunViewerRef;nodeId:string;beforeRevision?:number},
   options:RunViewerOptions & {auth:TrustedHostContextV1}):Promise<{points:InteractiveForkPoint[];next:number|null}>;
 export declare function forkInteractiveRun(input:{source:RunViewerRef;revision:number;entryRevision:number;startKey:string;redoWrites:boolean},

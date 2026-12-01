@@ -20,6 +20,8 @@ export function attemptDeadlineExpired(cp, now=Date.now()) {
   return !cp.parallel && (cp.candidate?.activityDeadlineMs ?? prepared?.task.execution.deadlineMs)<=now;
 }
 
+export const userPauseActive = cp => cp.userPause !== undefined && !cp.userPause.resumed;
+
 export function publishedInteractivePending(checkpoint) {
   if (checkpoint.status!=='waiting') return [];
   if (checkpoint.parallel) return parallelPendingEntries(checkpoint.parallel).map(entry=>entry.pending);

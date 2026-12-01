@@ -1,5 +1,5 @@
 // Keep references on the reviewed documentation snapshot rather than the moving main branch.
-const documentationCommit = 'b0d649ddc6c30db22b7a136c8f3c273b395cac88';
+const documentationCommit = '7999cece612dc2230712cb4afd55f26fc215e90f';
 
 function document(id, page) {
   return {
@@ -16,7 +16,7 @@ function document(id, page) {
  * workflow runtime is created by FlowKit.
  */
 export const flowkitProvider = Object.freeze({
-  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.16',
+  schemaVersion: 1, providerId: 'flowkit', name: 'FlowKit', version: '1.0.17',
   description: 'Compile declarative JavaScript/TypeScript workflows and run them with an explicit host Runtime.',
   capabilities: [
     {

@@ -9,11 +9,12 @@ import {
 import {checkpointPolicy,decodeCheckpoint,encodeCheckpoint} from './checkpoint.mjs';
 import {prepareOperationLedger} from './operation-ledger.mjs';
 import {artifactTables,prepareArtifactLedger} from './artifact-ledger.mjs';
-import {isInteractiveStage,publishedInteractivePending,runDeadlineExpired,parallelPendingEntries,groupOwnsCompensation} from './protocol.mjs';
+import {isInteractiveStage,publishedInteractivePending,runDeadlineExpired,parallelPendingEntries,groupOwnsCompensation,userPauseActive} from './protocol.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'errored', 'cancelled']);
 const STATUSES = new Set(['running', 'waiting', 'paused', ...TERMINAL]);
 export const sqliteAdminTerminate=Symbol('SQLite admin terminate');
+export const sqlitePauseControl=Symbol('SQLite user pause control');
 export const sqliteHostTrust=Symbol('SQLite Host trust');
 export const sqliteOperationLedger=Symbol('SQLite workflow operation ledger');
 export const sqliteArtifactLedger=Symbol('SQLite workflow artifact ledger');
@@ -245,6 +246,8 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
       (compensation_key IS NOT NULL OR ? AND effect='applied' AND compensation_plan IS NOT NULL)) LIMIT 1`);
   const journalById = db.prepare('SELECT * FROM fk_i_journal WHERE namespace = ? AND run_id = ? AND transition_id = ?');
   const pendingOperationEffects=db.prepare('SELECT effect FROM fk_i_operations WHERE namespace=? AND run_id=? AND request_id=?');
+  const unsettledOperations=db.prepare(`SELECT 1 FROM fk_i_operations WHERE namespace=? AND run_id=?
+    AND (effect IS NULL OR compensation_key IS NOT NULL AND compensation_evidence_hash IS NULL) LIMIT 1`);
   const addAdminEvent=db.prepare(`INSERT INTO fk_i_admin_events
     (namespace,run_id,transition_id,admin_subject_id,reason_code,created_at) VALUES (?,?,?,?,?,?)`);
   const registerKey=db.prepare('INSERT OR IGNORE INTO fk_i_host_policy_keys VALUES (?,?,?)');
@@ -385,15 +388,37 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
     return digest;
   }
 
+  function writeControl(current,next,kind,eventDigest,proposalDigest) {
+    const {runId,revision,blockId,artifactHash}=current;
+    const transitionId=digest([namespace,runId,revision,blockId,eventDigest,artifactHash,proposalDigest]);
+    const transition={namespace,runId,transitionId,fromRevision:revision,toRevision:next.revision,
+      fromBlockId:blockId,toBlockId:TERMINAL.has(next.status)?null:next.blockId,programHash:artifactHash,
+      eventDigest,proposalDigest,committedAt:new Date().toISOString()};
+    next.lastTransitionId=transitionId;
+    const bytes=boundedCheckpointBytes(encodeCheckpoint(next)), checkpointHash=sha256Bytes(bytes);
+    if (!TERMINAL.has(next.status) && bytes.byteLength>MAX_ACTIVE_CHECKPOINT_BYTES) {
+      throw failure('FK_I_CHECKPOINT_CAPACITY','nonterminal Checkpoint reserve exhausted');
+    }
+    const previous=latest.get(namespace,runId);
+    if (updateRun.run(next.revision,bytes.toString('utf8'),checkpointHash,namespace,runId,revision).changes!==1) {
+      throw failure('FK_I_CAS_CONFLICT','revision changed during Run control transaction');
+    }
+    appendJournal(runId,next.revision,transitionId,checkpointHash,previous.entry_hash,{kind,transition});
+    return transition;
+  }
+
   return Object.freeze({
     namespace,
     close() { db.close(); },
     [sqliteOperationLedger]: prepareOperationLedger(db,namespace,{
       transaction,
-      assertDispatch(runId,requestId,inputHash,operationKey,businessKey,compensationPlan) {
+      assertDispatch(runId,requestId,inputHash,operationKey,businessKey,compensationPlan,alreadyClaimed) {
         identifier(runId,'runId');
         identifier(requestId,'requestId');
         const current=decodeRow(read.get(namespace,runId));
+        if (current && !TERMINAL.has(current.status) && userPauseActive(current) && !alreadyClaimed) {
+          throw failure('FK_I_RUN_PAUSED','Run is fenced against new operation claims');
+        }
         const pending=current&&publishedInteractivePending(current).find(task=>task.requestId===requestId);
         if (!pending || !['action','agent'].includes(pending.kind)) {
           throw failure('FK_I_STALE_RECEIPT','Operation dispatch requires the current Pending');
@@ -426,9 +451,12 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
         }
         return {readOnly};
       },
-      assertCompensable(runId,requestId) {
+      assertCompensable(runId,requestId,alreadyClaimed) {
         const current=decodeRow(read.get(namespace,runId));
         if (current?.status==='cancelled') return;
+        if (current && userPauseActive(current) && !alreadyClaimed) {
+          throw failure('FK_I_RUN_PAUSED','Run is fenced against new compensation claims');
+        }
         const group=current?.parallel;
         if (!groupOwnsCompensation(group,requestId)) {
           throw failure('FK_I_OPERATION_CONFLICT','Compensation is limited to sealed losers or cancelled Runs');
@@ -460,6 +488,41 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
       },
     }),
     [sqliteArtifactLedger]:businessArtifacts,
+    [sqlitePauseControl]:Object.freeze({
+      change(runId,expected,subjectId,policyHash,resume) {
+        identifier(runId,'runId');
+        identifier(subjectId,'subjectId');
+        return transaction('write',()=>{
+          const current=decodeRow(read.get(namespace,runId));
+          if (!current) throw failure('FK_I_HOST_DENIED','Run is not accessible');
+          if (current.policyHash!==policyHash) throw failure('FK_I_POLICY_MISMATCH','Run policy differs');
+          assertActive(policyHash);
+          const saved=current.userPause;
+          const repeatPause=userPauseActive(current) && saved.revision===expected+1;
+          if (resume ? saved?.revision!==expected : !repeatPause && current.revision!==expected) {
+            throw failure('FK_I_CAS_CONFLICT','Run pause request revision differs');
+          }
+          if (TERMINAL.has(current.status) || (resume ? saved.resumed : userPauseActive(current))) return current;
+          if (current.revision>=Number.MAX_SAFE_INTEGER) throw failure('FK_I_REVISION_EXHAUSTED','revision range exceeded');
+          const revision=current.revision+1;
+          const userPause=resume?{revision:saved.revision,resumed:true}:{revision};
+          const next={...current,revision,userPause};
+          const kind=resume?'run-resume-paused':'run-pause';
+          writeControl(current,next,kind,digest({kind,subjectId,expected}),digest({kind,userPause}));
+          return next;
+        });
+      },
+      reason(runId,revision) {
+        return transaction('read',()=>{
+          const current=decodeRow(read.get(namespace,runId));
+          if (!current || current.revision!==revision || !userPauseActive(current) || TERMINAL.has(current.status)) {
+            throw failure('FK_I_STORE_UNCERTAIN','Run pause view changed');
+          }
+          return current.pauseReason==='reconciliation'||unsettledOperations.get(namespace,runId)
+            ?'reconciliation':'user-requested';
+        });
+      },
+    }),
     [sqliteAdminTerminate](runId,reason,subjectId,policyHash) {
       identifier(runId,'runId');
       identifier(subjectId,'subjectId');
@@ -479,18 +542,8 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
         const kind=admin?'admin-terminate':'run-cancel';
         const eventDigest=digest({kind,subjectId,reason});
         const proposalDigest=digest({kind,status:'cancelled'});
-        const transitionId=digest([namespace,runId,current.revision,current.blockId,eventDigest,current.artifactHash,proposalDigest]);
-        const committedAt=new Date().toISOString();
-        const transition={namespace,runId,transitionId,fromRevision:current.revision,toRevision:next.revision,
-          fromBlockId:current.blockId,toBlockId:null,programHash:current.artifactHash,eventDigest,proposalDigest,committedAt};
-        next.lastTransitionId=transitionId;
-        const bytes=boundedCheckpointBytes(encodeCheckpoint(next)), checkpointHash=sha256Bytes(bytes);
-        const previous=latest.get(namespace,runId);
-        if (updateRun.run(next.revision,bytes.toString('utf8'),checkpointHash,namespace,runId,current.revision).changes!==1) {
-          throw failure('FK_I_CAS_CONFLICT','revision changed during admin transaction');
-        }
-        appendJournal(runId,next.revision,transitionId,checkpointHash,previous.entry_hash,{kind,transition});
-        if (admin) addAdminEvent.run(namespace,runId,transitionId,subjectId,reason,committedAt);
+        const transition=writeControl(current,next,kind,eventDigest,proposalDigest);
+        if (admin) addAdminEvent.run(namespace,runId,transition.transitionId,subjectId,reason,transition.committedAt);
         return next;
       });
     },
@@ -663,6 +716,12 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
         }
         assertCheckpoint(next, namespace, runId, expectedRevision + 1, row.artifact_hash);
         immutableIdentity(current, next);
+        if (current.userPause?.revision!==next.userPause?.revision || current.userPause?.resumed!==next.userPause?.resumed) {
+          throw failure('FK_I_INVALID_TRANSITION','Run pause requires management authorization');
+        }
+        if (userPauseActive(current) && journal?.kind!=='receipt-accepted' && !TERMINAL.has(next.status)) {
+          throw failure('FK_I_RUN_PAUSED','Run is fenced against execution transitions');
+        }
         next.lastTransitionId=transitionId.startsWith('sha256:') ? transitionId : digest(['store-cas',transitionId]);
         const persisted=encodeCheckpoint(next);
         const bytes=boundedCheckpointBytes(persisted);

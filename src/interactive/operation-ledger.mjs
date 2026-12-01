@@ -75,8 +75,8 @@ export function prepareOperationLedger(db, namespace, { transaction, assertDispa
         plan=canonicalBytes(compensationPlan).toString('utf8');
       }
       return transaction('write', () => {
-        const {readOnly}=assertDispatch(runId,requestId,inputHash,operationKey,businessKey,compensationPlan);
         const row=select.get(namespace,runId,operationKey);
+        const {readOnly}=assertDispatch(runId,requestId,inputHash,operationKey,businessKey,compensationPlan,!!row);
         const existing = record(row);
         if (existing) {
           if (existing.inputHash !== inputHash || existing.businessKey!==businessKey || row.compensation_plan!==(plan??null)) {
@@ -106,7 +106,7 @@ export function prepareOperationLedger(db, namespace, { transaction, assertDispa
       return transaction('write',()=>{
         const saved=select.get(namespace,runId,operationKey);
         if (saved?.effect!=='applied' || !saved.compensation_plan) throw conflict('compensation requires an applied operation and a pinned plan');
-        assertCompensable(runId,saved.request_id);
+        assertCompensable(runId,saved.request_id,!!saved.compensation_key);
         if (saved.compensation_key) return {claimed:false,...record(saved)};
         const key=compensationIdentity(saved);
         registerCompensation.run(key,namespace,runId,operationKey);

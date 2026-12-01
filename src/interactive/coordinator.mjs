@@ -3,7 +3,7 @@ import {MAX_INLINE_AGENT_RESULT_BYTES, canonicalBytes, safeJSONSnapshot, sha256B
 import {loadInteractiveProgram} from './load.mjs';
 import {checkpointPolicy} from './checkpoint.mjs';
 import {stepFrameRule} from '../compiler/interactive/validate-ir.mjs';
-import {hasStepFrame,isHumanProof,publishedInteractivePending,runDeadlineExpired,attemptDeadlineExpired,interactiveModeForStage,
+import {hasStepFrame,isHumanProof,publishedInteractivePending,runDeadlineExpired,attemptDeadlineExpired,interactiveModeForStage,userPauseActive,
   parallelPendingEntries,laneRequestIds} from './protocol.mjs';
 import {activityDeadline, assertPreparedProfessionalSkills, checkTaskDeadline, createBudget, during, prepareTaskV2,
   taskDeadlineSignal} from '../runtime/tasks.mjs';
@@ -222,6 +222,10 @@ function activityDeadlineField(pending) {
 }
 
 function asPublicFrame(cp) {
+  if (userPauseActive(cp) && !FINISHED.has(cp.status)) {
+    return {namespace:cp.namespace,runId:cp.runId,status:'paused',revision:cp.revision,userPauseRevision:cp.userPause.revision,
+      ...(cp.cancelledRequests?.length?{cancelledRequests:cp.cancelledRequests}:{})};
+  }
   const {issuedRevision:_issuedRevision,...publicPending}=cp.pending??{};
   return copy({
     namespace:cp.namespace,runId:cp.runId,status:cp.status,revision:cp.revision,
@@ -1074,7 +1078,8 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
     scope.candidate={kind:stepKind,requestId,nodeId,attempt,submissionKind:kind,
       ...activityDeadlineField(active.pending),
       ...(success?{result:submission.result}:{failure:submission.failure}),validated:false};
-    const progress=await tickScopedGroup(cp,next,program,work);
+    // A pause preserves the receipt and its validation checkpoint without ticking sibling lanes.
+    const progress=userPauseActive(cp)?'ready':await tickScopedGroup(cp,next,program,work);
     publishScoped(cp,next,work,progress);
     if (work.retryRequests.has(requestId)) operationSafety='no-effect';
     next.receiptCount++;
@@ -1242,7 +1247,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       lane.status=code?'errored':'failed';
       lane.failure={outcome:lane.status,...(code?{code}:{}),...(error?{error}:{})};
       if (parallel.strategy==='all_succeeded') parallel.decision=lane.failure;
-      else if (!parallel.lanes.some(item=>item.status==='pending')) {
+      else if (!parallel.lanes.some(item=>item.status==='pending'||item.status==='ready')) {
         parallel.decision=parallel.lanes.find(item=>item.status==='errored')?.failure??{outcome:'failed'};
       }
     }
@@ -1251,6 +1256,11 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
     const effects=canRetry?await store.parallelEffects(cp.runId,[requestId]):[];
     if (canRetry && effects.some(effect=>effect.settlement?.effect!=='no-effect')) {
       rejectLane('FK_I_RECONCILIATION_PENDING');
+    } else if (canRetry && userPauseActive(cp)) {
+      lane.status='ready';
+      lane.attempt=attempt+1;
+      lane.reasons=evaluation.reasons;
+      operationSafety='no-effect';
     } else if (canRetry) {
       try {
         const prepared=await prepareLane(next,program,{...lane,attempt:attempt+1,reasons:evaluation.reasons},next.revision);
@@ -1281,7 +1291,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       if (cancelled.length) next.cancelledRequests=[...(next.cancelledRequests??[]),...cancelled];
     }
     parallel.receipt={requestId,nodeId,attempt,kind:stepKind,canonicalDigest:digest,acceptedRevision:next.revision};
-    next.status=parallel.decision?'running':'waiting';
+    next.status=!parallel.decision&&parallel.lanes.some(item=>item.status==='pending')?'waiting':'running';
     return casOrCapacityExit(cp,{runId:cp.runId,expectedRevision:cp.revision,nextCheckpoint:next,
       journalEntry:{kind:'receipt-accepted',stepKind,nodeId,attempt,requestId,digest,
         ...(subjectId?{subjectId}:{}),
@@ -1328,7 +1338,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       if (!cp) throw failure('FK_I_RUN_NOT_FOUND','run is not accessible in this namespace');
       if (cp.status==='cancelled' && cp.namespace===store.namespace && cp.policyHash===policyHash) return asPublicFrame(cp);
       const program=await loadPinned(cp);
-      if (FINISHED.has(cp.status)) return asPublicFrame(cp);
+      if (FINISHED.has(cp.status) || userPauseActive(cp)) return asPublicFrame(cp);
       if (runDeadlineExpired(cp) && cp.parallel && !cp.parallel.decision) {
         const expired=await expireParallelAgents(cp,true);
         if (expired.committed) count++;
@@ -1364,9 +1374,11 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       }
       if (cp.status==='waiting') {
         const expired=await expireParallelAgents(cp);
-        if (!expired) return asPublicFrame(cp);
-        if (expired.committed) count++;
-        continue;
+        if (expired) {
+          if (expired.committed) count++;
+          continue;
+        }
+        if (!cp.parallel?.lanes.some(lane=>lane.status==='ready')) return asPublicFrame(cp);
       }
       if (cp.status === 'paused' && cp.pauseReason!=='reconciliation') {
         if (!['stage-budget','skill-temporary'].includes(cp.pauseReason)) return asPublicFrame(cp);
@@ -1459,7 +1471,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       const cp=versioned ? await store.load(runId) : store.load(runId);
       if (cp.status==='cancelled' && cp.namespace===store.namespace && cp.policyHash===policyHash) return asPublicFrame(cp);
       const program=await loadPinned(cp);
-      if (FINISHED.has(cp.status) || cp.status==='waiting' || cp.status==='paused') {
+      if (FINISHED.has(cp.status) || cp.status==='waiting' || cp.status==='paused' || userPauseActive(cp)) {
         return asPublicFrame(cp);
       }
       const paused={...cp,revision:cp.revision+1,status:'paused',
@@ -1603,7 +1615,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       }
       if (cp.parallel) {
         if (inlineTooLarge) throw failure('FK_I_CHECKPOINT_CAPACITY','Parallel receipt is too large');
-        const expired=cp.parallel.structured ? null : await expireParallelAgents(cp);
+        const expired=cp.parallel.structured || userPauseActive(cp) ? null : await expireParallelAgents(cp);
         if (expired) continue;
         let persisted;
         try {
@@ -1701,6 +1713,7 @@ export function buildCoordinator({store, runtime, policy = {}, maxStagesPerCall 
       const reservations=cp.taskContext.reservations ?? [];
       const budget=createBudget(policySnapshot.taskPolicy ?? {},signal,{...cp.taskContext,deadlineMs});
       if (reservations.includes(key)) return budget.snapshot();
+      if (userPauseActive(cp)) throw failure('FK_I_RUN_PAUSED','Run is fenced against new dispatch reservations');
       budget.dispatchProvider();
       const {dispatches,providerRequests}=budget.snapshot();
       const next={...cp,revision:cp.revision+1,taskContext:{...cp.taskContext,dispatches,providerRequests,reservations:[...reservations,key]}};
