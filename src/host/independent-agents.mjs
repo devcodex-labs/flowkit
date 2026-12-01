@@ -89,8 +89,13 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
         if (other && (binding.subjectId === other.subjectId || binding.sessionId === other.sessionId || binding.workspaceRef === other.workspaceRef)) {
           throw new Error('An independent review execution subject, session and workspace are required');
         }
-        if (await useBinding(() => authorize({ scope, artifactHash, runId, nodeId,
-          subjectId: binding.subjectId, sessionId: binding.sessionId, workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, signal })) !== true) {
+        const authorized = await useBinding(() => {
+          const request = { scope, artifactHash, runId, nodeId, subjectId: binding.subjectId, sessionId: binding.sessionId,
+            workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, signal };
+          check();
+          return authorize(request);
+        });
+        if (authorized !== true) {
           throw new Error('Host denied the selected execution binding');
         }
         const result = await useBinding(() => {
@@ -98,18 +103,23 @@ export function createIndependentAgentAdapter({ scope, select, authorize, indepe
           const previous = sessions.get(session);
           if (previous !== undefined && previous !== owner) throw new Error('The selected Host session belongs to a different Run or Artifact');
           if (previous === undefined && sessions.size >= maxSessions) throw new Error('Host session binding budget is exhausted');
+          const boundEvent = { type: 'host-execution-bound', subjectId: binding.subjectId, sessionId: binding.sessionId,
+            workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, artifactHash, runId, nodeId };
+          const execute = binding.runAgentTask;
+          const args = [prepared, { ...context, signal }];
           check();
           sessions.set(session, owner);
-          events.push({ type: 'host-execution-bound', subjectId: binding.subjectId, sessionId: binding.sessionId,
-            workspaceRef: binding.workspaceRef, permissionRef: binding.permissionRef, artifactHash, runId, nodeId });
+          events.push(boundEvent);
           started = true;
-          return binding.runAgentTask(prepared, { ...context, signal });
+          return Reflect.apply(execute, binding, args);
         });
         check();
         if (!result || !Array.isArray(result.events) || !['succeeded', 'failed', 'cancelled'].includes(result.status)) {
           throw new Error('Host execution returned an invalid Agent result');
         }
-        return { ...result, events: [...events, ...result.events] };
+        const envelope = { ...result, events: [...events, ...result.events] };
+        check();
+        return envelope;
       } catch (error) {
         expire();
         if (signal.aborted && (!binding || typeof binding.cancel === 'function')) {

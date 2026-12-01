@@ -242,6 +242,48 @@ test('S2-09 expiry at the dispatch boundary leaves no session binding or bound e
   assert.equal(adapter.status().sessionBindings, 0);
 });
 
+test('S2-09 reading Host binding metadata cannot push execution past its deadline', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let reads = 0, dispatches = 0;
+  const adapter = createIndependentAgentAdapter({ scope: 'binding-metadata', authorize: () => true, limits: { maxSessions: 1 },
+    select: request => ({ ...binding(request),
+      get subjectId() {
+        if (request.runId === 'run-a' && ++reads === 3) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 35);
+          now += 35;
+        }
+        return request.runId;
+      },
+      async runAgentTask() {
+        assert.equal(this.sessionId, this.runId);
+        dispatches++;
+        return { status: 'succeeded', result: {}, events: [] };
+      } }) });
+  const expired = await adapter.runAgentTask(task('run-a'), { deadlineMs: now + 15 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(expired.failure?.code, 'agent-deadline');
+  assert.equal(dispatches, 0);
+  assert.deepEqual(expired.events, []);
+  assert.deepEqual(adapter.status(), { activeExecutions: 0, sessionBindings: 0 });
+  assert.equal((await adapter.runAgentTask(task('run-b'))).status, 'succeeded');
+  assert.equal(dispatches, 1);
+});
+
+test('S2-09 accepting an execution result rechecks expiry after reading the result envelope', async t => {
+  let now = Date.now();
+  const deadline = now + 10;
+  t.mock.method(Date, 'now', () => now);
+  const adapter = createIndependentAgentAdapter({ scope: 'result-envelope', authorize: () => true,
+    select: request => ({ ...binding(request), async runAgentTask() {
+      return { status: 'succeeded', result: {}, get events() { now = deadline; return []; } };
+    } }) });
+  const result = await adapter.runAgentTask(task(), { deadlineMs: deadline });
+  assert.equal(result.failure?.code, 'agent-deadline');
+  assert.equal(result.failure.sideEffectStatus, 'unknown');
+  assert.equal(Object.hasOwn(result, 'result'), false);
+});
+
 test('denied or missing Host binding never dispatches the selected subject', async () => {
   const denied = createIndependentAgentAdapter({ scope: 'project', authorize: () => false,
     select: async request => ({ ...binding(request), runAgentTask: async () => assert.fail('Unauthorized Agent') }) });
