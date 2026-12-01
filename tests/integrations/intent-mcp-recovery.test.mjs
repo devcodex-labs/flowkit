@@ -44,8 +44,11 @@ test('formal Intent invalid persisted baseline and interrupted reconfirmation pr
     ...await createSession(ports),
     intentRuntime: (await intent.execution.createSession(ports)).intentRuntime
   });
+  // This wrapper delegates Intent dispatch reporting and reports its fixture requests itself.
+  model.execution.reportsProviderDispatch = true;
   model.execution.request = async (input, context) => {
     if (input.flowkitIntentCandidate) return intent.execution.request(input, context);
+    context.onProviderDispatch?.('host-port');
     if (input.prepared?.task.node.id === 'proposal') {
       const goals = input.prepared.task.input.effectiveIntent.goals;
       return { status: 'succeeded', result: { rawText: JSON.stringify({
