@@ -99,7 +99,8 @@ test('I4 S45/S93/S94/S97: actual API adapter 429 retries charge each real guarde
       output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] });
   };
   f.options.execution.createSession = async ports => {
-    const adapter = createApiAgentAdapter({ scope: 'test', model: 'controlled-protocol-fixture', request: ports.request, retryDelaysMs: [0] });
+    const adapter = createApiAgentAdapter({ scope: 'test', model: 'controlled-protocol-fixture', request: ports.request,
+      retryDelaysMs: [0], limits: { maxTotalTokens: 100 } });
     return { intentRuntime: { parse: input => ports.request({ stage: 'intent', input }) }, runtime: { validateResult: () => [],
       async runAgentTask(prepared, hostContext) { const result = await adapter.runAgentTask(prepared, hostContext);
         if (result.status === 'succeeded') observed.add(prepared.task.execution.requestId); return result; } } };
@@ -111,6 +112,9 @@ test('I4 S45/S93/S94/S97: actual API adapter 429 retries charge each real guarde
   assert.equal(record.budget.used.requests, 5); assert.equal(Object.values(record.budget.reservations).filter(item => item.kind === 'request').length, 5);
   assert.deepEqual(record.budget.observedTokens, { inputTokens: 30, outputTokens: 15 });
   assert.equal(Object.values(record.budget.reservations).filter(item => item.usageStatus === 'unknown').length, 2);
+  const retry = Object.values(record.budget.reservations).find(item => item.provider?.httpStatus === 429);
+  assert.equal(retry.usageStatus, 'unknown');
+  assert.deepEqual(record.budget.tokenCoverage, { inputTokens: 'partial', outputTokens: 'partial', cachedInputTokens: 'unknown' });
 });
 
 test('I4 S96/S103: unknown writes survive abandon and block the same business operation in a new draft', async t => {

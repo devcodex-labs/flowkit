@@ -70,6 +70,9 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
   if (transport === 'codex-cli' && budget.maxOutputTokens !== undefined) {
     throw new TypeError('Codex CLI cannot send an explicit maxOutputTokens policy');
   }
+  if (transport === 'codex-cli' && !reportsProviderDispatch) {
+    throw new TypeError('Codex CLI requires an actual spawn dispatch report');
+  }
   const selected = new Map();
   for (const tool of tools) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(tool.name) || selected.has(tool.name) ||
@@ -118,13 +121,15 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
         check();
         if (remainingTokens() <= 0) fail('token-limit', 'API task token budget exhausted', sideEffects);
         if (budget.maxTotalTokens !== undefined &&
-            dispatches.some(({ usage }) => usage?.inputTokens === undefined || usage?.outputTokens === undefined)) {
+            dispatches.some(({ providerStatus, usage }) => providerStatus !== 'http-error' &&
+              (usage?.inputTokens === undefined || usage?.outputTokens === undefined))) {
           fail('token-usage-unknown', 'Host token budget requires observed input and output usage before continuing', sideEffects);
         }
       }
+      const tokenSummary = () => summarizeProviderTokens(dispatches.map(event => event.usage));
       function finalUsage() {
-        const { usage, tokenCoverage } = summarizeProviderTokens(dispatches.map(event => event.usage));
-        return { ...usage, toolCalls, providerRequests: dispatches.length, durationMs: Date.now() - started, tokenCoverage };
+        const { usage, ...coverage } = tokenSummary();
+        return { ...usage, toolCalls, providerRequests: dispatches.length, durationMs: Date.now() - started, ...coverage };
       }
 
       try {
@@ -153,33 +158,43 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             if (context.budget?.dispatchProvider) await during(signal, () => context.budget.dispatchProvider({
               operationId: dispatchId }));
             let dispatch;
-            const onProviderDispatch = (_transport, reservationId) => {
-              if (dispatch) return;
-              dispatch = { type: 'provider-response', dispatchId: reservationId ?? dispatchId, stage: task.node?.id ?? 'agent', transport,
-                request: dispatches.length + 1, ...observeProviderResponse(undefined, undefined, transport) };
-              dispatches.push(dispatch);
-              events.push(dispatch);
+            const onProviderDispatch = (reported, reservationId) => {
+              const actual = ['http', 'codex-cli'].includes(reported) ? reported : 'host-port';
+              if (!dispatch) {
+                dispatch = { type: 'provider-response', dispatchId: reservationId ?? dispatchId, stage: task.node?.id ?? 'agent',
+                  transport: actual, request: dispatches.length + 1, ...observeProviderResponse(undefined, undefined, actual) };
+                dispatches.push(dispatch);
+                events.push(dispatch);
+              }
+              if (actual !== transport) {
+                dispatch.expectedTransport = transport;
+                for (const key of ['status', 'httpStatus', 'requestId', 'responseId', 'traceId', 'model', 'responseStatus', 'invalidUsage']) {
+                  delete dispatch[key];
+                }
+                Object.assign(dispatch, observeProviderResponse(undefined, undefined, dispatch.transport));
+              }
+              return dispatch.expectedTransport === undefined;
             };
             response = await during(signal, () => {
               check();
-              if (!reportsProviderDispatch) onProviderDispatch();
+              if (!reportsProviderDispatch) onProviderDispatch(transport);
               return request(body, { signal, idempotencyKey: `${scope}:${task.execution.requestId}:${round}`,
                 ...(reportsProviderDispatch ? { onProviderDispatch, onProviderResponse(result, response) {
-                  if (dispatch) Object.assign(dispatch, observeProviderResponse(result, response, transport));
+                  if (dispatch && !dispatch.expectedTransport) Object.assign(dispatch, observeProviderResponse(result, response, transport));
                 } } : {}) });
             });
             event = dispatch;
-            if (!event) {
+            if (!event || event.expectedTransport) {
               await waitForCleanup(signal, () => response.body?.cancel()).catch(() => {});
-              fail('provider-dispatch-unobserved', 'Host request did not report a Provider dispatch', sideEffects);
+              if (!event) fail('provider-dispatch-unobserved', 'Host request did not report a Provider dispatch', sideEffects);
+              fail('provider-transport-mismatch', 'Reported Provider transport differs from the Host binding', sideEffects);
             }
             if (transport === 'http') event.status = response.status;
-            if (!event.responseStatus && !Object.keys(event.usage).length) {
+            if (!response.ok || !event.responseStatus && !Object.keys(event.usage).length) {
               Object.assign(event, observeProviderResponse(undefined, response, transport));
             }
-            if (![429, 500, 502, 503, 504].includes(response.status) || retry >= retryDelaysMs.length) break;
+            if (transport !== 'http' || ![429, 500, 502, 503, 504].includes(response.status) || retry >= retryDelaysMs.length) break;
             await waitForCleanup(signal, () => response.body?.cancel());
-            canContinue();
             await delay(retryDelaysMs[retry], undefined, { signal });
           }
           let result;
@@ -188,9 +203,12 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             if (error instanceof SyntaxError) fail('invalid-result', 'Provider response envelope is not valid JSON', sideEffects);
             throw error;
           }
-          if (!response.ok) fail('provider-error', `Provider returned HTTP ${response.status}`, sideEffects);
+          if (event.expectedTransport) fail('provider-transport-mismatch', 'Reported Provider transport differs from the Host binding', sideEffects);
+          if (!response.ok) fail('provider-error', transport === 'http' ? `Provider returned HTTP ${response.status}` :
+            'Codex CLI binding returned an unsuccessful response', sideEffects);
           Object.assign(event, observeProviderResponse(result, response, transport));
           check();
+          if (tokenSummary().overflowedTokens) fail('invalid-usage', 'Provider token usage exceeds the safe aggregate range', sideEffects);
           if (remainingTokens() < 0) fail('token-limit', 'API task token budget exceeded', sideEffects);
           if (event.invalidUsage) fail('invalid-usage', 'Provider returned invalid or conflicting token usage', sideEffects);
           if (event.providerStatus === 'truncated') fail('invalid-result', 'Provider output was truncated at its output token limit', sideEffects);

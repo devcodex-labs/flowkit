@@ -217,7 +217,7 @@ test('S1 a declared cumulative policy fences unknown continuations and exact exh
   let attempts = 0;
   const options = { scope: 'policy', model: 'fixture', retryDelaysMs: [0], limits: { maxTotalTokens: 15 } };
   const unknown = await createApiAgentAdapter({ ...options, request: async () => {
-    attempts++; return new Response(null, { status: 429 });
+    attempts++; return Response.json({ ...answer([call()]), usage: {} });
   } }).runAgentTask(prepared);
   assert.equal(unknown.failure.code, 'token-usage-unknown');
   assert.equal(unknown.usage.providerRequests, 1);
@@ -243,6 +243,151 @@ test('S1 the adapter retains a completed trusted receipt when the response body 
   assert.equal(result.events[0].providerStatus, 'completed');
   assert.equal(result.events[0].traceId, 'codex:bounded');
   assert.equal(result.usage.inputTokens + result.usage.outputTokens, 15);
+});
+
+test('R01 explicit cumulative budgets permit same-key HTTP 429 and 503 retries with honest coverage', async t => {
+  for (const status of [429, 503]) await t.test('HTTP ' + status, async () => {
+    const sent = [];
+    let cancelled = 0;
+    const adapter = createApiAgentAdapter({ scope: 'retry-policy', model: 'fixture', retryDelaysMs: [0],
+      limits: { maxTotalTokens: 100 },
+      async request(body, { idempotencyKey }) {
+        sent.push([idempotencyKey, body.max_output_tokens]);
+        if (sent.length === 1) {
+          return new Response(new ReadableStream({ cancel() { cancelled++; } }),
+            { status, headers: { 'x-request-id': 'failed-' + status } });
+        }
+        assert.equal(cancelled, 1);
+        return Response.json({ ...terminal(), usage: { input_tokens: 10, output_tokens: 1 } });
+      } });
+    const result = await adapter.runAgentTask(prepared);
+    assert.equal(result.status, 'succeeded', JSON.stringify(result.failure));
+    assert.deepEqual(sent, [['retry-policy:request-a:0', 100], ['retry-policy:request-a:0', 100]]);
+    assert.equal(result.usage.providerRequests, 2);
+    assert.deepEqual([result.usage.inputTokens, result.usage.outputTokens], [10, 1]);
+    assert.deepEqual(result.usage.tokenCoverage, { inputTokens: 'partial', outputTokens: 'partial', cachedInputTokens: 'unknown' });
+    assert.deepEqual(result.events.map(event => event.providerStatus), ['http-error', 'completed']);
+    assert.deepEqual(result.events[0].usage, {});
+    assert.equal(result.events[0].httpStatus, status);
+    assert.equal(result.events[0].requestId, 'failed-' + status);
+  });
+});
+
+test('R01 a successful model response with missing usage cannot start a tool continuation under explicit budget', async () => {
+  let attempts = 0, executions = 0;
+  const adapter = createApiAgentAdapter({ scope: 'retry-policy', model: 'fixture', limits: { maxTotalTokens: 100 },
+    tools: [{ name: 'inspect', description: 'Read', parameters: {}, sideEffect: 'read',
+      validate: () => [], execute: async () => { executions++; return {}; } }], authorizeTool: () => true,
+    async request() {
+      attempts++;
+      if (attempts === 1) return new Response(null, { status: 503 });
+      return Response.json({ ...answer([call()]), usage: { input_tokens: 10 } });
+    }, retryDelaysMs: [0] });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.failure.code, 'token-usage-unknown');
+  assert.equal(attempts, 2);
+  assert.equal(executions, 0);
+  assert.equal(result.events[1].providerStatus, 'completed');
+  assert.equal(result.usage.inputTokens, 10);
+  assert.equal(result.usage.tokenCoverage.inputTokens, 'partial');
+  assert.equal(result.usage.tokenCoverage.outputTokens, 'unknown');
+});
+
+test('R01 a complete success after retry budgets the next model round with its observed usage', async () => {
+  const caps = [];
+  const adapter = createApiAgentAdapter({ scope: 'retry-policy', model: 'fixture', limits: { maxTotalTokens: 100 }, retryDelaysMs: [0],
+    tools: [{ name: 'inspect', description: 'Read', parameters: {}, sideEffect: 'read',
+      validate: () => [], execute: async () => ({}) }], authorizeTool: () => true,
+    async request(body) {
+      caps.push(body.max_output_tokens);
+      if (caps.length === 1) return new Response(null, { status: 429 });
+      return Response.json({ ...(caps.length === 2 ? answer([call()]) : terminal()), usage: { input_tokens: 10, output_tokens: 1 } });
+    } });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(caps, [100, 100, 89]);
+  assert.equal(result.usage.providerRequests, 3);
+  assert.deepEqual([result.usage.inputTokens, result.usage.outputTokens], [20, 2]);
+  assert.equal(result.usage.tokenCoverage.inputTokens, 'partial');
+});
+
+test('R02 the adapter requires consistent transport evidence before accepting a business result', async t => {
+  for (const [transport, actual] of [['http', 'codex-cli'], ['codex-cli', 'http'], ['http', 'http'],
+    ['codex-cli', 'codex-cli'], ['codex-cli', undefined]]) await t.test(transport + '/' + actual, async () => {
+    let response;
+    const adapter = createApiAgentAdapter({ scope: 'transport', model: 'fixture', transport, reportsProviderDispatch: true,
+      limits: transport === 'http' ? { maxOutputTokens: 5 } : { maxTotalTokens: 100 },
+      async request(body, { onProviderDispatch, onProviderResponse }) {
+        assert.equal(Object.hasOwn(body, 'max_output_tokens'), transport === 'http');
+        assert.equal(body.max_output_tokens, transport === 'http' ? 5 : undefined);
+        const payload = { ...terminal(), id: 'fixture-provider-id', usage: { input_tokens: 10, output_tokens: 1 } };
+        response = Response.json(payload);
+        if (actual) {
+          onProviderDispatch(actual);
+          onProviderResponse(payload, response);
+        }
+        return response;
+      } });
+    const result = await adapter.runAgentTask(prepared);
+    assert.equal(response.bodyUsed, true);
+    if (actual === transport) {
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.events[0][actual === 'http' ? 'responseId' : 'traceId'], 'fixture-provider-id');
+    } else {
+      assert.equal(result.failure?.code, actual ? 'provider-transport-mismatch' : 'provider-dispatch-unobserved');
+      assert.equal(Object.hasOwn(result, 'result'), false);
+      assert.equal(result.usage.providerRequests, actual ? 1 : 0);
+      assert.equal(result.usage.tokenCoverage.inputTokens, 'unknown');
+      assert.equal(result.events[0]?.transport, actual);
+      if (actual) assert.deepEqual(result.events[0].usage, {});
+    }
+  });
+  assert.throws(() => createApiAgentAdapter({ scope: 'transport', model: 'fixture', transport: 'codex-cli', request() {} }),
+    /dispatch report/i);
+  assert.throws(() => createApiAgentAdapter({ scope: 'transport', model: 'fixture', transport: 'codex-cli',
+    reportsProviderDispatch: true, limits: { maxOutputTokens: 5 }, request() {} }), /cannot send/);
+});
+
+test('R03 unsafe aggregate fails while valid single-receipt counts remain observable', async () => {
+  let requests = 0;
+  const adapter = createApiAgentAdapter({ scope: 'overflow', model: 'fixture',
+    tools: [{ name: 'inspect', description: 'Read', parameters: {}, sideEffect: 'read',
+      validate: () => [], execute: async () => ({}) }], authorizeTool: () => true,
+    async request() {
+      const first = ++requests === 1;
+      return Response.json({ ...(first ? answer([call()]) : terminal()),
+        usage: { input_tokens: first ? Number.MAX_SAFE_INTEGER : 1, output_tokens: 0 } });
+    } });
+  const result = await adapter.runAgentTask(prepared);
+  assert.equal(result.failure?.code, 'invalid-usage');
+  assert.equal(result.usage.providerRequests, 2);
+  assert.equal(Object.hasOwn(result.usage, 'inputTokens'), false);
+  assert.equal(result.usage.outputTokens, 0);
+  assert.deepEqual(result.usage.overflowedTokens, ['inputTokens']);
+  assert.deepEqual(result.events.filter(event => event.type === 'provider-response').map(event => event.usage.inputTokens),
+    [Number.MAX_SAFE_INTEGER, 1]);
+});
+
+test('R03 nested cache depends on a valid reported input count or remains independently observable if missing', async () => {
+  for (const [tokens, known] of [
+    [{ input_tokens: -1, cached: 3 }, false],
+    [{ input_tokens: 0.5, cached: 0 }, false],
+    [{ input_tokens: Number.MAX_SAFE_INTEGER + 1, cached: 3 }, false],
+    [{ input_tokens: 1, cached: 2 }, false],
+    [{ input_tokens: 0, cached: 0 }, true],
+    [{ cached: 2 }, true]
+  ]) {
+    const { cached, ...input } = tokens;
+    const adapter = createApiAgentAdapter({ scope: 'nested-cache', model: 'fixture', async request() {
+      return Response.json({ ...terminal(), usage: { ...input, output_tokens: 0, input_tokens_details: { cached_tokens: cached } } });
+    } });
+    const result = await adapter.runAgentTask(prepared);
+    assert.equal(result.status, known ? 'succeeded' : 'failed');
+    assert.equal(result.usage.cachedInputTokens, known ? cached : undefined);
+    assert.equal(result.usage.outputTokens, 0);
+    assert.equal(result.usage.tokenCoverage.cachedInputTokens, known ? 'known' : 'unknown');
+    if (!known) assert.equal(result.failure.code, 'invalid-usage');
+  }
 });
 
 test('both prepared input and full request limits fail before invoking the Provider', async () => {

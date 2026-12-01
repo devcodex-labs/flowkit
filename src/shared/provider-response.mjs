@@ -4,7 +4,8 @@ const identity = value => typeof value === 'string' && /^[\w.:/-]{1,128}$/.test(
 
 export function observeProviderResponse(result, response, transport) {
   const usage = {}, invalidUsage = [];
-  const tokens = result?.usage;
+  const httpError = transport !== 'codex-cli' && response?.ok === false;
+  const tokens = httpError ? undefined : result?.usage;
   const cached = tokens?.input_tokens_details;
   for (const [field, sources] of [
     ['inputTokens', [[tokens, 'input_tokens']]],
@@ -15,13 +16,14 @@ export function observeProviderResponse(result, response, transport) {
     const values = sources.filter(([source, key]) => source && Object.hasOwn(source, key)).map(([source, key]) => source[key]);
     if (!values.length) continue;
     if (!values.every(value => validCount(value) && value === values[0]) ||
-        field === 'cachedInputTokens' && usage.inputTokens !== undefined && values[0] > usage.inputTokens) {
+        field === 'cachedInputTokens' && (invalidUsage.includes('inputTokens') ||
+          usage.inputTokens !== undefined && values[0] > usage.inputTokens)) {
       invalidUsage.push(field);
     } else usage[field] = values[0];
   }
   const refusal = Array.isArray(result?.output) && result.output.some(item =>
     item?.type === 'message' && Array.isArray(item.content) && item.content.some(part => part?.type === 'refusal'));
-  const status = response && !response.ok ? 'http-error' : refusal ? 'refused' :
+  const status = httpError ? 'http-error' : refusal ? 'refused' :
     result?.status === 'incomplete' ? (result.incomplete_details?.reason === 'max_output_tokens' ? 'truncated' : 'incomplete') :
     result?.status === 'completed' ? 'completed' : result?.status === 'failed' ? 'failed' : 'unknown';
   const requestId = identity(response?.headers.get('x-request-id'));
@@ -38,13 +40,15 @@ export function observeProviderResponse(result, response, transport) {
 }
 
 export function summarizeProviderTokens(observations) {
-  const usage = {}, tokenCoverage = {};
+  const usage = {}, tokenCoverage = {}, overflowedTokens = [];
   for (const field of tokenFields) {
     const counts = observations.map(item => item?.[field]).filter(validCount);
     const sum = counts.reduce((total, value) => total + value, 0);
-    const observed = counts.length && Number.isSafeInteger(sum);
+    const safe = Number.isSafeInteger(sum);
+    if (!safe) overflowedTokens.push(field);
+    const observed = counts.length && safe;
     if (observed) usage[field] = sum;
     tokenCoverage[field] = observed ? counts.length === observations.length ? 'known' : 'partial' : 'unknown';
   }
-  return { usage, tokenCoverage };
+  return { usage, tokenCoverage, ...(overflowedTokens.length ? { overflowedTokens } : {}) };
 }

@@ -111,17 +111,24 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
     });
     if (replay) return structuredClone(replay.value);
     let dispatched = false;
+    let dispatchUnobserved = false;
     let processingOutput = false;
-    let transport, provider;
+    let transport, provider, transportMismatch = false;
     const onProviderDispatch = value => {
-      if (dispatched) return;
+      const reported = value === 'http' || value === 'codex-cli' ? value : 'host-port';
+      if (dispatched && reported === transport) return;
+      const changed = dispatched && transport !== reported;
       dispatched = true;
-      transport = value === 'http' || value === 'codex-cli' ? value : 'host-port';
-      supplied.onProviderDispatch?.(transport, id);
+      transport ??= reported;
+      if (supplied.onProviderDispatch?.(reported, id) === false || changed) {
+        transportMismatch = true;
+        provider = undefined;
+      }
     };
     const onProviderResponse = (result, response) => {
       // A headers-only observation must preserve a result already reported by the binding.
-      if (!dispatched || result === undefined && provider !== undefined) return;
+      if (!dispatched || transportMismatch || result === undefined && provider !== undefined &&
+          (transport === 'codex-cli' || response?.ok !== false)) return;
       provider = observeProviderResponse(result, response, transport);
       supplied.onProviderResponse?.(result, response);
     };
@@ -134,13 +141,17 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
       receipt.usageStatus = tokenCoverage.inputTokens === 'known' && tokenCoverage.outputTokens === 'known'
         ? 'observed' : observed ? 'partial' : 'unknown';
       if (observed) receipt.usage = usage;
+      else delete receipt.usage;
       const observations = Object.values(turn.budget.reservations)
-        .filter(item => item.kind === 'request' && item.status !== 'not-sent' && (item.provider || item.usageStatus))
+        .filter(item => item.kind === 'request' && item.status !== 'not-sent' && !item.dispatchUnobserved && (item.provider || item.usageStatus))
         .map(item => item.usage);
       const summary = summarizeProviderTokens(observations);
       if (Object.keys(summary.usage).length) turn.budget.observedTokens = summary.usage;
       else delete turn.budget.observedTokens;
       turn.budget.tokenCoverage = summary.tokenCoverage;
+      if (summary.overflowedTokens) turn.budget.overflowedTokens = summary.overflowedTokens;
+      else delete turn.budget.overflowedTokens;
+      return summary.overflowedTokens;
     }
     // Track the real operation promise, even if the caller stops awaiting after logical cancellation.
     const pending = Promise.resolve().then(async () => {
@@ -153,6 +164,11 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
         ...(kind === 'request' ? { onProviderDispatch, onProviderResponse } : {}) });
     }).then(async value => {
       processingOutput = true;
+      if (kind === 'request' && !dispatched) {
+        dispatchUnobserved = true;
+        if (value instanceof Response) await value.body?.cancel().catch(() => {});
+        throw authorError('provider-dispatch-unobserved', 'Host request did not report a Provider dispatch');
+      }
       if (kind === 'tool' && (value instanceof Response || JSON.stringify(value) === undefined)) throw authorError('author-executor', 'Tool result must be JSON data');
       if (value instanceof Response) {
         if (kind === 'request') onProviderResponse(undefined, value);
@@ -179,11 +195,9 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
         value.bytes.byteLength + jsonBytes({ ...value, bytes: null }) - 4 : jsonBytes(value);
       if (size > maximum) throw authorError('author-size', 'Port response exceeds reserved bytes');
       return { value, size };
-    }).then(result => {
-      if (kind === 'request' && !dispatched) throw authorError('author-executor', 'Host request did not report a Provider dispatch');
-      return result;
     });
     const settled = pending.then(result => {
+      let overflowedTokens;
       changeTurn(turn => {
         const receipt = turn.budget.reservations[id];
         receipt.status = receipt.status === 'unknown' ? 'late-completed' : 'completed'; receipt.outputBytes = result.size;
@@ -193,23 +207,32 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
           turn.failure.sideEffectStatus = 'known';
         }
         receipt.resultHash = result.hash ?? artifactDigest(JSON.stringify(result.value) ?? 'null');
-        recordProvider(turn, receipt);
+        overflowedTokens = recordProvider(turn, receipt);
         turn.budget.used.bytes -= maximum - result.size;
         if (ledgerKey) Object.assign(turn.budget.toolOperations[ledgerKey], { status: 'completed', result: structuredClone(result.value) });
         releaseReceiptReserve(turn, receipt);
       }, { settlement: true });
+      // Commit the actual individual usage and release the reservation before rejecting the result.
+      if (overflowedTokens) throw authorError('invalid-usage', 'Provider token usage exceeds the safe Author turn aggregate range');
       return result;
     }, error => {
       changeTurn(turn => {
         const receipt = turn.budget.reservations[id];
-        receipt.status = dispatched ? 'unknown' : 'not-sent';
+        receipt.status = dispatched || dispatchUnobserved ? 'unknown' : 'not-sent';
         receipt.sideEffectStatus = 'none';
         if (dispatched && sideEffect === 'write') {
           // An output error cannot confirm what happened in the Host.
           // A no-effect decision after dispatch requires explicit settlement.
           receipt.sideEffectStatus = !processingOutput && error?.sideEffectStatus === 'known' ? 'known' : 'unknown';
         }
-        if (!dispatched) { turn.budget.used[field]--; turn.budget.used.bytes -= inputBytes + maximum; }
+        if (dispatchUnobserved && !dispatched) {
+          receipt.dispatchUnobserved = true;
+          receipt.usageStatus = 'unknown';
+          receipt.tokenCoverage = summarizeProviderTokens([]).tokenCoverage;
+        } else if (!dispatched) {
+          turn.budget.used[field]--;
+          turn.budget.used.bytes -= inputBytes + maximum;
+        }
         recordProvider(turn, receipt);
         if (!dispatched || sideEffect !== 'write') releaseReceiptReserve(turn, receipt);
         if (ledgerKey) turn.budget.toolOperations[ledgerKey].status = receipt.status;

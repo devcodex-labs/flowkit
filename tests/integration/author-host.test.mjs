@@ -444,6 +444,84 @@ test('S1 pre-transport rejection is refunded and a duplicate report settles one 
   assert.deepEqual(turn.budget.observedTokens, { inputTokens: 8, outputTokens: 4 });
 });
 
+test('R02 the Author reservation keeps disputed actual transport and never charges unverified tokens', async t => {
+  for (const [transport, actual] of [['http', 'codex-cli'], ['codex-cli', 'http'], ['http', undefined]]) {
+    await t.test(transport + '/' + actual, async () => {
+      const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy()) };
+      const ports = createTurnPorts({ changeTurn(operation) { return operation(turn); }, signal: new AbortController().signal,
+        requestContext: context, track() {}, beforeDispatch() {}, execution: { reportsProviderDispatch: true,
+          async request(_body, { onProviderDispatch, onProviderResponse }) {
+            const payload = { status: 'completed', id: 'reported-result', usage: { input_tokens: 10, output_tokens: 1 },
+              output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }] };
+            if (actual) {
+              onProviderDispatch(actual);
+              onProviderResponse(payload);
+            }
+            return Response.json(payload);
+          } } });
+      const adapter = createApiAgentAdapter({ scope: 'fixture', model: 'fixture', request: ports.request,
+        transport, reportsProviderDispatch: true, limits: { maxTotalTokens: 100 } });
+      const result = await adapter.runAgentTask({ task: { execution: { requestId: 'fixture' } },
+        descriptionResources: [], skills: [] });
+      const [[reservationId, receipt]] = Object.entries(turn.budget.reservations);
+      assert.equal(result.failure?.code, actual ? 'provider-transport-mismatch' : 'provider-dispatch-unobserved');
+      assert.equal(turn.budget.used.requests, 1);
+      assert.equal(receipt.provider?.transport, actual);
+      assert.equal(receipt.usage, undefined);
+      assert.equal(receipt.usageStatus, 'unknown');
+      assert.equal(receipt.tokenCoverage.inputTokens, 'unknown');
+      assert.equal(turn.budget.observedTokens, undefined);
+      if (actual) assert.equal(result.events[0].dispatchId, reservationId);
+      else assert.equal(receipt.status, 'unknown');
+    });
+  }
+});
+
+test('R03 complete Professional Skill objects separate invalid observation and reject an unsafe turn aggregate', async t => {
+  const body = { body: 'Use the exact authorized workflow inputs and return the declared fields.' };
+  const skillRequest = { flowkitProfessionalSkill: {} };
+  function fixture(usages) {
+    const turn = { status: 'running', executionToken: 'owned', budget: newTurnBudget(budgetPolicy()) };
+    const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'synthetic',
+      async fetcher() {
+        return Response.json({ status: 'completed', usage: usages.shift(),
+          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(body) }] }] });
+      } });
+    const { request } = createTurnPorts({ changeTurn(operation) { return operation(turn); }, signal: new AbortController().signal,
+      requestContext: context, execution: model.execution, track() {}, beforeDispatch() {} });
+    return { turn, request: () => request(skillRequest, { stage: 'professional-skill-draft' }) };
+  }
+
+  await t.test('invalid input, valid zero and missing input', async () => {
+    const { turn, request } = fixture([
+      { input_tokens: -1, output_tokens: 0, input_tokens_details: { cached_tokens: 250 } },
+      { input_tokens: 0, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } },
+      { input_tokens_details: { cached_tokens: 2 } }
+    ]);
+    assert.deepEqual(await request(), body);
+    const [invalid] = Object.values(turn.budget.reservations);
+    assert.deepEqual(invalid.provider.invalidUsage, ['inputTokens', 'cachedInputTokens']);
+    assert.deepEqual(invalid.usage, { outputTokens: 0 });
+    assert.equal(invalid.tokenCoverage.cachedInputTokens, 'unknown');
+    assert.deepEqual(turn.budget.observedTokens, { outputTokens: 0 });
+    assert.deepEqual(await request(), body);
+    assert.deepEqual(await request(), body);
+    assert.deepEqual(turn.budget.observedTokens, { inputTokens: 0, outputTokens: 0, cachedInputTokens: 2 });
+    assert.deepEqual(turn.budget.tokenCoverage, { inputTokens: 'partial', outputTokens: 'partial', cachedInputTokens: 'partial' });
+  });
+
+  await t.test('valid receipts with overflowing aggregate', async () => {
+    const { turn, request } = fixture([{ input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 0 },
+      { input_tokens: 1, output_tokens: 0 }]);
+    assert.deepEqual(await request(), body);
+    await assert.rejects(request(), { code: 'invalid-usage' });
+    assert.equal(turn.budget.used.requests, 2);
+    assert.deepEqual(Object.values(turn.budget.reservations).map(receipt => receipt.usage.inputTokens), [Number.MAX_SAFE_INTEGER, 1]);
+    assert.deepEqual(turn.budget.overflowedTokens, ['inputTokens']);
+    assert.deepEqual(turn.budget.observedTokens, { outputTokens: 0 });
+  });
+});
+
 test('section inventory preserves original UTF-8 bytes across repeated headings, tables and fenced examples', () => {
   const lines = '# 契约\r\n## 相同标题\r\n' + '| 名称 | 要求 |\r\n|---|---|\r\n' + '| 验收 | 通过后交接 |\r\n'.repeat(450) +
     '~~~md\r\n' + '# 这个行不是章节\r\n'.repeat(800) + '~~~\r\n## 相同标题\r\n最后一行';

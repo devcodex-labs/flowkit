@@ -100,9 +100,11 @@ settleTurn 核验准确 draft/turn/attempt/evidenceRef。confirm-result 只提�
 
 工具循环默认最多 4 次 Provider 派发和 8 个 Tool Call。执行时限取 Host 传入的 `limits.timeoutMs`、运行上下文和 Prepared Task 中已声明的最早截止，均省略时受父级取消和实际传输策略约束。请求输入与 Provider 输出分别最多 256 KiB，参数和单个工具结果最多 64 KiB。本机模型传输用一次性的 POST 请求体，HTTP 421 按失败响应处理。跳过或超出预算的响应体会主动释放。
 
-`ApiHostOptions.limits.maxOutputTokens` 与 `maxTotalTokens` 均为可选正安全整数。OpenAI Responses 只有在声明单次输出限制或累计额度时才发送 `max_output_tokens`，两者同时设置时取单次限制和累计剩余额度的较小值。累计额度按单个 TaskV2 结算实际观测到的输入加输出。已完成的有效结果可恰好用完额度。累计用量超额会失败。声明累计额度时，前次输入或输出观测缺失会阻止继续工具循环或重试。429 和暂时性 5xx 可按两次延迟策略重试，每次实际派发计入同一请求上限和已声明期限。Codex CLI 绑定拒绝显式单次输出限制，显式累计额度使用 CLI 完成事件中的实际用量。CLI 派发计数对应子进程调用。
+`ApiHostOptions.limits.maxOutputTokens` 与 `maxTotalTokens` 均为可选正安全整数。OpenAI Responses 只有在声明单次输出限制或累计额度时才发送 `max_output_tokens`，两者同时设置时取单次限制和累计剩余额度的较小值。累计额度按单个 TaskV2 结算实际观测到的输入加输出。已完成的有效结果可恰好用完额度。累计用量超额会失败。声明累计额度时，成功响应的输入或输出观测缺失会阻止继续工具循环。HTTP 429 和指定的暂时性 5xx 仍可按原延迟策略使用同一幂等键重试。失败派发的用量为未知，每次实际派发计入原请求上限和已声明期限。
 
-受信绑定可通过 guarded request 回报实际派发，并在返回 Intent、Graph 或 Professional 业务对象前报告 Provider 响应。Author 回执按派发记录实际阶段、可用 Provider 请求或 trace 身份、响应完成状态，以及输入、输出和缓存输入的分字段覆盖。明确的零有效。聚合的 `partial` 只加总已观察到的值，`unknown` 表示该字段无可靠观测。缓存 token 已包含在输入中。Provider 完成、JSON 解析、Plan 验收和最终提交是不同的状态。金额预算由实际 Provider 和 Host 计费策略负责。
+声明 `transport: 'codex-cli'` 时必须开启 `reportsProviderDispatch`，绑定在子进程实际 spawn 时报告 `codex-cli`。启用派发报告的 HTTP 绑定报告 `http`。报告缺失或传输与配置不一致时拒绝业务结果，已经确认的派发继续保留。Codex CLI 绑定拒绝显式单次输出限制，显式累计额度使用实际完成事件中的用量。CLI 派发计数对应子进程调用。
+
+受信绑定可通过 guarded request 回报实际派发，并在返回 Intent、Graph 或 Professional 业务对象前报告 Provider 响应。Author 回执按派发记录实际阶段、可用 Provider 请求或 trace 身份、响应完成状态，以及输入、输出和缓存输入的分字段覆盖。明确的零有效。聚合的 `partial` 只加总已观察到的值，`unknown` 表示该字段无可靠观测。缓存 token 已包含在输入中。输入用量明确非法时，相应的缓存量不可用。聚合超出安全整数范围时以 `invalid-usage` 拒绝继续，保留有效的单笔回执。Provider 完成、JSON 解析、Plan 验收和最终提交是不同的状态。金额预算由实际 Provider 和 Host 计费策略负责。
 
 逻辑派发记录 Task 的一次执行。`dispatchProvider` 记录 Host 的请求预留，各次 HTTP 重试分别占用预留。实际发送与 Provider 响应由传输层记录，预留后取消时可能没有发送。Adapter 只汇总返回的 usage，区分 `known`、`partial` 和 `unknown`，缺失用量不能证明零消耗。原生 Host 可使用自身执行入口及计数策略。独立会话参考运行器默认有 4 个活跃槽和 64 个已保留会话，取消后未结束的执行继续占用容量。
 
