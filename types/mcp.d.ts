@@ -71,8 +71,12 @@ export interface FlowkitMcpOptions {
     add(input: { collectionId: string; requestId: string; sourceRef: string; candidateHash?: string },
       context?: AuthorRequestContext, signal?: AbortSignal): Promise<unknown>;
   };
-  /** Omitted fields use defaults; unknown fields, null and nonpositive limits are rejected. */
-  limits?: { pageSize?: number; maxResourceBytes?: number; maxResponseBytes?: number;maxMetadataEntries?:number };
+  /** Unknown fields, null and nonpositive limits are rejected. */
+  limits?: {
+    pageSize?: number; maxResourceBytes?: number; maxMetadataEntries?: number;
+    /** Optional Host budget for UTF-8 tool result text. Omitted or undefined leaves transport limits in effect. */
+    maxResponseBytes?: number | undefined;
+  };
 }
 export interface FlowkitMcpServer {
   connect(transport: object): Promise<void>;

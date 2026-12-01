@@ -4,8 +4,16 @@ export const OPTION_KEYS = Object.freeze(['projectRoot', 'outDir', 'skillsRoot',
 
 /** Project compiler diagnostics for Author and authorized MCP clients without local source locations. */
 export function authorDiagnostic({ code, message, nodeId, repair }) {
-  return { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}),
-    ...(repair && (code === 'FK_C060' || code === 'FK_C061') ? { repair } : {}) };
+  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}) };
+  if (!repair || (code !== 'FK_C060' && code !== 'FK_C061')) return view;
+  const { edge, witness, ...detail } = repair;
+  const last = Array.isArray(witness) ? witness.at(-1) : undefined;
+  // The offending edge already carries the final step of this witness.
+  if (edge && last && edge.from === last.from && edge.to === last.to &&
+    edge.role === last.role && edge.optionPath === last.optionPath) {
+    return { ...view, repair: { ...detail, edge, witnessPrefix: witness.slice(0, -1) } };
+  }
+  return { ...view, repair };
 }
 export const DSL_FIELDS = Object.freeze(Object.fromEntries(Object.entries({
   defineWorkflow: ['id', 'version', 'name', 'nodes', 'contract'],

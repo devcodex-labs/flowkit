@@ -86,6 +86,8 @@ test('Human repair diagnostics reach the Author task, persisted draft and author
     assert.equal(fromRepair.nodeId, 'blocked');
     assert.equal(fromRepair.repair.ownerHumanId, 'review');
     assert.deepEqual(fromRepair.repair.edge, expected);
+    assert.deepEqual(fromRepair.repair.witnessPrefix, [{ from: 'review', to: 'fix', role: 'human-reject', optionPath: '/onReject' }]);
+    assert.equal(fromRepair.repair.witness, undefined);
     assert.deepEqual(observed[2].input.planDiagnostics, observed[1].input.planDiagnostics);
     assert.deepEqual(failed.diagnostics.find(diagnostic => diagnostic.code === 'FK_C061'), fromRepair);
     assert.deepEqual(Object.keys(fromRepair).sort(), ['code', 'message', 'nodeId', 'repair']);

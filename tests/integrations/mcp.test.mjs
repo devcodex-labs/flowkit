@@ -12,8 +12,10 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { createFlowkitHttpHandler, createFlowkitMcpServer } from '../../src/mcp.mjs';
 import { fixtureOptions } from './mcp-fixture.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
+import { authorDiagnostic } from '../../src/shared/contracts.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { planCollectionRename } from '../../src/author/collections.mjs';
+import { materializePlan } from '../../src/author/workflow-plan.mjs';
 
 async function directory(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'flowkit-mcp-'));
@@ -76,6 +78,7 @@ test('MCP limit configuration rejects misspelled fields and null without silentl
     assert.throws(() => createFlowkitMcpServer({ ...options, limits }), /MCP limit field/);
   }
   for (const limits of [{ pageSize: null }, { maxResourceBytes: null }, { maxResponseBytes: null },
+    { maxResponseBytes: 0 }, { maxResponseBytes: 64.5 }, { maxResponseBytes: Number.MAX_SAFE_INTEGER + 1 },
     { maxMetadataEntries: null }, { pageSize: 0 }, { maxMetadataEntries: 1.5 }]) {
     assert.throws(() => createFlowkitMcpServer({ ...options, limits }), /positive integers/);
   }
@@ -83,6 +86,105 @@ test('MCP limit configuration rejects misspelled fields and null without silentl
   const server = createFlowkitMcpServer({ ...options, limits: { pageSize: 1, maxResourceBytes: 1024,
     maxResponseBytes: 1024, maxMetadataEntries: undefined } });
   await server.close();
+});
+
+async function readFixtureDraft(draft, { limits, allow = true, project = true, times = 1 } = {}) {
+  let reads = 0;
+  const server = createFlowkitMcpServer({ namespace: 't1', collectionIds: [draft.collectionId], limits,
+    requestContext: { namespace: 't1' }, authorize: async () => allow,
+    authorHost: { readDraft: async ({ draftId }) => { assert.equal(draftId, draft.id); reads++; return draft; } },
+    workflowUi: { present: value => project ? { ...value, diagnostics: value.diagnostics.map(authorDiagnostic) } : value } });
+  const transport = () => ({ async start() {}, async close() { this.onclose?.(); },
+    async send(message) { queueMicrotask(() => this.peer.onmessage?.(structuredClone(message))); } });
+  const one = transport(), two = transport();
+  one.peer = two; two.peer = one;
+  const client = new Client({ name: 'in-memory-draft', version: '1' });
+  try {
+    await server.connect(one);
+    await client.connect(two);
+    const results = [];
+    for (let i = 0; i < times; i++) {
+      const result = await client.callTool({ name: 'flowkit_get_workflow_draft',
+        arguments: { draftId: draft.id, collectionId: draft.collectionId } });
+      const raw = result.content[0].text;
+      results.push({ value: JSON.parse(raw), bytes: Buffer.byteLength(raw), isError: result.isError });
+    }
+    return { results, reads };
+  } finally { await client.close(); await server.close(); }
+}
+
+test('MCP reads all diagnostics for the reviewed 120-branch Human repair Plan', async t => {
+  // Exact Plan and draft envelope from the independent review counterexample.
+  const id = (n, prefix = 'r') => prefix + '-' + String(n).padStart(3, '0') + '-' + 'x'.repeat(58);
+  const owner = id(0, 'h'), blocked = id(0, 'b');
+  const node = (id, kind, name, options) => ({ id, kind, name, options });
+  const plan = { entryNodeId: owner, edges: [], nodes: [
+    node(owner, 'human', 'Review', { onApprove: 'done', onReject: id(0), onDecline: blocked, maxRevisions: 0 }),
+    ...Array.from({ length: 7 }, (_, i) => node(id(i), 'action', 'Prefix ' + i, { action: 'execute', next: id(i + 1) })),
+    ...Array.from({ length: 6 }, (_, i) => node(id(i + 7), 'condition', 'Branch ' + i, { branches: [
+      ...Array.from({ length: 19 }, (_, n) => ({ when: 'flag' + n, next: blocked })),
+      { when: 'true', next: i === 5 ? owner : id(i + 8) }
+    ] })),
+    node('done', 'terminal', 'Done', { status: 'succeeded' }), node(blocked, 'terminal', 'Blocked', { status: 'failed' })
+  ] };
+  const planBytes = Buffer.byteLength(JSON.stringify(plan));
+  assert.equal(plan.nodes.length, 16);
+  assert.equal(planBytes, 13906);
+  const { diagnostics } = await materializePlan({ target: { name: 't1-bound', version: '1.0.0' },
+    choices: { executionMode: 'standard' } }, plan, { filename: 'D:/PrivateSource/candidate.workflow.js' });
+  const full = diagnostics.map(({ code, message, nodeId, repair }) => ({ code, message, nodeId, repair }));
+  assert.equal(full.length, 115);
+  const draft = { id: 'draft', collectionId: 'collection', status: 'needs-revision', stateVersion: 2, diagnostics: full };
+  const fullBytes = Buffer.byteLength(JSON.stringify(draft));
+  assert.equal(fullBytes, 263026);
+  for (const limits of [undefined, { maxResponseBytes: undefined }]) {
+    const { results, reads } = await readFixtureDraft(draft, { limits, project: false, times: 2 });
+    assert.equal(reads, 2);
+    for (const result of results) {
+      assert.equal(result.isError, undefined);
+      assert.equal(result.bytes, fullBytes);
+      assert.deepEqual(result.value, draft);
+    }
+  }
+
+  const fixed = await readFixtureDraft(draft, { limits: { maxResponseBytes: 262144 }, times: 2 });
+  assert.equal(fixed.reads, 2);
+  for (const { value, bytes, isError } of fixed.results) {
+    assert.equal(isError, undefined);
+    assert.equal(value.id, draft.id);
+    assert.ok(bytes < 262144);
+    const restored = value.diagnostics.map(({ repair: { witnessPrefix, ...repair }, ...diagnostic }) => ({
+      ...diagnostic, repair: { ...repair, witness: [...witnessPrefix, repair.edge] }
+    }));
+    assert.deepEqual(restored, full);
+    assert.deepEqual(value.diagnostics.map(authorDiagnostic), value.diagnostics);
+    assert.ok(!JSON.stringify(value).includes('PrivateSource'));
+  }
+  const rawLimit = await readFixtureDraft(draft, { limits: { maxResponseBytes: 262144 }, project: false });
+  const smallLimit = await readFixtureDraft(draft, { limits: { maxResponseBytes: 4096 } });
+  for (const { results: [result] } of [rawLimit, smallLimit]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.value.error.code, 'FKA_RESPONSE_LIMIT');
+    assert.equal(result.value.error.retryable, false);
+    assert.deepEqual(result.value.error.recovery, { draftId: draft.id });
+  }
+  const denied = await readFixtureDraft(draft, { allow: false });
+  assert.equal(denied.reads, 0);
+  assert.equal(denied.results[0].value.error.code, 'FKA_HOST_OPERATION_FAILED');
+  t.diagnostic(`Plan ${planBytes} bytes, ${full.length} diagnostics, draft ${fullBytes} -> ${fixed.results[0].bytes} UTF-8 bytes`);
+});
+
+test('MCP enforces an explicit UTF-8 tool response budget at the exact byte boundary', async () => {
+  const draft = { id: 'unicode-draft', collectionId: 'collection', goal: '核对流程🧾'.repeat(12) };
+  const json = JSON.stringify(draft), bytes = Buffer.byteLength(json);
+  assert.ok(bytes > json.length);
+  const exact = await readFixtureDraft(draft, { limits: { maxResponseBytes: bytes }, project: false });
+  assert.equal(exact.results[0].isError, undefined);
+  assert.equal(exact.results[0].bytes, bytes);
+  const below = await readFixtureDraft(draft, { limits: { maxResponseBytes: bytes - 1 }, project: false });
+  assert.equal(below.results[0].isError, true);
+  assert.equal(below.results[0].value.error.code, 'FKA_RESPONSE_LIMIT');
+  assert.deepEqual(below.results[0].value.error.recovery, { draftId: draft.id });
 });
 
 test('real MCP stdio client reaches the same Author and scoped approved Skill resources', async t => {
@@ -195,6 +297,22 @@ test('HTTP tool errors expose only authorized effect classifications and bounded
     assert.deepEqual(failure.recovery,{executionRef});
   }
   assert.equal(writes,2);
+  delete fixture.options.limits.maxResponseBytes;
+  fixture.options.runWorkflow = async ({ executionRef }) => executionRef === 'bigint' ? { payload: 1n } : undefined;
+  for (const executionRef of ['bigint', 'undefined']) {
+    const failure = await callError({ name:'flowkit_run_workflow', arguments:{ collectionId:'test-collection',
+      skillId:'review', candidateHash:'sha256:'+'1'.repeat(64), executionRef } });
+    assert.equal(failure.code, 'FKA_HOST_OPERATION_FAILED');
+    assert.equal(failure.retryable, false);
+    assert.equal(failure.sideEffectStatus, 'unknown');
+    assert.deepEqual(failure.recovery, { executionRef });
+  }
+  fixture.options.resolveAuthoringInput = async () => {
+    throw Object.assign(new Error('Host error with a non-JSON detail'), {
+      code: 'FIXTURE_EFFECT_UNKNOWN', retryable: false, sideEffectStatus: 'unknown', options: [1n]
+    });
+  };
+  assert.deepEqual(await callError(prepare), { code: 'FIXTURE_EFFECT_UNKNOWN', retryable: false, sideEffectStatus: 'unknown' });
 });
 
 function sendHttpTool(url, requestId, params) {

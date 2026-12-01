@@ -21,18 +21,21 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   if (typeof namespace !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(namespace) ||
     !Array.isArray(collectionIds) || collectionIds.some(value => typeof value !== 'string' || !value) ||
     typeof authorize !== 'function') throw new TypeError('MCP requires a Host-bound namespace, collections and authorization');
-  const defaults = { pageSize: 50, maxResourceBytes: 262144, maxResponseBytes: 262144, maxMetadataEntries: 10000 };
+  const defaults = { pageSize: 50, maxResourceBytes: 262144, maxMetadataEntries: 10000 };
   if (!limits || typeof limits !== 'object' || Array.isArray(limits) ||
       ![Object.prototype, null].includes(Object.getPrototypeOf(limits)) ||
-      Reflect.ownKeys(limits).some(key => !Object.hasOwn(defaults, key))) {
+      Reflect.ownKeys(limits).some(key => key !== 'maxResponseBytes' && !Object.hasOwn(defaults, key))) {
     throw new TypeError('Unknown or invalid MCP limit field');
   }
   const { pageSize = defaults.pageSize, maxResourceBytes: maxBytes = defaults.maxResourceBytes,
-    maxResponseBytes = defaults.maxResponseBytes, maxMetadataEntries = defaults.maxMetadataEntries } = limits;
-  if (![pageSize, maxBytes, maxResponseBytes,maxMetadataEntries].every(value => Number.isSafeInteger(value) && value > 0)) {
+    maxResponseBytes, maxMetadataEntries = defaults.maxMetadataEntries } = limits;
+  const configuredLimits = [pageSize, maxBytes, maxMetadataEntries];
+  if (maxResponseBytes !== undefined) configuredLimits.push(maxResponseBytes);
+  if (!configuredLimits.every(value => Number.isSafeInteger(value) && value > 0)) {
     throw new TypeError('MCP limits must be positive integers');
   }
-  if (maxResponseBytes < Buffer.byteLength(minimumErrorText)) throw new TypeError('MCP response budget must fit an error code');
+  const exceedsResponseBudget = text => maxResponseBytes !== undefined && Buffer.byteLength(text) > maxResponseBytes;
+  if (exceedsResponseBudget(minimumErrorText)) throw new TypeError('MCP response budget must fit an error code');
   const allowed = new Set(collectionIds);
   if (defaultCollectionId !== undefined && (typeof defaultCollectionId !== 'string' || !defaultCollectionId.trim())) {
     throw new TypeError('The Host default collection must be a logical collection ID');
@@ -96,10 +99,10 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         ...(error?.questions ? { questions: error.questions } : {}),
         ...(error?.options ? { options: error.options, recommended: error.recommended } : {}) } });
     } catch { /* The bounded fallback also covers non-JSON details from the Host. */ }
-    if (text === undefined || Buffer.byteLength(text) > maxResponseBytes) {
+    if (text === undefined || exceedsResponseBudget(text)) {
       text = JSON.stringify({ error: details });
-      if (Buffer.byteLength(text) > maxResponseBytes) text = JSON.stringify({ error: { code } });
-      if (Buffer.byteLength(text) > maxResponseBytes) text = minimumErrorText;
+      if (exceedsResponseBudget(text)) text = JSON.stringify({ error: { code } });
+      if (exceedsResponseBudget(text)) text = minimumErrorText;
     }
     return { ...response(text), isError: true };
   }
@@ -158,7 +161,8 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         }
         try {
           const text = JSON.stringify(result);
-          if (Buffer.byteLength(text) > maxResponseBytes) {
+          if (text === undefined) throw new TypeError('Tool response is not JSON serializable');
+          if (exceedsResponseBudget(text)) {
             const error = Object.assign(new Error('Tool response exceeds the Host response byte budget'), {code:responseLimitCode});
             return responseError(name,input,result,error);
           }

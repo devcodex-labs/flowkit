@@ -1,4 +1,4 @@
-import type { AgentExecutionResult, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
+import type { AgentExecutionResult, Diagnostic, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
 import type { DescriptionRef, JsonSchemaObject, JsonValue, ObjectSchema } from './dsl.js';
 
@@ -64,6 +64,7 @@ export interface AuthorReviewRejection {
   findings: Array<{ message: string; nodeIds: string[]; rule?: string }>;
   actions: Array<{ kind: 'review-only' | 'authoring'; candidateHash: string; label: string }>;
 }
+type DraftHumanRepair = NonNullable<Diagnostic['repair']>;
 export interface AuthorDraftView {
   id: string; namespace: string; storeId: string; collectionId: string; stateVersion: number; contentRevision: number; contentHash: string;
   status: string; goal: string; choices: AuthorChoices; questions: Array<{ id: string; question: string; options: unknown[]; recommended: string; customAllowed?: boolean }>;
@@ -72,7 +73,10 @@ export interface AuthorDraftView {
   reviewRejection?: AuthorReviewRejection;
   documentProgress?: { sourceIdentity: string; sections: number; extracted: number; merged: number; reviewed: number };
   approvalReceipt?: { approvalRef: string; [key: string]: unknown } | null;
-  diagnostics?: Array<{ code?: string; message?: string; [key: string]: unknown }>;
+  diagnostics?: Array<{ code?: string; message?: string; repair?: DraftHumanRepair & {
+    /** When present, append edge to this prefix to recover the full bounded witness. */
+    witnessPrefix?: DraftHumanRepair['witness'];
+  }; [key: string]: unknown }>;
   [key: string]: unknown;
 }
 type HostActionRouteTarget = { kind: 'action'; id: string } | { kind: 'terminal'; status: 'succeeded' | 'failed' };
