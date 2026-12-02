@@ -38,8 +38,9 @@ function authorData(value, maxBytes, object, stage, maxMembers) {
   let members = 0, bytes = 0;
   const shape = () => authorError('author-input', `Author ${object} must contain plain JSON data properties without getters, hidden members, or cycles`);
   function limit(unit, actual, maximum) {
+    const limitName = unit === 'bytes' ? 'byte' : unit === 'members' ? 'member' : 'depth';
     throw Object.assign(authorError(unit === 'bytes' ? 'author-size' : 'author-input',
-      `Author ${object} exceeds its ${unit} limit`), { dtoLimit: { object, stage, unit, actual, limit: maximum } });
+      `Author ${object} exceeds its ${limitName} limit`), { dtoLimit: { object, stage, unit, actual, limit: maximum } });
   }
   function charge(count) {
     bytes += count;
