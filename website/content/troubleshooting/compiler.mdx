@@ -166,27 +166,11 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[term
 
 关联说明：[工作流定义](/dsl/define-workflow)。
 
-### FK_C005 · nodes 超过 500 {#FK_C005}
+### FK_C005 · 历史节点数限制（预留） {#FK_C005}
 
-级别：**error**。触发：nodes 超过 500。
+此编号保留用于识别历史诊断。当前编译器接受结构合法的 500 项及 501 项节点链。工作流仍须遵守结构、控制流和生效环境的资源策略。若运行或持久化阶段报告资源不足，请查看诊断中的对象和生效限额。
 
-修复：减少到最多500个节点，超过规模的任务拆为多个由宿主管理的流程。
-
-非法输入：包含501项的顺序节点链。相邻合法输入：同样结构减为500项。无需手工粘贴501个节点；仓库的acceptance FK_C005用例构造并验证这两个真实边界。
-
-错误输入options：
-
-```json
-{}
-```
-
-修复输入options：
-
-```json
-{}
-```
-
-复验：使用修复源码和修复options重新compile，然后check。原错误输入应出现该code并阻止新产物写入；修复后确认diagnostics无error。仓库可运行 `node --test --test-name-pattern="acceptance FK_C005:" tests/compiler/acceptance-errors.test.mjs` 验证该反例及相邻合法输入（先npm run build）。
+仓库的 `acceptance FK_C005` 同时验证两条节点链可以编译。
 
 关联说明：[工作流定义](/dsl/define-workflow)。
 
