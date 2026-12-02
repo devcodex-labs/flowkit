@@ -214,7 +214,7 @@ export function authorDocumentWork({ context, request, runModel, readStep, saveS
         ...graphEvidence,
         ...(catalog?.length ? { hostExecutionContracts: catalog } : {})
       }, value =>
-        Array.isArray(value?.nodes) && value.nodes.length > 0 && value.nodes.length <= 500 &&
+        Array.isArray(value?.nodes) && value.nodes.length > 0 &&
         value.nodes.every(node => node && ['id', 'kind', 'name', 'purpose'].every(key => typeof node[key] === 'string' && node[key].trim())) &&
         new Set(value.nodes.map(node => node.id)).size === value.nodes.length &&
         value.nodes.some(node => node.id === value.entryNodeId) && Array.isArray(value.coverage) &&
@@ -271,7 +271,6 @@ export function authorDocumentWork({ context, request, runModel, readStep, saveS
         importedHostContracts: compilerEvidence.hostExecutionContracts ?? null,
         edges: graph.executionEdges.map(({ from, to, role }) => ({ from, to, role })), actionRoutes: compilerEvidence.actionRoutes,
         roleRequirements: candidate.manifest.nodeRoles ?? [], professionalSkills: candidate.manifest.professionalSkills ?? [] };
-      if (jsonBytes(witness) > 100000) throw blocked('FKA_DOCUMENT_REVIEW_LIMIT', 'Compiled workflow exceeds the bounded document review evidence size');
       const nodeIds = new Set(definition.nodes.map(node => node.id));
       const knownIds = value => textArray(value, 100, 64) && value.every(id => nodeIds.has(id));
       const knownOrdinals = (value, size) => Array.isArray(value) && value.length <= size &&

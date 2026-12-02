@@ -49,7 +49,6 @@ test('maps field failures to existing diagnostic codes with stable source positi
     ['FK_C002', definition(terminal, "id:'demo',version:'1.01.0',name:'Demo'")],
     ['FK_C003', definition(terminal, "id:'demo',version:'1.0.0',name:'bad*/'")],
     ['FK_C004', definition('')],
-    ['FK_C005', definition(Array.from({length:501}, (_,i)=>`terminal('n-${i}',{name:'End ${i}',status:'succeeded'})`).join(','))],
     ['FK_C006', definition(terminal, "id:'demo',version:'1.0.0',name:'Demo',budget:1")],
     ['FK_C010', definition("terminal('Bad',{name:'End',status:'succeeded'})")],
     ['FK_C011', definition(`${terminal},terminal('done',{name:'Other',status:'succeeded'})`)],

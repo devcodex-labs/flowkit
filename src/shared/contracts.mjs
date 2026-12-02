@@ -12,10 +12,21 @@ export function modelSizeDiagnostic(size, stage = size?.stage) {
     source: size.source, object: size.object, transport: size.transport, actualBytes: size.actualBytes, limitBytes: size.limitBytes };
 }
 
+export function authorDtoLimit(detail) {
+  if (!detail || !['input', 'validated-stage', 'core-result', 'settlement-proof', 'task', 'prepared-task'].includes(detail.object) ||
+      typeof detail.stage !== 'string' || !/^[a-z0-9-]{1,80}$/.test(detail.stage) ||
+      !['members', 'depth', 'bytes'].includes(detail.unit) ||
+      ![detail.actual, detail.limit].every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  const { object, stage, unit, actual, limit } = detail;
+  return { object, stage, unit, actual, limit };
+}
+
 /** Project compiler diagnostics for Author and authorized MCP clients without local source locations. */
-export function authorDiagnostic({ code, message, nodeId, repair, size }) {
+export function authorDiagnostic({ code, message, nodeId, repair, size, dtoLimit }) {
   const measured = modelSizeDiagnostic(size);
-  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}), ...(measured ? { size: measured } : {}) };
+  const boundary = authorDtoLimit(dtoLimit);
+  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}), ...(measured ? { size: measured } : {}),
+    ...(boundary ? { dtoLimit: boundary } : {}) };
   if (!repair || (code !== 'FK_C060' && code !== 'FK_C061')) return view;
   const { edge, witness, ...detail } = repair;
   const last = Array.isArray(witness) ? witness.at(-1) : undefined;
@@ -53,7 +64,7 @@ export const ERROR_CATALOG = Object.freeze({
   FK_C002: Object.freeze({ severity: 'error', reserved: false, message: "version 非法" }),
   FK_C003: Object.freeze({ severity: 'error', reserved: false, message: "workflow name 非法" }),
   FK_C004: Object.freeze({ severity: 'error', reserved: false, message: "nodes 为空" }),
-  FK_C005: Object.freeze({ severity: 'error', reserved: false, message: "nodes 超过 500" }),
+  FK_C005: Object.freeze({ severity: 'error', reserved: true, message: "nodes 超过 500" }),
   FK_C006: Object.freeze({ severity: 'error', reserved: false, message: "workflow 未知字段" }),
   FK_C007: Object.freeze({ severity: 'error', reserved: false, message: "非字面量 DSL / 不可擦除 TS" }),
   FK_C008: Object.freeze({ severity: 'error', reserved: false, message: "工作流输入输出契约不合法" }),

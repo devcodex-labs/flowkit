@@ -38,7 +38,7 @@ for (const file of files) {
       const options = { ...spec.options, projectRoot: project };
       if (fixture.kind === 'compile') {
         const result = await compileSource(source, { ...options, filename: sourceFile });
-        if (legal) {
+        if (legal || spec.mode === 'reserved') {
           assert.deepEqual(result.diagnostics, [], `${fixture.code} adjacent legal case`);
           assert.ok(result.code.length > 0);
         } else {

@@ -12,12 +12,12 @@ test('公开 SDK 与 Standard 产物入口及 11 个选项和声明一致', asyn
   assert.deepEqual([...options.matchAll(/^\s+(\w+)\?:/gm)].map(x => x[1]), OPTION_KEYS);
 });
 
-test('错误码与独立定稿快照一致，只有两 warning 和一个预留码', async () => {
+test('错误码与独立定稿快照一致并保留历史诊断编号', async () => {
   const baseline = JSON.parse(await readFile(new URL('./fixtures/contract-codes.json', import.meta.url), 'utf8'));
   assert.deepEqual(Object.keys(ERROR_CATALOG), baseline.codes.map(x => x.code));
   assert.deepEqual(Object.values(ERROR_CATALOG).map(x => x.message), baseline.codes.map(x => x.message));
   assert.deepEqual(Object.keys(ERROR_CATALOG).filter(x => ERROR_CATALOG[x].severity === 'warning'), ['FK_C053', 'FK_C059']);
-  assert.deepEqual(Object.keys(ERROR_CATALOG).filter(x => ERROR_CATALOG[x].reserved), ['FK_R003']);
+  assert.deepEqual(Object.keys(ERROR_CATALOG).filter(x => ERROR_CATALOG[x].reserved), ['FK_C005', 'FK_R003']);
 });
 
 test('字段、类型和目录边界固定且不可改写', async () => {

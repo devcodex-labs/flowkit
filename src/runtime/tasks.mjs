@@ -6,6 +6,7 @@ import { createDescriptionResources } from './task-resources.mjs';
 
 const deadlineSignals = new WeakMap();
 const maximumTimerDelay = 2147483647;
+export const DEFAULT_TASK_BYTES = 1024 * 1024;
 const failure = (kind, message, cause) => Object.assign(new Error(`FK_R004 ${message}`, { cause }),
   { code: 'FK_R004', kind });
 
@@ -46,7 +47,7 @@ export function createBudget(policy, signal, persisted) {
   const maxResourceBytes = Math.min(positive(policy.maxResourceBytes, DESCRIPTION_MAX_BYTES, 'maxResourceBytes'),
     positive(limits?.maxResourceBytes, Number.MAX_SAFE_INTEGER, 'Host maxResourceBytes'));
   const maxTotalResourceBytes = positive(policy.maxTotalResourceBytes, 1048576, 'maxTotalResourceBytes');
-  const maxTaskBytes = Math.min(positive(policy.maxTaskBytes, 1048576, 'maxTaskBytes'),
+  const maxTaskBytes = Math.min(positive(policy.maxTaskBytes, DEFAULT_TASK_BYTES, 'maxTaskBytes'),
     positive(limits?.maxTaskBytes, Number.MAX_SAFE_INTEGER, 'Host maxTaskBytes'));
   let used = persisted?.dispatches ?? 0;
   let providerRequests = persisted?.providerRequests ?? 0;
@@ -136,9 +137,11 @@ export function during(signal, action) {
   });
 }
 
-function validateSize(value, limit, label) {
+function validateSize(value, limit, label, object) {
   const bytes = Buffer.byteLength(JSON.stringify(value));
-  if (bytes > limit) throw failure('task-limit', `${label} uses ${bytes} bytes, maximum ${limit}`);
+  if (bytes > limit) throw Object.assign(failure('task-limit', `${label} uses ${bytes} bytes, maximum ${limit}`), {
+    taskSize: { object, unit: 'bytes', actual: bytes, limit },
+  });
 }
 
 function validateResultEnvelope(value) {
@@ -205,7 +208,7 @@ export function assertPreparedProfessionalSkills(pins, nodeId, skills) {
 /** Shared Standard/P0-A resource preparation; Host supplies discovery and actual permissions. */
 export async function prepareTaskV2(task, runtime, policy, context, mode = 'standard') {
   const {signal, descriptionResources, budget} = context;
-  validateSize(task, budget.maxTaskBytes, 'Task');
+  validateSize(task, budget.maxTaskBytes, 'Task', 'task');
   const requiredSkills = task.task.requiredSkills ?? [];
   if (requiredSkills.length && typeof runtime.prepareAgentTask !== 'function') {
     throw failure('required-skill-missing', 'Required Skills need host preparation');
@@ -233,7 +236,7 @@ export async function prepareTaskV2(task, runtime, policy, context, mode = 'stan
     ...prepared.skills.map(({logicalId,resolvedVersion,digest,source}) => ({logicalId,resolvedVersion,digest,...(source ? { source } : {})}))];
   const manifestHash = artifactDigest(JSON.stringify(resources));
   const dispatched = snapshot({...prepared,resourceManifest:{manifestId:manifestHash,manifestHash,resources}});
-  validateSize(dispatched, budget.maxTaskBytes, 'Prepared task');
+  validateSize(dispatched, budget.maxTaskBytes, 'Prepared task', 'prepared-task');
   return dispatched;
 }
 

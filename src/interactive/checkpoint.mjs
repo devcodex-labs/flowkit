@@ -119,7 +119,7 @@ export function decodeCheckpoint(cp) {
     || !count(cp.limits.stageCount) || !count(cp.limits.receiptCount)
     || cp.limits.stageCount>cp.revision || cp.limits.receiptCount>cp.revision
     || cp.limits.bytes!==MAX_CHECKPOINT_BYTES
-    || !Array.isArray(cp.pending) || cp.pending.length>500
+    || !Array.isArray(cp.pending)
     || !Array.isArray(cp.inFlightOperations) || cp.inFlightOperations.length) throw invalid();
 
   const {namespace,runId,startKey,startIntentHash,revision,status,program,policyIdentity,execution,state,

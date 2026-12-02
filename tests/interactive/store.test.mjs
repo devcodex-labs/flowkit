@@ -1,4 +1,4 @@
-import {encodeCheckpoint} from '../../src/interactive/checkpoint.mjs';
+import {decodeCheckpoint, encodeCheckpoint} from '../../src/interactive/checkpoint.mjs';
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -27,6 +27,31 @@ const next = (cp, status = 'running') => ({
   ...cp, revision:cp.revision + 1,
   status, phase:'route', blockId:'gate::route',
   ...(status==='succeeded'?{terminal:{status,nodeId:'gate'}}:{}),
+});
+
+test('checkpoint uses its byte budget and exact pending projection across nested Parallel scopes', () => {
+  let activation = 0;
+  const group = (nodeId, depth) => ({ nodeId, strategy: 'all_succeeded', structured: true,
+    lanes: Array.from({ length: 8 }, (_, index) => {
+      const id = `${nodeId}-${index}`, current = ++activation;
+      const lane = { nodeId: id, activation: current, status: 'ready', attempt: 1 };
+      if (depth > 1) return { ...lane, scope: { blockId: id + '::route', phase: 'route', status: 'waiting',
+        state: {}, controlStack: [], parallel: group(id, depth - 1) } };
+      const pending = { nodeId: id, kind: 'action', name: id, requestId: 'request-' + id, attempt: 1,
+        issuedRevision: 1, task: { name: id } };
+      return { ...lane, scope: { blockId: id + '::awaiting', phase: 'awaiting', status: 'waiting', state: {},
+        controlStack: [{ kind: 'action', nodeId: id, activation: current, attempt: 1 }], pending } };
+    }) });
+  const parallel = group('root', 3);
+  const envelope = encodeCheckpoint({ ...checkpoint('fixture', 'nested'), revision: 1, status: 'waiting',
+    phase: 'route', blockId: 'root::route', startKey: 'nested', startIntentHash: hash('start'),
+    activationSeq: activation, program: { ...identity, implementedStage: 'P2' },
+    policyIdentity: { id: 'fixture', version: '1', policyHash: hash('policy'), bindingManifestHash: hash('bindings') }, parallel });
+  const bytes = canonicalBytes(envelope);
+  assert.equal(envelope.pending.length, 512);
+  assert.deepEqual(decodeCheckpoint(JSON.parse(bytes)).parallel, parallel);
+  const missing = { ...envelope, pending: envelope.pending.slice(1) };
+  assert.throws(() => decodeCheckpoint(missing), { code: 'FK_I_INVALID_CHECKPOINT' });
 });
 
 // Module teardown runs after every test-specific DatabaseSync.close() hook.

@@ -159,7 +159,7 @@ export function validateInteractiveIR(ir) {
   }
   const ids = Object.keys(ir.nodes);
   try {verifyWorkflowContract(ir.contract);} catch {bad('Invalid workflow contract or validator identity');}
-  if (!ids.length || ids.length > 500 || ir.blocks.length > 3500) bad('Invalid P0-A IR size');
+  if (!ids.length) bad('Empty Interactive IR');
   if (ir.entryBlockId !== interactiveBlockId(ids[0], 'enter')) bad('Invalid entry block');
   if (!/^[a-f0-9]{64}$/.test(ir.sourceHash ?? '')) bad('Invalid source hash');
   if (!/^sha256:[a-f0-9]{64}$/.test(ir.graphStructureHash ?? '')) bad('Invalid graph structure hash');

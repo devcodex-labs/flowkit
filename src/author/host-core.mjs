@@ -15,7 +15,7 @@ import { authorDiagnostic, modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { authorError, isIntentModelOutputError } from './host-budget.mjs';
 import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
-import { activityDeadline, checkTaskDeadline, createBudget, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
+import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
 
 function clarificationQuestions(draft, intent, continuation, answered) {
@@ -203,8 +203,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   }, stage);
   function documents(context, request) {
     // Author identity is used for approvals; execution limits belong to the Host's session.
-    const executionPolicy = { ...policy, deadlineMs, maxTaskBytes: Math.min(192000,
-      policy.maxTaskBytes ?? Infinity, turn.budget.limits.maxBytes) };
+    const executionPolicy = { ...policy, deadlineMs, maxTaskBytes: Math.min(
+      policy.maxTaskBytes ?? DEFAULT_TASK_BYTES, turn.budget.limits.maxBytes) };
     const budget = createBudget(executionPolicy, signal);
     const { workflowId: id, version, artifactHash, programAbiVersion, semanticsVersion, compilerVersion } = options.coreIdentity;
     const workflow = { id, version, artifactHash, programAbiVersion, semanticsVersion, compilerVersion };
@@ -220,7 +220,13 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
             ...(activity === undefined ? {} : { deadlineMs: activity }) } };
         const taskContext = { signal: taskSignal, budget, hostProfile: policy.hostProfile, deadlineMs: activity,
           projectRoot: policy.projectRoot, authorizationContextRef: policy.authorizationContextRef, descriptionResources: [] };
-        const prepared = await prepareTaskV2(task, session.runtime, executionPolicy, taskContext);
+        let prepared;
+        try {
+          prepared = await prepareTaskV2(task, session.runtime, executionPolicy, taskContext);
+        } catch (error) {
+          if (error?.taskSize) error.dtoLimit = { ...error.taskSize, stage: 'document-' + kind };
+          throw error;
+        }
         checkTaskDeadline(activity);
         budget.dispatch();
         const response = await during(taskSignal,

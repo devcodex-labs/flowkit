@@ -6,6 +6,7 @@ import * as z from 'zod/v4';
 import { workflowExecutionModes } from './interactive/protocol.mjs';
 import { hasLongAuthorMaterials } from './author/document-work.mjs';
 import { artifactDigest } from './shared/artifact-identity.mjs';
+import { authorDtoLimit } from './shared/contracts.mjs';
 
 const id = z.string().min(1).max(256);
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -90,6 +91,8 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   function toolError(error, recovery) {
     const code = typeof error?.code === 'string' ? error.code : 'FKA_HOST_OPERATION_FAILED';
     const details = { code };
+    const dtoLimit = authorDtoLimit(error?.dtoLimit);
+    if (dtoLimit) details.dtoLimit = dtoLimit;
     if (typeof error?.retryable === 'boolean') details.retryable = error.retryable;
     if (['none', 'known', 'unknown'].includes(error?.sideEffectStatus)) details.sideEffectStatus = error.sideEffectStatus;
     if (recovery) details.recovery = recovery;

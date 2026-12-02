@@ -746,7 +746,8 @@ test('section inventory preserves original UTF-8 bytes across repeated headings,
 
 test('document work is admitted early, persists verified sections and fences an omitted chapter or missing source', async t => {
   let rejectChapter = true;
-  const policy = 'The authorized Guide requires the graph-policy-check action.';
+  // The authorized document fits the effective TaskV2 budget, but the old chapter-only cap rejected its complete outline request.
+  const policy = 'The authorized Guide requires the graph-policy-check action.\n' + 'Review the current authorization before reading.\n'.repeat(4100);
   const capabilityId = 'demo::inspection';
   const evidence = { capabilityId, documentId: 'policy', revision: '1', contentHash: artifactDigest(policy),
     source: { type: 'url', url: 'https://example.com/fixed/guide' } };
@@ -764,6 +765,7 @@ test('document work is admitted early, persists verified sections and fences an 
     if (kind === 'document-merge') return { rules: ['Inspect and validate results across all sections'], links: ['chapter 1 → chapter 3'] };
     if (kind === 'document-outline') {
       assert.deepEqual(input.graphDocuments, [{ evidence, text: policy }]);
+      assert.ok(Buffer.byteLength(JSON.stringify(input)) > 192000);
       return { ...executableProposal, coverage: [], nodes: executableProposal.nodes.map(({ id, kind, name }) => ({ id, kind, name, purpose: name })) };
     }
     if (kind === 'document-coverage') {

@@ -78,7 +78,11 @@ export interface AuthorDraftView {
   stageRecovery?: { stage: 'intent' | 'plan' | 'candidate'; turnId: string; attemptId: string; settled: boolean;
     planHash?: string; candidateHash?: string; retryRef?: string };
   approvalReceipt?: { approvalRef: string; [key: string]: unknown } | null;
-  diagnostics?: Array<{ code?: string; message?: string; size?: ModelSizeDiagnostic; repair?: DraftHumanRepair & {
+  diagnostics?: Array<{ code?: string; message?: string; size?: ModelSizeDiagnostic;
+    /** The measured value or the first measured prefix that exceeded a limit. */
+    dtoLimit?: { object: 'input' | 'validated-stage' | 'core-result' | 'settlement-proof' | 'task' | 'prepared-task';
+      stage: string; unit: 'members' | 'depth' | 'bytes'; actual: number; limit: number };
+    repair?: DraftHumanRepair & {
     /** When present, append edge to this prefix to recover the full bounded witness. */
     witnessPrefix?: DraftHumanRepair['witness'];
   }; [key: string]: unknown }>;

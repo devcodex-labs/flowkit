@@ -2,12 +2,13 @@ import path from 'node:path';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
-import { modelSizeDiagnostic } from '../shared/contracts.mjs';
+import { authorDtoLimit, modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { during } from '../runtime/tasks.mjs';
 import { openLocalSkillStore } from './local-skill-store.mjs';
 import { startAuthorDraft, isTerminalDraft } from './draft.mjs';
 import { checkCandidate, reviewStandardCandidate, prepareImportedStandardSkill } from './standard-artifact.mjs';
-import { authorInput, authorTarget, authorIdentity as hash, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from './host-target.mjs';
+import { authorCoreResult, authorInput, authorSettlement, authorStage, authorTarget, authorIdentity as hash,
+  isNewerWorkflowVersion, sameSignedWorkflowOrigin } from './host-target.mjs';
 import { defaultSkillDescription, readSkillDescription, validateSkillDescription } from './skill-document.mjs';
 import { executeAuthorCore, rejectedReview } from './host-core.mjs';
 import { checkProfessionalSkill } from './professional-skills.mjs';
@@ -762,7 +763,7 @@ export async function createWorkflowAuthorHost(supplied) {
               if (turnDeadlineExpired(current)) throw authorError('author-deadline', 'Turn deadline exhausted');
               // A retry revalidates prerequisites without replacing its last usable stage.
               if (current.validatedStage && validatedStages.indexOf(current.validatedStage.stage) >= validatedStages.indexOf(stage)) return NO_CHANGE;
-              const value = authorInput(snapshot, capacity.maxDraftBytes);
+              const value = authorStage(snapshot, capacity.maxDraftBytes, stage);
               current.validatedStage = { stage, value, digest: hash(value), binding: hash([stagePolicy, current.fingerprint, draft.contentHash]) };
               draft.stageRecovery = { stage, turnId: current.turnId,
                 ...(value.currentPlan ? { planHash: value.currentPlan.planHash } : {}),
@@ -777,7 +778,7 @@ export async function createWorkflowAuthorHost(supplied) {
         mutate(input.draftId, undefined, (draft, state) => {
           const current = state.readTurn(draft.id, turn.turnId);
           if (draft.activeExecution !== turn.executionToken || current.executionToken !== turn.executionToken) throw authorError('author-fenced', 'Core result was fenced before staging');
-          current.preparedResult = authorInput(result, capacity.maxDraftBytes); current.preparedResultHash = hash(current.preparedResult);
+          current.preparedResult = authorCoreResult(result, capacity.maxDraftBytes); current.preparedResultHash = hash(current.preparedResult);
           draft.recoveryRef = { turnId: current.turnId, attemptId: current.attemptId, resultHash: current.preparedResultHash };
           state.writeTurn(current);
         });
@@ -805,6 +806,8 @@ export async function createWorkflowAuthorHost(supplied) {
           const failureMessage = deadline ? 'Turn deadline exhausted' : error.message;
           const message = compact ? String(failureMessage).slice(0, 192) : failureMessage;
           const size = !deadline && modelSizeDiagnostic(error.size);
+          const dtoLimit = !deadline && authorDtoLimit(error.dtoLimit);
+          const limits = { ...(size ? { size } : {}), ...(dtoLimit ? { dtoLimit } : {}) };
           const observed = Object.values(current.budget.reservations);
           const unknownWrite = observed.some(item => item.sideEffectStatus === 'unknown');
           const knownWrite = observed.some(item => item.sideEffectStatus === 'known');
@@ -816,7 +819,7 @@ export async function createWorkflowAuthorHost(supplied) {
               (['FKA_BUDGET_EXHAUSTED', 'FKA_REPAIR_EXHAUSTED', 'FKA_DEADLINE'].includes(error.code) ||
                 ['FKA_BUDGET_EXHAUSTED', 'FKA_DEADLINE'].includes(error.kind) ? 'needs-revision' : 'failed'));
             draft.reconciliationRequired = current.reconciliationRequired;
-            draft.diagnostics = [{ code, message, ...(size ? { size } : {}) },
+            draft.diagnostics = [{ code, message, ...limits },
               ...(!compact && error.code === 'FKA_REPAIR_EXHAUSTED' ? error.repairDiagnostics ?? [] : [])];
             if (code === 'FKA_INTENT_BASELINE_REVIEW_REQUIRED' && error.pendingIntentBaseline !== undefined) {
               draft.intentBaselineReview = { baseline: error.pendingIntentBaseline };
@@ -825,7 +828,7 @@ export async function createWorkflowAuthorHost(supplied) {
             draft.reviewReceipt = null; draft.approvalReceipt = null;
           }
           current.status = current.reconciliationRequired ? 'reconciliation-required' : draft.status; current.executionToken = null;
-          current.failure = { code, message, ...(size ? { size } : {}), sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
+          current.failure = { code, message, ...limits, sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
           current.settlementReserveBytes = 0;
           state.writeTurn(current);
         });
@@ -978,10 +981,11 @@ export async function createWorkflowAuthorHost(supplied) {
       }
       assertUncommittedTurn(draft, observedTurn, input.decision);
       requiredId(input.evidenceRef, 'Trusted settlement evidenceRef');
-      const observation = await options.authorization.verifySettlement?.({ ...input, namespace: options.namespace, storeId: meta.store_id,
+      const suppliedProof = await options.authorization.verifySettlement?.({ ...input, namespace: options.namespace, storeId: meta.store_id,
         attemptId: observedTurn.attemptId, resultHash: observedTurn.preparedResultHash ?? null,
         reservations: clone(observedTurn.budget.reservations), requestContext: clone(currentRequestContext), signal });
-      if (observation?.verified !== true || observation.attemptId !== observedTurn.attemptId || observation.evidenceRef !== input.evidenceRef ||
+      const observation = suppliedProof == null ? undefined : authorSettlement(suppliedProof, capacity.maxDraftBytes);
+      if (!observation || observation.attemptId !== observedTurn.attemptId || observation.evidenceRef !== input.evidenceRef ||
         observation.draftId !== draft.id || observation.turnId !== input.turnId) throw authorError('author-settlement', 'Trusted Host settlement evidence is required for the exact attempt');
       await authorize('settle', draft.collectionId, currentRequestContext, signal, { draftId: draft.id });
       return mutate(draft.id, input.expectedStateVersion, (current, state) => {
@@ -998,7 +1002,7 @@ export async function createWorkflowAuthorHost(supplied) {
         if (current.activeExecution === turn.executionToken) current.activeExecution = null;
         turn.executionToken = null;
         if (!physical?.pending.size && observation.physicalDone === true) turn.physicalOutstanding = false;
-        turn.settlement = { decision: input.decision, observation: authorInput(observation, capacity.maxDraftBytes) };
+        turn.settlement = { decision: input.decision, observation };
         if (input.decision === 'abandon') {
           current.status = 'abandoned'; current.reviewReceipt = null; current.approvalReceipt = null;
           delete current.stageRecovery;

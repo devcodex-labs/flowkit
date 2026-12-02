@@ -3,6 +3,7 @@
   "kind": "compile",
   "invalid": {
     "chainLength": 501,
+    "mode": "reserved",
     "options": {}
   },
   "valid": {

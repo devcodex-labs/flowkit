@@ -40,7 +40,6 @@ export function validateFields(literal, context) {
     report('FK_C004', '/nodes', 'Workflow nodes must be a nonempty array');
     return diagnostics;
   }
-  if (definition.nodes.length > 500) report('FK_C005', '/nodes', 'Workflow exceeds 500 nodes');
   const ids = new Set();
   const names = new Set();
   // Membership only selects local successor rules; graph ownership is validated later.
