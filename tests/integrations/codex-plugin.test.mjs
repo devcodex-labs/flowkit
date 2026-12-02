@@ -599,6 +599,11 @@ test('the default local Author uses the formal Intent SDK for validation and sta
       assert.equal(instructions.role, 'developer');
       assert.match(instructions.content, /candidate-2/);
       assert.match(instructions.content, /A Human decision required before a business action is a workflow constraint/);
+      assert.match(instructions.content, /Top-level relatedKeys must be a subset of nodes\[\]\.key in the same response/);
+      assert.match(instructions.content, /Never emit placeholder keys or guess historical IDs/);
+      assert.match(instructions.content, /Use priorRef to point to an evidenced historical object/);
+      assert.match(instructions.content, /Keep priorTargets-only keys out of relatedKeys/);
+      assert.match(instructions.content, /unresolved source or entity reference with resolved=false and CONTEXT_INCOMPLETE/);
       assert.equal(material.role, 'user');
       assert.ok(JSON.parse(material.content));
       return Response.json({ status, output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] });
@@ -619,6 +624,37 @@ test('the default local Author uses the formal Intent SDK for validation and sta
   await assert.rejects(intentRuntime.parse({ ...input, baseline: { intents: [], coverage: 'complete' } }),
     { code: 'INPUT_INVALID', details: { path: '/baseline' } });
   assert.equal(requests, beforeInvalidBaseline);
+
+  // Match the saved failure's node count and offending pointer without putting its business data in Git.
+  result = structuredClone(base);
+  result.nodes = Array.from({ length: 11 }, (_, index) => ({ ...result.nodes[0], key: `record-${index}` }));
+  result.relatedKeys = [...result.nodes.slice(0, 8).map(node => node.key), 'intent-381-placeholder'];
+  const danglingReference = { code: 'MODEL_OUTPUT_INVALID', details: { violations: [
+    { rule: 'REFERENCE_NOT_FOUND', path: '/relatedKeys/8' }
+  ] } };
+  await assert.rejects(intentRuntime.parse(input), danglingReference);
+  assert.equal(requests, beforeInvalidBaseline + 1);
+
+  const evidence = process.env.FLOWKIT_INTENT_REGRESSION_EVIDENCE;
+  if (evidence) {
+    const observations = JSON.parse(await readFile(path.join(evidence, 'provider-observations.json'), 'utf8'));
+    const { draft, turn } = JSON.parse(await readFile(path.join(evidence, 'final-new-author-rows.json'), 'utf8'));
+    const saved = observations[0].receipts.at(-1).receipt.output[0].content[0].text;
+    // The recorded Codex response precedes the adapter's canonical source-quote decoding.
+    result = JSON.parse(saved, function (key, value) {
+      if (key === 'quote' && value === null && typeof this.root === 'string' && typeof this.pointer === 'string') return;
+      return value;
+    });
+    assert.equal(result.nodes.length, 11);
+    assert.equal(result.relatedKeys[8], 'intent-381-placeholder');
+    assert.equal(result.nodes.some(node => node.key === result.relatedKeys[8]), false);
+    const originalRequest = { input: `Initial workflow request:\n${turn.draftInputs[0]}\n\nUser follow-up 1:\n${turn.draftInputs[1]}`,
+      context: { currentDraft: { draftId: draft.id, operation: draft.operation, goal: draft.goal }, suppliedContext: null },
+      baseline: draft.intentBaseline, output: { evidence: true, suggestions: false } };
+    const beforeSavedFixture = requests;
+    await assert.rejects(intentRuntime.parse(originalRequest), danglingReference);
+    assert.equal(requests, beforeSavedFixture + 1);
+  }
 
   const issue = optionKeys => ({ key: 'decision', ownerKey: null, fieldTarget: null, code: 'CHOOSE_RECORD', category: 'ambiguity',
     message: 'Choose a record.', sources: [source], candidates: [

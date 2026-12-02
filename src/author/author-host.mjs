@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { types } from 'node:util';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { authorDtoLimit, modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { during } from '../runtime/tasks.mjs';
@@ -45,6 +46,49 @@ const countsPendingCandidate = draft => !!draft && !isTerminalDraft(draft) && !d
   (!!draft.candidate || !!draft.stageRecovery?.candidateHash) && !draft.savedReceipt;
 const turnDeadlineExpired = turn => turn.deadlineExpired === true || turn.failure?.code === 'FKA_DEADLINE' ||
   (turn.budget.deadlineMs !== undefined && Date.now() >= turn.budget.deadlineMs);
+
+const intentViolationRules = new Set(['STRUCTURE', 'REFERENCE_NOT_FOUND', 'SEMANTIC_INVARIANT', 'SOURCE_INVALID',
+  'DUPLICATE_ID', 'MISSING_REQUIRED', 'FIELD_OWNERSHIP']);
+const intentViolationCollections = new Set(['relatedKeys', 'nodes', 'constraints', 'references', 'relations', 'priorTargets',
+  'changes', 'observations', 'issues', 'inferences', 'evidence', 'suggestions', 'sources', 'children', 'intentIds',
+  'candidates', 'questions', 'optionKeys', 'deltaHints', 'fieldResults']);
+const intentViolationMembers = new Set([...intentViolationCollections, 'version', 'kind', 'normalizedInput', 'historyCoverage',
+  'usedHistory', 'messages', 'turn', 'effective', 'key', 'parentKey', 'priorRef', 'root', 'pointer', 'quote', 'ownerKey',
+  'referenceKey', 'intentKey', 'fromKey', 'toKey', 'operation', 'effect', 'targetKind', 'targetKey', 'conditionKey',
+  'inputs', 'facts', 'goal', 'description', 'condition', 'fieldTarget', 'container', 'field', 'path', 'expressionJson',
+  'valueJson', 'semantic', 'scope', 'resolved', 'entityRef', 'understanding', 'expectedOutput', 'action', 'domain',
+  'target', 'optional', 'code', 'message', 'text', 'extensions']);
+const intentValidatorKeywords = new Set(['type', 'required', 'additionalProperties', 'enum', 'const', 'format',
+  'pattern', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems', 'anyOf', 'oneOf', 'allOf']);
+const ownData = (value, key) => value && typeof value === 'object' && !types.isProxy(value)
+  ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
+
+function intentViolationPath(path, maxLength) {
+  if (typeof path !== 'string' || path.length > maxLength || (path !== '' && !path.startsWith('/'))) return;
+  // SDK pointers can include names taken from the candidate, including unexpected property names.
+  return path.split('/').map((part, index, parts) => index === 0 || intentViolationMembers.has(part) ||
+    (intentViolationCollections.has(parts[index - 1]) && /^(?:0|[1-9][0-9]{0,3})$/.test(part)) ? part : '*').join('/');
+}
+
+export function sanitizeIntentViolations(error, compact = false) {
+  if (ownData(error, 'code') !== 'MODEL_OUTPUT_INVALID') return [];
+  const details = ownData(error, 'details') ?? ownData(ownData(error, 'cause'), 'details');
+  const violations = ownData(details, 'violations');
+  if (types.isProxy(violations) || !Array.isArray(violations)) return [];
+  const safe = [];
+  for (let index = 0; index < Math.min(violations.length, compact ? 1 : 20); index++) {
+    const entry = ownData(violations, index);
+    const rule = ownData(entry, 'rule'), code = ownData(entry, 'code');
+    const path = intentViolationPath(ownData(entry, 'path'), compact ? 64 : 192);
+    const field = ownData(entry, 'field'), validator = ownData(entry, 'validator');
+    const diagnostic = { ...(intentViolationRules.has(rule) ? { rule } : {}),
+      ...(code === 'MODEL_OUTPUT_INVALID' || intentViolationRules.has(code) ? { code } : {}),
+      ...(path !== undefined ? { path } : {}), ...(intentViolationMembers.has(field) ? { field } : {}),
+      ...(intentValidatorKeywords.has(validator) ? { validator } : {}) };
+    if (Object.keys(diagnostic).length) safe.push(diagnostic);
+  }
+  return safe;
+}
 
 function activeReviewRejection(draft) {
   if (!draft.candidate) return;
@@ -807,7 +851,9 @@ export async function createWorkflowAuthorHost(supplied) {
           const message = compact ? String(failureMessage).slice(0, 192) : failureMessage;
           const size = !deadline && modelSizeDiagnostic(error.size);
           const dtoLimit = !deadline && authorDtoLimit(error.dtoLimit);
-          const limits = { ...(size ? { size } : {}), ...(dtoLimit ? { dtoLimit } : {}) };
+          const intentViolations = code === 'MODEL_OUTPUT_INVALID' ? sanitizeIntentViolations(error, compact) : [];
+          const diagnostic = { code, message, ...(size ? { size } : {}), ...(dtoLimit ? { dtoLimit } : {}),
+            ...(intentViolations.length ? { intentViolations } : {}) };
           const observed = Object.values(current.budget.reservations);
           const unknownWrite = observed.some(item => item.sideEffectStatus === 'unknown');
           const knownWrite = observed.some(item => item.sideEffectStatus === 'known');
@@ -819,7 +865,7 @@ export async function createWorkflowAuthorHost(supplied) {
               (['FKA_BUDGET_EXHAUSTED', 'FKA_REPAIR_EXHAUSTED', 'FKA_DEADLINE'].includes(error.code) ||
                 ['FKA_BUDGET_EXHAUSTED', 'FKA_DEADLINE'].includes(error.kind) ? 'needs-revision' : 'failed'));
             draft.reconciliationRequired = current.reconciliationRequired;
-            draft.diagnostics = [{ code, message, ...limits },
+            draft.diagnostics = [diagnostic,
               ...(!compact && error.code === 'FKA_REPAIR_EXHAUSTED' ? error.repairDiagnostics ?? [] : [])];
             if (code === 'FKA_INTENT_BASELINE_REVIEW_REQUIRED' && error.pendingIntentBaseline !== undefined) {
               draft.intentBaselineReview = { baseline: error.pendingIntentBaseline };
@@ -828,7 +874,7 @@ export async function createWorkflowAuthorHost(supplied) {
             draft.reviewReceipt = null; draft.approvalReceipt = null;
           }
           current.status = current.reconciliationRequired ? 'reconciliation-required' : draft.status; current.executionToken = null;
-          current.failure = { code, message, ...limits, sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
+          current.failure = { ...diagnostic, sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
           current.settlementReserveBytes = 0;
           state.writeTurn(current);
         });

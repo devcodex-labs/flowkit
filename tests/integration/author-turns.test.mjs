@@ -10,6 +10,7 @@ import { runArtifact, isControlSignal } from '../../src/index.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { compileArtifactDraft } from '../../src/compiler/api.mjs';
 import { createWorkflowAuthorHost } from '../../dist/host.mjs';
+import { sanitizeIntentViolations } from '../../src/author/author-host.mjs';
 
 async function setup(t, overrides) {
   const dir = await mkdtemp(path.join(tmpdir(), 'flowkit-author-turns-'));
@@ -853,6 +854,18 @@ test('A clarification with invalid Intent output resumes after restart using bot
   const contextSnapshot = { binding: 'local-preview' };
   let failures = 2;
   const attempts = [];
+  const secret = 'sk-fixture-should-never-be-persisted';
+  const reference = { rule: 'REFERENCE_NOT_FOUND', path: '/relatedKeys/8' };
+  const unsafe = { code: 'MODEL_OUTPUT_INVALID', rule: 'STRUCTURE', path: `/nodes/0/${secret}`, field: 'nodes', validator: 'type',
+    value: secret, expected: [{ secret }], actual: { secret }, rawInput: secret, rawOutput: secret };
+  const overlong = { rule: secret.repeat(20), path: '/nodes/'.repeat(35), field: { secret }, validator: secret, code: secret };
+  const filler = { rule: 'STRUCTURE', path: '/nodes/0' };
+  const error = Object.assign(new Error('Provider output referenced a missing field'), { code: 'MODEL_OUTPUT_INVALID',
+    details: { violations: [reference, unsafe, overlong, ...Array(18).fill(filler), { rule: 'STRUCTURE', path: '/nodes/99' }],
+      rawResponse: secret } });
+  const expected = [reference, { code: 'MODEL_OUTPUT_INVALID', rule: 'STRUCTURE', path: '/nodes/0/*', field: 'nodes', validator: 'type' },
+    ...Array(17).fill(filler)];
+  assert.deepEqual(sanitizeIntentViolations(error, true), [reference]);
   f.options.execution.request = async input => {
     if (input.stage !== 'intent') return request(input);
     attempts.push(input.request);
@@ -865,7 +878,7 @@ test('A clarification with invalid Intent output resumes after restart using bot
     if (failures > 0) {
       failures--;
       f.calls.push(input);
-      throw Object.assign(new Error('Provider output referenced a missing field'), { code: 'MODEL_OUTPUT_INVALID' });
+      throw error;
     }
     return request(input);
   };
@@ -875,6 +888,18 @@ test('A clarification with invalid Intent output resumes after restart using bot
   const pending = await advance(f, waiting, { input: answer, contextSnapshot, turnId: 'a-answer' });
   assert.equal(pending.status, 'needs-revision', JSON.stringify({ diagnostics: pending.diagnostics, dispatches: attempts.length }));
   assert.equal(pending.diagnostics[0].code, 'MODEL_OUTPUT_INVALID');
+  assert.deepEqual(pending.diagnostics[0].intentViolations, expected);
+  const db = new DatabaseSync(path.join(f.dir, 'author.sqlite'), { readOnly: true });
+  try {
+    const draftRow = db.prepare('SELECT payload FROM fk_author_drafts WHERE draft_id=?').get(draft.id).payload;
+    const turnRow = db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(draft.id, 'a-answer').payload;
+    assert.deepEqual(JSON.parse(draftRow).diagnostics[0].intentViolations, expected);
+    assert.deepEqual(JSON.parse(turnRow).failure, { ...pending.diagnostics[0], sideEffectStatus: 'none' });
+    for (const value of [secret, 'rawResponse', 'rawInput', 'rawOutput', '"expected"', '"actual"']) {
+      assert.equal(draftRow.includes(value), false);
+      assert.equal(turnRow.includes(value), false);
+    }
+  } finally { db.close(); }
   assert.equal(pending.candidate, null);
   assert.deepEqual(pending.questions, []);
   assert.equal(attempts.length, 3);
