@@ -7,6 +7,7 @@ import { openLocalSkillStore } from './local-skill-store.mjs';
 import { startAuthorDraft, isTerminalDraft } from './draft.mjs';
 import { checkCandidate, reviewStandardCandidate, prepareImportedStandardSkill } from './standard-artifact.mjs';
 import { authorInput, authorTarget, authorIdentity as hash, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from './host-target.mjs';
+import { defaultSkillDescription, readSkillDescription, validateSkillDescription } from './skill-document.mjs';
 import { executeAuthorCore, rejectedReview } from './host-core.mjs';
 import { checkProfessionalSkill } from './professional-skills.mjs';
 import { discoverPublication, cleanupPublicationGeneration } from './host-discovery.mjs';
@@ -390,6 +391,7 @@ export async function createWorkflowAuthorHost(supplied) {
   }
   const host = {
     async start(input, currentRequestContext, signal) {
+      if (input.target?.description !== undefined) validateSkillDescription(input.target.description);
       await authorize('start', input.collectionId, currentRequestContext, signal, { operation: input.operation ?? 'create', targetRef: input.targetRef, target: input.target });
       requiredId(input.requestId, 'requestId');
       const scope = operationScope(currentRequestContext, input.collectionId);
@@ -437,13 +439,15 @@ export async function createWorkflowAuthorHost(supplied) {
           throw authorError('author-conflict', 'Import update requires the same signed origin and a newer version');
         }
         const importedTarget = imported && { skillId: imported.manifest.skillId, name: imported.manifest.name,
-          description: input.goal, version: imported.manifest.version };
+          description: readSkillDescription(imported.files['SKILL.md']), version: imported.manifest.version };
+        const target = { skillId: previous?.manifest.skillId ?? randomUUID(), name: previous?.manifest.name ?? 'workflow',
+          version: '1.0.0', ...input.target, ...importedTarget };
+        target.description ??= previous ? readSkillDescription(previous.files['SKILL.md']) : defaultSkillDescription(input.goal);
         const draft = { ...initial, namespace: options.namespace, collectionId: input.collectionId,
           startRequestId: input.requestId, startFingerprint: fingerprint, stateVersion: 1, contentRevision: 1,
           coreIdentity: options.coreIdentity,
           ownerScope: { principalId: currentRequestContext.principalId, workspaceId: currentRequestContext.workspaceId },
-          target: { skillId: previous?.manifest.skillId ?? randomUUID(), name: previous?.manifest.name ?? 'workflow',
-            description: input.goal, version: '1.0.0', ...input.target, ...importedTarget },
+          target,
           operation, previousHash: previous?.hash ?? null,
           collectionBinding: collection ? hash(collection) : null,
           previousCandidate: previous, activeExecution: null, publications: {} };
@@ -492,6 +496,7 @@ export async function createWorkflowAuthorHost(supplied) {
         isCurrent: currentActive === saved.candidateHash });
     },
     async advanceTurn(input, currentRequestContext, signal, { admissionSignal, admitted } = {}) {
+      if (input.target?.description !== undefined) validateSkillDescription(input.target.description);
       const initial = read(input.draftId);
       const beforeAdmission = signal && admissionSignal ? AbortSignal.any([signal, admissionSignal]) : admissionSignal ?? signal;
       await authorize('advance', initial.collectionId, currentRequestContext, beforeAdmission, { draftId: initial.id });

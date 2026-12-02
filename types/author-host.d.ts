@@ -194,7 +194,9 @@ export interface AuthorDiscoveryMapping {
   [key: string]: unknown;
 }
 export interface AuthorTargetRef { collectionId: string; skillId: string; baseArtifactHash: string; baseVersion: string }
-export interface AuthorStartInput { collectionId: string; requestId: string; goal: string; choices?: AuthorChoices; target?: AuthorTarget; operation?: 'create' | 'update' | 'import'; targetRef?: AuthorTargetRef; importSource?: { sourceRef: string; mode: 'new-collection' | 'migration' } }
+export interface AuthorStartInput { collectionId: string; requestId: string; goal: string; choices?: AuthorChoices;
+  /** Workflow Skill metadata. An omitted description is derived for creation or read from the verified Skill for updates and imports. */
+  target?: Partial<AuthorTarget>; operation?: 'create' | 'update' | 'import'; targetRef?: AuthorTargetRef; importSource?: { sourceRef: string; mode: 'new-collection' | 'migration' } }
 export interface AuthorTurnInput {
   draftId: string; expectedStateVersion: number; turnId: string; input: string; kind?: 'authoring' | 'review-only' | 'retry';
   candidateHash?: string;

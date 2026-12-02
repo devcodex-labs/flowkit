@@ -20,6 +20,7 @@ import { generateLayout } from '../../scripts/workflow-viewer/auto-layout.mjs';
 import { runArtifact } from '../../src/runtime/run.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
+import { readSkillDescription } from '../../src/author/skill-document.mjs';
 import { bindProfessionalNeeds } from '../../src/author/workflow-professional-bindings.mjs';
 import { prepareProfessionalSkill } from '../../src/author/professional-skills.mjs';
 import { openLocalSkillStore } from '../../src/author/local-skill-store.mjs';
@@ -31,6 +32,44 @@ import { createIndependentAgentAdapter, openOfflineWorkflowDependencies, runAppr
 import { browserIdentity, confirmInTestBrowser, monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 
 const localOwnerScope = { namespace: 'flowkit-local', principalId: 'flowkit-local-owner', workspaceId: 'flowkit-local' };
+
+test('SD local MCP prepares a P2 candidate from a long goal without a description field', async t => {
+  const root = await ownedDirectory(t);
+  const dataDir = path.join(root, 'data');
+  const credential = 'controlled-sd-fixture-credential';
+  const title = '核对工时并验证副本 🚀';
+  const goal = title + '\r\n' + Array(110).fill('保留补充要求和原始输入。').join('\n');
+  const service = await startLocalMcp({ dataDir, exportDir: path.join(root, 'exports'), listen: { port: 0 } },
+    { credential, modelBinding: monthlyTimesheetModel({ interactive: true }) });
+  const client = new Client({ name: 'sd-long-goal', version: '1' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url), {
+      requestInit: { headers: { authorization: 'Bearer ' + credential } }
+    }));
+    const call = async (name, args) => {
+      const response = await client.callTool({ name, arguments: args });
+      assert.notEqual(response.isError, true, JSON.stringify(response));
+      return JSON.parse(response.content[0].text);
+    };
+    const draft = await call('flowkit_start_workflow', { operation: 'create', requestId: 'sd-long', goal, executionMode: 'interactive-p2' });
+    const ready = await call('flowkit_prepare_workflow', { turn: { draftId: draft.id, turnId: 'sd-long',
+      input: goal, expectedStateVersion: draft.stateVersion, target: { name: 'monthly-timesheet' } } });
+    assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+    const db = new DatabaseSync(path.join(dataDir, 'author.sqlite'), { readOnly: true });
+    try {
+      const stored = JSON.parse(db.prepare('SELECT payload FROM fk_author_drafts WHERE draft_id=?').get(draft.id).payload);
+      const turn = JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=?').get(draft.id).payload);
+      assert.equal(stored.goal, goal);
+      assert.equal(turn.request.input, goal);
+      assert.equal(stored.target.description, title);
+      assert.equal(readSkillDescription(stored.candidate.files['SKILL.md']), title);
+      assert.equal(stored.candidate.hash, ready.candidate.candidateHash);
+      assert.equal(stored.candidate.manifest.implementedStage, 'P2');
+      assert.equal(stored.reviewReceipt.qualified, true);
+      assert.equal(stored.approvalReceipt, null);
+    } finally { db.close(); }
+  } finally { await client.close(); assert.equal((await service.close()).closed, true); }
+});
 
 test('Human repair diagnostics reach the Author task, persisted draft and authorized local MCP', async t => {
   const root = await ownedDirectory(t);
@@ -3396,6 +3435,16 @@ test('local MCP imports an intact three-file export only from a trusted origin a
   const add = { requestId: 'trusted', ...trusted };
   const pending = await call(targetClient, 'flowkit_add_workflow', add);
   assert.ok(pending.confirmationUrl, JSON.stringify(pending));
+  const signed = readPortableExport(files, exportTrust([sender.exportPublicKey])).candidate;
+  const db = new DatabaseSync(path.join(receiverConfig.dataDir, 'author.sqlite'), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT payload FROM fk_author_drafts WHERE json_extract(payload,'$.operation')='import'").get();
+    const imported = JSON.parse(row.payload);
+    assert.equal(signed.hash, ready.candidate.candidateHash);
+    assert.equal(imported.target.description, readSkillDescription(signed.files['SKILL.md']));
+    assert.deepEqual(imported.candidate.files, signed.files);
+    assert.equal(imported.candidate.manifest.importedFrom.hash, signed.hash);
+  } finally { db.close(); }
   const sourceView=readWorkflowPageData(files['workflow.html']);
   const receiverView=readWorkflowPageData(await (await fetch(pending.confirmationUrl,{headers:{cookie}})).text());
   assert.notEqual(receiverView.candidateHash,sourceView.candidateHash);

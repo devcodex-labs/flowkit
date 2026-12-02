@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fixture, context, intent, proposal, executableProposal, source } from './author-host-fixture.mjs';
+import { readSkillDescription } from '../../src/author/skill-document.mjs';
 import { runArtifact, isControlSignal } from '../../src/index.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { compileArtifactDraft } from '../../src/compiler/api.mjs';
@@ -32,6 +34,54 @@ async function save(f, approved, id = 'save') {
     approvalRef: approved.approvalReceipt.approvalRef }, context);
 }
 function agentResult(result) { return { status: 'succeeded', events: [], result }; }
+
+test('SD defaults preserve the goal and explicit descriptions at the Unicode boundary', async t => {
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true });
+  const short = '核对工时 🌱';
+  const maximum = '中'.repeat(1023) + '🚀';
+  const target = { name: 'inspect', version: '1.0.0' };
+  for (const [goal, expected] of [[short, short], [maximum + '🧪\r\n补充要求', maximum], ['\uD800', 'FlowKit workflow']]) {
+    const draft = await f.start({ requestId: 'sd-default-' + expected.length, goal, target });
+    assert.equal(draft.goal, goal);
+    assert.equal(draft.target.description, expected);
+  }
+  const explicit = await f.start({ requestId: 'sd-explicit', goal: short, target: { ...target, description: maximum } });
+  assert.equal(explicit.target.description, maximum);
+  const description = '  用途 "工时" 🚀\n第二行  ';
+  const ready = await advance(f, explicit, { target: { description } });
+  assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+  assert.equal(ready.goal, short);
+  assert.equal(ready.target.description, description);
+  assert.equal(readSkillDescription(ready.candidate.files['SKILL.md']), description);
+});
+
+test('SD invalid explicit descriptions do not admit a draft, a turn, or an import read', async t => {
+  let importReads = 0;
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true,
+    resolveImportSource: async () => { importReads++; return null; } });
+  await f.register();
+  const approved = await approve(f, await advance(f, await f.start()));
+  const before = await current(f, approved);
+  const calls = f.calls.length;
+  const db = new DatabaseSync(path.join(f.dir, 'author.sqlite'), { readOnly: true });
+  const persisted = () => ['drafts', 'turns'].map(table => db.prepare('SELECT payload FROM fk_author_' + table).all());
+  try {
+    const original = persisted();
+    const error = { name: 'TypeError', message: 'Skill description must contain 1–1024 Unicode characters' };
+    for (const description of [null, '', ' \t\n', '\uD800', '🚀'.repeat(1025)]) {
+      await assert.rejects(f.start({ requestId: 'invalid-sd', target: { description } }), error);
+      await assert.rejects(f.host.advanceTurn({ draftId: approved.id, expectedStateVersion: before.stateVersion,
+        turnId: 'invalid-sd', input: 'Inspect', target: { description } }, context), error);
+    }
+    await assert.rejects(f.start({ requestId: 'invalid-sd-import', operation: 'import', target: { description: '' },
+      importSource: { mode: 'new-collection', sourceRef: 'test-source' } }), error);
+    assert.deepEqual(persisted(), original);
+    assert.deepEqual(await current(f, approved), before);
+    assert.equal(f.calls.length, calls);
+    assert.equal(importReads, 0);
+  } finally { db.close(); }
+  assert.equal((await f.start({ requestId: 'invalid-sd' })).status, 'draft');
+});
 
 test('R-03 S03: unresolved publication offers a draft recommendation and custom input before planning', async t => {
   const f = await setup(t, { defaults: {} });
@@ -269,7 +319,12 @@ test('I2 S06/S07/S56/S57/S58/S81: update pins an exact no-DSL baseline and prese
   const targetRef = { collectionId: 'team', skillId: first.target.skillId, baseArtifactHash: first.candidate.manifest.artifactHash, baseVersion: '1.0.0' };
   await assert.rejects(f.start({ requestId: 'wrong', operation: 'update', targetRef: { ...targetRef, baseArtifactHash: 'sha256:' + 'b'.repeat(64) } }), /baseline/);
   await assert.rejects(f.start({ requestId: 'same', operation: 'update', targetRef, target: { version: '1.0.0' } }), /unused version/);
+  const inherited = await f.start({ requestId: 'inherit-description', operation: 'update', targetRef,
+    goal: '新需求不替换已批准版本的用途说明。', target: { version: '2.0.0' } });
+  assert.equal(inherited.target.description, readSkillDescription(first.candidate.files['SKILL.md']));
+  assert.equal(inherited.previousHash, first.candidate.hash);
   const update = await f.start({ requestId: 'update', operation: 'update', targetRef, target: { name: 'inspect', description: 'Updated', version: '2.0.0' } });
+  assert.equal(update.target.description, 'Updated');
   const beforeUpdate = f.calls.length;
   const ready = await advance(f, update, { input: 'Inspect with the existing API retained' });
   assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics)); assert.equal(ready.target.skillId, first.target.skillId);
@@ -368,6 +423,7 @@ test('I2 S50/S61: copy import uses trusted approved source, new IDs, exact files
     importSource: { mode: 'new-collection', sourceRef: 'approved-source' } }, targetContext);
   assert.equal(imported.status, 'needs-review'); assert.equal(target.calls.length, 0);
   assert.notEqual(imported.target.skillId, original.target.skillId); assert.equal(imported.candidate.manifest.collectionId, 'copy');
+  assert.equal(imported.target.description, readSkillDescription(original.candidate.files['SKILL.md']));
   assert.deepEqual(imported.candidate.files, original.candidate.files); assert.notEqual(imported.candidate.hash, original.candidate.hash);
   const reviewed = await target.host.advanceTurn({ draftId: imported.id, expectedStateVersion: imported.stateVersion, turnId: 'review-import',
     kind: 'review-only', input: 'Review source approval and copied candidate' }, targetContext);
