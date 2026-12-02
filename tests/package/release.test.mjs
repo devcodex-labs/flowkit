@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { create as createTar, Header } from 'tar';
+import { create as createTar, Header, WriteEntry } from 'tar';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { assessRelease, packRelease, verifyRelease } from '../../scripts/release.mjs';
 import { packageFiles } from '../../scripts/package-files.mjs';
@@ -22,6 +22,12 @@ function header(path, fields = {}) {
   const entry = new Header({ path, type: 'File', size: 0, mode: 0o644, uid: 0, gid: 0, mtime: new Date(0), ...fields });
   entry.encode();
   return Buffer.from(entry.block);
+}
+async function writeFixtureArchive(root, file, members) {
+  // Supply bytes directly: tar v8's lstat/open identity check skips fixture files on Windows Node 22.13.
+  const entries = await Promise.all(members.map(async member =>
+    new WriteEntry({ path: member, mode: 0o644 }, await readFile(path.join(root, member)))));
+  await createTar({ file, prefix: 'package', gzip: true, portable: true, strict: true }, entries);
 }
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'flowkit-release-tests-'));
@@ -46,7 +52,7 @@ async function syntheticArtifact(root) {
     const source=packageFiles.find(([,output])=>output===member)?.[0]??member;
     files.push({path:member,sha256:digest(await readFile(path.join(root,source)))});
   }
-  await createTar({cwd:root,file:path.join(directory,filename),prefix:'package',gzip:true,portable:true},files.map(file=>file.path));
+  await writeFixtureArchive(root,path.join(directory,filename),files.map(file=>file.path));
   const bytes=await readFile(path.join(directory,filename));
   const manifest={schemaVersion:1,name:'@devcodex-labs/flowkit',version:tag.slice(1),tag,npmTag:'next',filename,sha256:digest(bytes),files};
   await writeFile(path.join(directory,'release.json'),JSON.stringify(manifest));
@@ -96,12 +102,12 @@ test('real archive omissions, duplicate members, substituted content and non-tar
   const root=await fixture(t);const {directory,filename,manifest}=await syntheticArtifact(root);
   const target=path.join(directory,filename),metadata=path.join(directory,'release.json'),members=manifest.files.map(file=>file.path);
   for(const list of [members.slice(1),[...members,members[0]]]){
-    await createTar({cwd:root,file:target,prefix:'package',gzip:true,portable:true},list);
+    await writeFixtureArchive(root,target,list);
     await writeFile(metadata,JSON.stringify({...manifest,sha256:digest(await readFile(target))}));
     await assert.rejects(verifyRelease(root,tag),/archive|tar member/);
   }
   await writeFile(path.join(root,'dist/index.mjs'),'substituted artifact content');
-  await createTar({cwd:root,file:target,prefix:'package',gzip:true,portable:true},members);
+  await writeFixtureArchive(root,target,members);
   await writeFile(metadata,JSON.stringify({...manifest,sha256:digest(await readFile(target))}));
   await assert.rejects(verifyRelease(root,tag),/archive content mismatch/);
   await writeFile(target,'not a gzip tarball');await writeFile(metadata,JSON.stringify({...manifest,sha256:digest(Buffer.from('not a gzip tarball'))}));
