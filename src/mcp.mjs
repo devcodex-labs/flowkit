@@ -193,12 +193,13 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
   });
   const turn = z.object({
     draftId: id, turnId: id, expectedStateVersion: z.number().int().positive(), input: z.string().min(1).max(maxBytes),
-    kind: z.enum(['authoring', 'review-only']).optional(), candidateHash: hash.optional(), confirmedPlanHash: hash.optional(),
+    kind: z.enum(['authoring', 'review-only', 'retry']).optional(), retryRef: id.optional(),
+    candidateHash: hash.optional(), confirmedPlanHash: hash.optional(),
     reconfirmIntentBaseline: z.boolean().optional(),
     useCapabilityGraph: z.boolean().optional().describe('Request authorized capability discovery before planning when the task needs it.'),
     choices: z.object({ executionMode: z.enum(workflowExecutionModes).optional() }).strict().optional(),
     target: z.object({ name: id.optional(), version: id.optional() }).strict().optional()
-  }).strict();
+  }).strict().refine(value => (value.kind === 'retry') === Boolean(value.retryRef), 'A retry requires its exact retryRef');
   const material = z.object({ id, title: z.string().trim().min(1).max(160), content: z.string().min(1).max(12000) });
   const materialSources = z.array(z.discriminatedUnion('kind', [
     material.extend({ kind: z.literal('text') }).strict(),
@@ -313,7 +314,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         });
     }
     if (workflowUi.recover) {
-      tool('flowkit_recover_workflow', 'Reconcile an interrupted local Author draft without replaying unknown effects.',
+      tool('flowkit_recover_workflow', 'Reconcile or settle a failed Author turn. If a stage retryRef is returned, use kind=retry with the same turn and original input.',
         { collectionId: id, draftId: id, expectedStateVersion: z.number().int().positive() },
         async ({ collectionId, ...input }, ctx) => {
           await exactDraft(collectionId, input.draftId, ctx.signal);

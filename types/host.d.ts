@@ -100,6 +100,8 @@ export interface ApiHostOptions {
   transport?: 'http' | 'codex-cli';
   /** A trusted request binding reports its actual dispatch through onProviderDispatch. */
   reportsProviderDispatch?: boolean;
+  /** Measure the byte length of the exact HTTP body or Codex stdin produced by the trusted request binding. */
+  measureRequest?(body: TaskJsonObject): number;
   tools?: ApiHostTool[];
   authorizeTool?(context: { scope: string; task: AgentTaskV2; name: string; args: unknown; signal: AbortSignal }): boolean | Promise<boolean>;
   supportsTools?: boolean;

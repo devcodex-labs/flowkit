@@ -1270,18 +1270,21 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
       return draft;
     };
     function recoveryAttempt(draft) {
-      if (draft.status !== 'reconciliation-required') return undefined;
-      return draft.recoveryRef ?? (draft.physicalOutstanding.length === 1 ? draft.physicalOutstanding[0] : undefined);
+      if (draft.status === 'reconciliation-required') {
+        return draft.recoveryRef ?? draft.stageRecovery ?? (draft.physicalOutstanding.length === 1 ? draft.physicalOutstanding[0] : undefined);
+      }
+      if (['failed', 'needs-revision', 'needs-clarification', 'cancelled'].includes(draft.status)) return draft.stageRecovery;
     }
 
     async function recover({ draftId, expectedStateVersion }, requestContext, signal) {
       const draft = await authorHost.readDraft({ draftId }, requestContext, signal);
-      if (draft.status !== 'reconciliation-required') return draft;
       const attempt = recoveryAttempt(draft);
+      if ((!attempt && draft.status !== 'reconciliation-required') || attempt?.settled) return draft;
       if (!attempt) throw new Error('没有可由本机服务核验的恢复记录，请由 Host 对账。');
       const evidenceRef = randomUUID();
       const resultHash = attempt.resultHash ?? null;
       const decision = resultHash ? 'confirm-result' : 'confirm-no-effect';
+      if (attempt.stage) await reauthorizeDraftSources(draftId, requestContext, signal, draft.collectionId);
       recoveryProofs.set(evidenceRef, { draftId, ...attempt, decision, resultHash });
       try {
         await authorHost.settleTurn({ draftId, turnId: attempt.turnId, decision, evidenceRef, expectedStateVersion }, requestContext, signal);
@@ -1590,7 +1593,9 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
         diagnostics: draft.diagnostics?.map(authorDiagnostic),
         review: publicReview({ receipt: draft.reviewReceipt, rejection: draft.reviewRejection }),
         ...(draft.documentProgress ? { documentProgress: draft.documentProgress } : {}),
-        ...(attempt ? { recovery: { tool: 'flowkit_recover_workflow', turnId: attempt.turnId } } : {}),
+        ...(attempt ? { recovery: { tool: 'flowkit_recover_workflow', turnId: attempt.turnId,
+          ...(attempt.stage ? { stage: attempt.stage, planHash: attempt.planHash, candidateHash: attempt.candidateHash,
+            settled: attempt.settled, retryRef: attempt.retryRef } : {}) } } : {}),
         ...(draft.plan?.planHash ? { planHash: draft.plan.planHash } : {}),
         ...(draft.candidate ? { candidate: { name: draft.candidate.manifest.name, version: draft.candidate.manifest.version,
           candidateHash: draft.candidate.hash, previewUrl: previewUrl(draft), layoutRevision: layoutRevisionOf(draft.candidate.hash),

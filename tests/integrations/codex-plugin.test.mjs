@@ -71,6 +71,66 @@ test('SD local MCP prepares a P2 candidate from a long goal without a descriptio
   } finally { await client.close(); assert.equal((await service.close()).closed, true); }
 });
 
+test('AR: local MCP settles and retries the exact staged candidate through review only', async t => {
+  const root = await ownedDirectory(t);
+  const config = { dataDir: path.join(root, 'data'), exportDir: path.join(root, 'exports'), listen: { port: 0 } };
+  const credential = 'controlled-author-recovery-fixture';
+  const modelBinding = monthlyTimesheetModel({ interactive: true });
+  const original = modelBinding.execution.request;
+  const stages = [];
+  let fail = true, service, client;
+  modelBinding.execution.request = async (input, scope) => {
+    const stage = input.prepared?.task.node.id ?? 'intent';
+    stages.push(stage);
+    if (stage === 'semantic-review' && fail) throw Object.assign(new Error('Controlled review transport stopped'), {
+      code: 'size-limit', size: { stage, source: 'adapter', object: 'http-request', transport: 'http',
+        actualBytes: 280000, limitBytes: 262144, ignored: 'private fixture text' }
+    });
+    return original(input, scope);
+  };
+  async function connect() {
+    service = await startLocalMcp(config, { credential, modelBinding });
+    client = new Client({ name: 'stage-recovery', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(service.url),
+      { requestInit: { headers: { authorization: 'Bearer ' + credential } } }));
+  }
+  async function call(name, args, error = false) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError === true, error, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await connect();
+    const goal = '核对工时后验证副本。';
+    const draft = await call('flowkit_start_workflow', { operation: 'create', requestId: 'start', goal, executionMode: 'interactive-p2' });
+    const turn = { draftId: draft.id, turnId: 'original', input: goal, expectedStateVersion: draft.stateVersion };
+    const failed = await call('flowkit_prepare_workflow', { turn });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.candidate, undefined);
+    assert.equal(failed.recovery.stage, 'candidate');
+    assert.deepEqual(failed.diagnostics[0].size, { stage: 'semantic-review', source: 'adapter', object: 'http-request',
+      transport: 'http', actualBytes: 280000, limitBytes: 262144 });
+    assert.deepEqual(stages, ['intent', 'proposal', 'semantic-review']);
+    await client.close();
+    assert.equal((await service.close()).closed, true);
+    await connect();
+    const settled = await call('flowkit_recover_workflow', { draftId: draft.id, expectedStateVersion: failed.stateVersion });
+    assert.ok(settled.recovery.retryRef);
+    const retry = { ...turn, kind: 'retry', retryRef: settled.recovery.retryRef, expectedStateVersion: settled.stateVersion };
+    await call('flowkit_prepare_workflow', { turn: { ...retry, input: 'Changed material' } }, true);
+    fail = false;
+    stages.length = 0;
+    const ready = await call('flowkit_prepare_workflow', { turn: retry });
+    assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+    assert.equal(ready.candidate.candidateHash, failed.recovery.candidateHash);
+    assert.equal(ready.review.qualified, true);
+    assert.deepEqual(stages, ['semantic-review']);
+  } finally {
+    await client?.close();
+    if (service) assert.equal((await service.close()).closed, true);
+  }
+});
+
 test('Human repair diagnostics reach the Author task, persisted draft and authorized local MCP', async t => {
   const root = await ownedDirectory(t);
   const dataDir = path.join(root, 'data');
@@ -146,17 +206,21 @@ test('local Codex provider accepts a completed CLI turn beyond the former reques
   // while production still uses the normal spawn, stdin and JSONL exit protocol.
   await writeFile(path.join(root, 'exec'), `
     const fs = require('node:fs');
-    process.stdin.resume();
+    const chunks = [];
+    process.stdin.on('data', chunk => chunks.push(chunk));
     process.stdin.once('end', () => {
       fs.writeFileSync('argv', JSON.stringify(process.argv.slice(2)));
+      fs.writeFileSync('stdin', Buffer.concat(chunks));
       fs.writeFileSync('started', '');
       const timer = setInterval(() => {
         if (!fs.existsSync('complete')) return;
         clearInterval(timer);
         console.log(JSON.stringify({type:'thread.started',thread_id:'test'}));
-        console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{}'}}));
+        const large = fs.existsSync('large');
+        console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',
+          text:large ? JSON.stringify({data:'x'.repeat(600 * 1024)}) : '{}'}}));
         const usage = {input_tokens:10,output_tokens:1,cached_input_tokens:3};
-        if (fs.existsSync('conflict')) usage.input_tokens_details = {cached_tokens:4};
+        if (!large && fs.existsSync('conflict')) usage.input_tokens_details = {cached_tokens:4};
         console.log(JSON.stringify({type:'turn.completed',usage}));
       }, 5);
     });
@@ -209,6 +273,26 @@ test('local Codex provider accepts a completed CLI turn beyond the former reques
       assert.equal(execution.events[0].providerStatus, 'completed');
       assert.equal(execution.usage.cachedInputTokens, maxTotalTokens === 12 ? undefined : 3);
       if (execution.status === 'failed') assert.equal(execution.failure.code, maxTotalTokens === 10 ? 'token-limit' : 'invalid-usage');
+    }
+    await writeFile('large', '');
+    const task = { task: { node: { id: 'semantic-review' }, execution: { requestId: 'large-cli' },
+      task: { description: 'Synthetic task' }, input: { evidence: '证据\n'.repeat(42000) } }, descriptionResources: [], skills: [] };
+    for (const maxResponseBytes of [1024 * 1024, 512 * 1024]) {
+      let measured;
+      const { runtime } = await model.execution.createSession({ request: (body, scope) => {
+        measured = model.execution.measureRequest(body);
+        return model.execution.request(body, { ...scope, maxResponseBytes });
+      } }, { budget: { maxBytes: 16 * 1024 * 1024, maxResponseBytes } });
+      const result = await runtime.runAgentTask(task);
+      const stdin = await readFile('stdin');
+      assert.equal(measured.actualBytes, stdin.length);
+      assert.ok(stdin.length > 262144);
+      t.diagnostic(`AR Codex stdin ${stdin.length} bytes and event limit ${maxResponseBytes} bytes`);
+      assert.equal(result.usage.providerRequests, 1);
+      if (maxResponseBytes === 1024 * 1024) assert.equal(result.result?.data.length, 600 * 1024);
+      else assert.deepEqual(result.failure.size, { stage: 'semantic-review', source: 'adapter', object: 'codex-event',
+        transport: 'codex-cli', actualBytes: result.failure.size.actualBytes, limitBytes: maxResponseBytes });
+      if (result.failure) assert.ok(result.failure.size.actualBytes > maxResponseBytes);
     }
   } finally {
     process.env.PATH = originalPath;

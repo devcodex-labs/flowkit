@@ -176,12 +176,22 @@ type TaskUsageObservation = TaskJsonObject & {
   readonly tokenCoverage?: Readonly<Record<'inputTokens' | 'outputTokens' | 'cachedInputTokens', TokenCoverage>>;
 };
 interface ExecutionObservations { readonly events: readonly TaskJsonObject[]; readonly usage?: TaskUsageObservation }
+/** Bounded evidence for a model size rejection. Provider byte counts may be unavailable. */
+export interface ModelSizeDiagnostic {
+  readonly stage?: string;
+  readonly source: 'adapter' | 'host-turn' | 'provider';
+  readonly object: 'prepared-task' | 'http-request' | 'codex-stdin' | 'http-response' | 'codex-event' | 'codex-response' | 'port-response' | 'context-window';
+  readonly transport: 'http' | 'codex-cli' | 'host-port';
+  readonly actualBytes: number | null;
+  readonly limitBytes: number | null;
+}
 export type AgentExecutionResult = ExecutionObservations & (
   { readonly status: 'succeeded'; readonly result: TaskJsonObject; readonly sideEffectStatus?: SideEffectStatus } |
   { readonly status: 'failed'; readonly failure: { readonly code: string; readonly message: string;
     readonly retryable: boolean; readonly sideEffectStatus: SideEffectStatus;
     /** Evidence used by document authoring to decide whether a Plan can be split. */
-    readonly reason?: 'provider-context-limit' | 'provider-output-truncated' | 'model-output-format' } } |
+    readonly reason?: 'provider-context-limit' | 'provider-output-truncated' | 'model-output-format';
+    readonly size?: ModelSizeDiagnostic } } |
   { readonly status: 'cancelled'; readonly reason: string; readonly sideEffectStatus: SideEffectStatus }
 );
 export interface Runtime {

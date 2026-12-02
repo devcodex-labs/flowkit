@@ -11,7 +11,7 @@ import { bindProfessionalNeeds } from './workflow-professional-bindings.mjs';
 import { professionalSelection } from './professional-skills.mjs';
 import { runArtifact } from '../runtime/run.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
-import { authorDiagnostic } from '../shared/contracts.mjs';
+import { authorDiagnostic, modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { authorError, isIntentModelOutputError } from './host-budget.mjs';
 import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
@@ -99,11 +99,20 @@ export function rejectedReview(candidate, findings = [], limit = 8) {
 }
 
 /** Real domain operations for the compiled fixed core. Semantic failures never enter syntax repair. */
-export async function executeAuthorCore({ draft, turn, options, ports, signal, requestContext, observeReview, track, documentSteps }) {
+export async function executeAuthorCore({ draft, turn, options, ports, signal, requestContext, observeReview, track, documentSteps, saveStage }) {
+  const resume = turn.validatedStage?.value;
+  const planToConfirm = resume?.currentPlan ?? draft.plan;
+  if (resume?.candidate) {
+    // This view is private to review-only. The draft and its approval state are untouched.
+    draft = { ...draft, candidate: resume.candidate, intent: resume.effectiveIntent, plan: resume.currentPlan,
+      resources: resume.resourceSnapshot, authorizedRequest: resume.authorizedRequest, baselineEvidence: resume.baselineEvidence,
+      documentSource: resume.documentSource, documentRequest: resume.documentRequest };
+  }
   const execution = options.execution;
   if (typeof execution?.createSession !== 'function') throw authorError('author-executor', 'An independently responsive Host execution session is required');
   const session = await execution.createSession(Object.freeze({ request: ports.request, tool: ports.tool, io: ports.io }),
-    { signal, requestContext, draftId: draft.id, turnId: turn.turnId, attemptId: turn.attemptId });
+    { signal, requestContext, draftId: draft.id, turnId: turn.turnId, attemptId: turn.attemptId,
+      budget: Object.freeze({ ...turn.budget.limits }) });
   if (!session?.intentRuntime?.parse || !session.runtime?.runAgentTask || !session.runtime?.validateResult) {
     throw authorError('author-executor', 'Session requires Intent Runtime, TaskV2 execution and result validation');
   }
@@ -126,7 +135,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       options.resolveCapabilityGraphContext({ collectionId: draft.collectionId, requestContext, signal }));
     return graphContext;
   }
-  let intentBaseline = draft.intentBaseline;
+  let intentBaseline = resume?.intentBaseline ?? draft.intentBaseline;
   const author = createWorkflowAuthor({ intentRuntime: { async parse(...args) {
     const result = await session.intentRuntime.parse(...args);
     intentBaseline = JSON.parse(JSON.stringify(result.effective));
@@ -139,7 +148,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   let reviewObservation;
   let documentWork, documentSummary, documentReview, documentFailure, documentRequest, documentTarget;
   const trustedContracts = executionContracts(options.hostExecutionContracts);
-  const state = { reviewOnly: turn.kind === 'review-only' };
+  const state = { reviewOnly: turn.kind === 'review-only' || !!resume?.candidate };
   const skillDrafts = new Map();
   function setReviewCandidate(state, candidate, previous) {
     const diff = reviewStandardCandidate(candidate, previous);
@@ -242,6 +251,14 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     }
     return documentSummary ?? context;
   }
+  function recordStage(stage, value) {
+    saveStage(stage, { authorizedRequest: value.authorizedRequest, effectiveIntent: value.effectiveIntent,
+      intentChanges: value.intentChanges, baselineEvidence: value.baselineEvidence, questions: value.questions, intentBaseline,
+      ...(documentWork ? { documentSource: documentWork.manifest, documentRequest } : {}),
+      ...(stage !== 'intent' ? { currentPlan: value.currentPlan } : {}),
+      ...(stage === 'plan' && skillDrafts.size ? { skillDrafts: [...skillDrafts.values()].map(item => item.candidate) } : {}),
+      ...(stage === 'candidate' ? { candidate: value.candidate, resourceSnapshot: value.resourceSnapshot } : {}) });
+  }
   const actions = {
     async loadReview(ctx) {
       if (!draft.candidate) throw authorError('author-review', 'No committed candidate exists for review-only');
@@ -258,9 +275,9 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         documentSteps.open(documentWork.manifest);
         documentSummary = draft.authorizedRequest.contextSnapshot;
       } else reviewRequest.contextSnapshot = contextSnapshot;
-      ctx.state.authorizedRequest = { ...(draft.authorizedRequest ?? { input: draft.goal }), reviewRequest };
+      ctx.state.authorizedRequest = resume?.candidate ? draft.authorizedRequest : { ...(draft.authorizedRequest ?? { input: draft.goal }), reviewRequest };
       ctx.state.effectiveIntent = draft.intent ?? { importedDefinition: draft.candidate.manifest.workflowDefinition };
-      ctx.state.intentChanges = [];
+      ctx.state.intentChanges = resume?.intentChanges ?? [];
       ctx.state.baselineEvidence = draft.baselineEvidence ?? { manifest: authoringManifest(draft.candidate.manifest), source: draft.operation };
       ctx.state.currentPlan = draft.plan;
       setReviewCandidate(ctx.state, draft.candidate, draft.previousCandidate);
@@ -293,6 +310,40 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         }
       }
       const resources = historicalDocuments.length ? { ...draft.resources, documents: historicalDocuments } : draft.resources;
+      if (resume?.candidate) {
+        const ids = draft.plan.capabilityRequirements;
+        const capabilities = await checkPlanCapabilities(graph, ids, ids.length ? await readGraphContext() : undefined);
+        if (!capabilities.supported || authorIdentity(capabilities) !== authorIdentity(resources.capabilities)) {
+          throw authorError('author-conflict', 'Candidate capability evidence changed before recovery');
+        }
+        const retained = resources.professionalSkills ?? [];
+        for (const pin of retained.filter(item => !item.draft)) {
+          if (authorIdentity(await readProfessionalSkill(pin) ?? null) !== authorIdentity(pin)) {
+            throw authorError('author-conflict', 'Candidate Professional Skill evidence changed before recovery');
+          }
+        }
+        const manifest = draft.candidate.manifest;
+        const graphSnapshot = JSON.parse(manifest.graphSnapshotJson);
+        const nodes = manifest.workflowDefinition.nodes;
+        const currentPolicies = await ports.read({ revalidateSafetyPolicies: manifest.artifactHash }, async () => {
+          const scope = { artifactHash: manifest.artifactHash, hostProfile: manifest.hostProfile };
+          const applicable = await options.authorization.resolveApplicableSafetyPolicies({ ...scope, nodes: structuredClone(nodes), requestContext, signal });
+          if (!Array.isArray(applicable) || authorIdentity(applicable.map(({ nodeId, policyRef }) => ({ nodeId, policyRef }))) !==
+              authorIdentity(manifest.safetyPolicies)) return false;
+          for (const { nodeId, policyRef } of manifest.safetyPolicies) {
+            const node = nodes.find(item => item.id === nodeId);
+            const lanes = graphSnapshot.regions.find(region => region.ownerId === nodeId)?.lanes;
+            const members = node.branchMode === 'subflow' && lanes ? lanes.flatMap(lane => lane.memberIds) : node.branches ?? [];
+            const branches = node.type === 'parallel' ? members.map(id => nodes.find(item => item.id === id)) : [];
+            if (await options.authorization.verifySafetyPolicy?.({ ...scope, node: structuredClone(node), branches: structuredClone(branches),
+              policyRef, requestContext, signal }) !== true) return false;
+          }
+          return true;
+        });
+        if (!currentPolicies) throw authorError('author-conflict', 'Candidate safety policies changed before recovery');
+        ctx.state.resourceSnapshot = resources;
+        return;
+      }
       const nativePins = draft.candidate.manifest.professionalSkills.filter(pin => pin.source?.startsWith('codex-skill:'));
       if (!nativePins.length) ctx.state.resourceSnapshot = resources;
       else {
@@ -353,6 +404,15 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       }
       context = await prepareDocuments(context, input);
       if (documentWork) ctx.state.authorizedRequest.contextSnapshot = context;
+      if (resume) {
+        if (authorIdentity(ctx.state.authorizedRequest) !== authorIdentity(resume.authorizedRequest) ||
+            documentWork?.manifest.sourceIdentity !== resume.documentSource?.sourceIdentity) {
+          throw authorError('author-conflict', 'Authorized request or document changed before recovery');
+        }
+        const { effectiveIntent, intentChanges, baselineEvidence, questions } = resume;
+        Object.assign(ctx.state, { effectiveIntent, intentChanges, baselineEvidence, questions });
+        return;
+      }
       let baseline = Object.hasOwn(authorization, 'baseline') ? authorization.baseline : draft.intentBaseline;
       if (reconfirmBaseline || (continuation && !session.intentRuntime.usesOfficialIntent && !Object.hasOwn(authorization, 'baseline'))) {
         baseline = undefined;
@@ -474,12 +534,13 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         hostProfile: options.hostProfile, choices: draft.choices,
         ...(trustedContracts.length ? { hostExecutionContracts: trustedContracts } : {}) };
       ctx.state.confirmedPlan = false;
-      if (turn.request.confirmedPlanHash) {
-        if (draft.plan?.planHash !== turn.request.confirmedPlanHash || draft.plan.intentRef.effectiveIntentHash !== ctx.state.effectiveIntent.intentRef.effectiveIntentHash) {
+      const confirmedHash = resume?.currentPlan?.planHash ?? turn.request.confirmedPlanHash;
+      if (confirmedHash) {
+        if (planToConfirm?.planHash !== confirmedHash || planToConfirm.intentRef.effectiveIntentHash !== ctx.state.effectiveIntent.intentRef.effectiveIntentHash) {
           throw authorError('author-conflict', 'Confirmed Plan or effective intent changed');
         }
-        const known = draft.plan.resourceRequirements ?? [];
-        if (discoveredCapabilityIds.some(id => !draft.plan.capabilityRequirements?.includes(id)) ||
+        const known = planToConfirm.resourceRequirements ?? [];
+        if (discoveredCapabilityIds.some(id => !planToConfirm.capabilityRequirements?.includes(id)) ||
           documents.some(({ evidence }) => !known.some(pin => pin.kind === 'document' &&
           pin.capabilityId === evidence.capabilityId && pin.documentId === evidence.documentId &&
           pin.revision === evidence.revision && pin.contentHash === evidence.contentHash &&
@@ -488,7 +549,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
             outcome: 'needs-revision'
           });
         }
-        const proposal = structuredClone(draft.plan);
+        const proposal = structuredClone(planToConfirm);
         proposal.assumptions = proposal.assumptions.map(item => ({ ...item, requiresConfirmation: false }));
         proposal.unresolvedIssues = proposal.unresolvedIssues.filter(item => !item.id.startsWith('assumption-') && item.kind !== 'coverage-gap');
         ctx.state.rawText = JSON.stringify(proposal); ctx.state.confirmedPlan = true;
@@ -516,7 +577,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         const planningIntent = structuredClone(ctx.state.effectiveIntent);
         if (draft.plan?.intentRef?.effectiveIntentHash === planningIntent.intentRef.effectiveIntentHash &&
           draft.plan.intentRef.changeSetHash === planningIntent.intentRef.changeSetHash) planningIntent.intentRef = draft.plan.intentRef;
-        const confirmedSource = ctx.state.confirmedPlan && draft.plan.sourceHash;
+        const confirmedSource = ctx.state.confirmedPlan && planToConfirm.sourceHash;
         if (!ctx.state.confirmedPlan) {
           const graphIds = ctx.state.catalogSnapshot.discoveredCapabilityIds;
           const capabilityRequirements = proposal.capabilityRequirements ?? [];
@@ -604,8 +665,11 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
             [question('capability-graph', 'Authorize the required Graph material or revise the workflow', ['authorize', 'revise'])]);
         }
         ctx.state.currentPlan = await author.plan(draft, planningIntent, proposal,
-          { previous: draft.plan, graphContext: proposal.capabilityRequirements?.length ? await readGraphContext() : undefined,
+          { previous: planToConfirm, graphContext: proposal.capabilityRequirements?.length ? await readGraphContext() : undefined,
             sourceHash: compiledPlan?.sourceHash });
+        if (resume?.currentPlan && ctx.state.currentPlan.planHash !== resume.currentPlan.planHash) {
+          throw authorError('author-conflict', 'Validated Plan changed during recovery');
+        }
         if (compiledPlan) {
           ctx.state.planSource = compiledPlan.source;
           ctx.state.planHasSource = true;
@@ -638,7 +702,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       const selected = [];
       const pending = new Map();
       for (const pin of professionalSkills) {
-        const draftSkill = [...Array.from(skillDrafts.values(), item => item.candidate), ...(draft.resources?.skillDrafts ?? [])].find(({ manifest }) =>
+        const draftSkill = [...Array.from(skillDrafts.values(), item => item.candidate), ...(resume?.skillDrafts ?? []), ...(draft.resources?.skillDrafts ?? [])].find(({ manifest }) =>
           'collection:' + manifest.collectionId === pin.source && manifest.skillId === pin.id &&
           manifest.version === pin.version && manifest.digest === pin.digest);
         if (draftSkill) {
@@ -777,6 +841,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       }
       if (result?.status === 'failed' && typeof result.failure?.code === 'string' && typeof result.failure.message === 'string') {
         const { failure } = result;
+        const size = modelSizeDiagnostic(failure.size, id);
+        if (size) throw Object.assign(authorError(failure.code, `Model stage ${id} (${failure.code}): ${failure.message}`), { size });
         result = { ...result, failure: { ...failure, message: `Model stage ${id} (${failure.code}): ${failure.message}` } };
       }
       if (result?.status === 'succeeded' && (id === 'semantic-review' ?
@@ -789,12 +855,16 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     async runAction(name, _label, ctx) { ports.check(); await actions[name](ctx); },
     async runVerification(name, _label, { state: value }) {
       ports.check();
-      return { intentReady: () => value.effectiveIntent.coverage === 'complete' && !value.effectiveIntent.issues.length &&
+      const ready = { intentReady: () => value.effectiveIntent.coverage === 'complete' && !value.effectiveIntent.issues.length &&
           !value.effectiveIntent.unresolved.length && !!draft.choices.executionMode &&
           !(draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version),
         planValid: () => !!value.currentPlan && !value.planDiagnostics.length, planReady: () => value.currentPlan.status === 'ready-for-dsl',
         resourcesReady: () => value.resourceSnapshot.ready === true, compiled: () => !!value.candidate,
         reviewPassed: () => !!value.reviewReceipt }[name]();
+      const stage = { intentReady: 'intent', planReady: 'plan', compiled: 'candidate' }[name];
+      if (ready && stage) recordStage(stage, value);
+      if (!ready && name === 'planValid' && resume?.currentPlan) throw authorError('author-conflict', 'Validated Plan could not be revalidated');
+      return ready;
     }
   };
   try {
@@ -805,7 +875,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     // The generated workflow routes action failures through its needs-info
     // terminal. Preserve the explicit technical recovery state in the Host.
     if (documentFailure) throw documentFailure;
-    if (['needs-clarification', 'needs-revision'].includes(result.error?.outcome)) throw result.error;
+    if (result.error?.size || ['needs-clarification', 'needs-revision'].includes(result.error?.outcome) ||
+        resume && result.error) throw result.error;
     ports.check(result.error);
     if (documentWork) {
       result.state.documentSource = documentWork.manifest;

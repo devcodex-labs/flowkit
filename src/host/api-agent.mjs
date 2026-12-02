@@ -2,10 +2,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalBytes } from '../interactive/canonical.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { observeProviderResponse, summarizeProviderTokens } from '../shared/provider-response.mjs';
+import { modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { activityDeadline, during, taskDeadlineSignal } from '../runtime/tasks.mjs';
 
-function fail(code, message, sideEffectStatus, reason) {
-  throw Object.assign(new Error(message), { code, sideEffectStatus, reason });
+function fail(code, message, sideEffectStatus, reason, size) {
+  throw Object.assign(new Error(message), { code, sideEffectStatus, reason, size });
 }
 
 function effectWithFailure(observed, reported) {
@@ -14,9 +15,15 @@ function effectWithFailure(observed, reported) {
   return 'none';
 }
 
-function sized(value, maximum, label) {
+function checkSize(actualBytes, limitBytes, label, transport, object) {
+  if (actualBytes > limitBytes) fail('size-limit', label + ' exceeds the configured byte budget', undefined, undefined,
+    { source: 'adapter', object, transport, actualBytes, limitBytes });
+}
+
+function sized(value, maximum, label, transport, object) {
   const text = JSON.stringify(value);
-  if (text === undefined || Buffer.byteLength(text) > maximum) fail('size-limit', `${label} exceeds the configured JSON budget`);
+  if (text === undefined) fail('size-limit', `${label} has no JSON representation`);
+  checkSize(Buffer.byteLength(text), maximum, label, transport, object);
   return text;
 }
 
@@ -26,7 +33,7 @@ function waitForCleanup(signal, cancel) {
   return during(signal, () => pending);
 }
 
-async function readResponse(response, maximum, signal) {
+async function readResponse(response, maximum, signal, transport) {
   if (!response.body) return undefined;
   const reader = response.body.getReader();
   const chunks = [];
@@ -36,7 +43,7 @@ async function readResponse(response, maximum, signal) {
       const { done, value } = await during(signal, () => reader.read());
       if (done) break;
       size += value.byteLength;
-      if (size > maximum) fail('size-limit', 'Provider response exceeds the configured budget');
+      checkSize(size, maximum, 'Provider response', transport, transport === 'http' ? 'http-response' : 'codex-response');
       chunks.push(value);
     }
     if (!response.ok && response.status !== 400) return undefined;
@@ -53,9 +60,10 @@ async function readResponse(response, maximum, signal) {
 /** A Host API adapter. Its request port supplies credentials and the actual Provider endpoint. */
 export function createApiAgentAdapter({ scope, model, request, tools = [], authorizeTool,
   supportsTools = true, requiresTools = () => false, ledger = new Map(), limits = {}, retryDelaysMs = [100, 250],
-  transport = 'http', reportsProviderDispatch = false }) {
+  transport = 'http', reportsProviderDispatch = false, measureRequest }) {
   if (typeof scope !== 'string' || !scope || typeof model !== 'string' || !model || typeof request !== 'function' ||
     typeof requiresTools !== 'function' || typeof supportsTools !== 'boolean' || typeof reportsProviderDispatch !== 'boolean' ||
+    measureRequest !== undefined && typeof measureRequest !== 'function' ||
     !['http', 'codex-cli'].includes(transport)) throw new TypeError('API adapter needs an explicit Host scope, model and request port');
   const defaults = { maxRequests: 4, maxToolCalls: 8, maxInputBytes: 262144, maxOutputBytes: 262144,
     maxToolResultBytes: 65536, maxArgumentBytes: 65536,
@@ -144,16 +152,21 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             typeof skill?.files?.['SKILL.md'] !== 'string' || !skill.files['SKILL.md'].trim()))) {
           fail('required-skill-missing', 'The reference API adapter requires the prepared Professional Skill contents');
         }
+        const material = { task, descriptionResources: prepared.descriptionResources, skills: prepared.skills };
         let body = { model, input: [{ role: 'user', content: 'Return a JSON object matching the supplied output schema. ' +
           'Use only the tools provided by this Host. Task and prepared resources follow.\n' +
-          sized({ task, descriptionResources: prepared.descriptionResources, skills: prepared.skills }, budget.maxInputBytes, 'Prepared task') }],
+          (measureRequest ? JSON.stringify(material) : sized(material, budget.maxInputBytes, 'Prepared task', transport, 'prepared-task')) }],
         text: { format: { type: 'json_object' } }, tools: wireTools, parallel_tool_calls: false };
         for (let round = 0; ; round++) {
           canContinue();
           if (transport === 'http' && (budget.maxOutputTokens !== undefined || budget.maxTotalTokens !== undefined)) {
             body.max_output_tokens = Math.min(budget.maxOutputTokens ?? Infinity, remainingTokens() ?? Infinity);
           }
-          sized(body, budget.maxInputBytes, 'API request');
+          if (measureRequest) {
+            const bytes = measureRequest(body);
+            if (!Number.isSafeInteger(bytes) || bytes < 0) fail('invalid-request', 'Host request measurement must be a non-negative byte count');
+            checkSize(bytes, budget.maxInputBytes, 'Provider request', transport, transport === 'http' ? 'http-request' : 'codex-stdin');
+          } else sized(body, budget.maxInputBytes, 'API request', transport, transport === 'http' ? 'http-request' : 'prepared-task');
           let response, event;
           for (let retry = 0; ; retry++) {
             check();
@@ -202,7 +215,7 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             await delay(retryDelaysMs[retry], undefined, { signal });
           }
           let result;
-          try { result = await readResponse(response, budget.maxOutputBytes, signal); }
+          try { result = await readResponse(response, budget.maxOutputBytes, signal, transport); }
           catch (error) {
             if (error instanceof SyntaxError) fail('invalid-result', 'Provider response envelope is not valid JSON', sideEffects);
             throw error;
@@ -212,7 +225,8 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
             const contextLimit = transport === 'http' && response.status === 400 && result?.error?.code === 'context_length_exceeded';
             fail('provider-error', contextLimit ? 'Provider context window exceeded' : transport === 'http'
               ? `Provider returned HTTP ${response.status}` : 'Codex CLI binding returned an unsuccessful response',
-            sideEffects, contextLimit ? 'provider-context-limit' : undefined);
+            sideEffects, contextLimit ? 'provider-context-limit' : undefined, contextLimit ?
+              { source: 'provider', object: 'context-window', transport, actualBytes: null, limitBytes: null } : undefined);
           }
           Object.assign(event, observeProviderResponse(result, response, transport));
           check();
@@ -325,12 +339,13 @@ export function createApiAgentAdapter({ scope, model, request, tools = [], autho
           return { status: 'cancelled', reason: 'Host cancelled the API task',
             sideEffectStatus: effect, usage: finalUsage(), events: events.map(event => ({ ...event })) };
         }
+        const size = !signal.aborted && modelSizeDiagnostic(error?.size, task.node?.id);
         return { status: 'failed', failure: { code: signal.aborted ? 'deadline-exceeded' : failureCode,
           message: failureCode === 'token-limit' && error.code === 'invalid-result'
             ? `API task token budget exhausted: ${error.message}` : String(error?.message ?? error),
           ...(!signal.aborted && failureCode === error?.code &&
             ['provider-context-limit', 'provider-output-truncated', 'model-output-format'].includes(error?.reason) ? { reason: error.reason } : {}),
-          retryable: false, sideEffectStatus: effect }, usage: finalUsage(), events: events.map(event => ({ ...event })) };
+          ...(size ? { size } : {}), retryable: false, sideEffectStatus: effect }, usage: finalUsage(), events: events.map(event => ({ ...event })) };
       }
     }
   });

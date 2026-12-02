@@ -14,6 +14,8 @@ FlowKit 将任务意图转成可视、可审、可执行的工作流，由授权
 
 内部维护者可启动本机 FlowKit MCP 服务，由 Codex 直接连接，或通过纯 MCP 插件 `flowkit-mcp` 连接。在 Codex 会话中可发起起草、复审、三文件导出和当前候选的集合添加。浏览器用于查看流程图和确认所选版本。生成的工作流交由 SDK 或 Host 执行。见[本机启动和首用指南](https://github.com/devcodex-labs/flowkit/blob/main/website/content/guide/workflow-authoring.mdx#flowkit-doc-codex-plugin)。
 
+Author 技术失败后，`flowkit_get_workflow_draft` 可返回已校验阶段和原 turn 标识。经过 `flowkit_recover_workflow` 核验无副作用且仍有预算后，用返回的 `retryRef`、当前状态版本和原 turn 输入提交 `kind: "retry"`。恢复沿用原额度及期限，已编译候选只重做语义复审。阶段记录尚未完成复审和人工批准。
+
 适合需要条件分支、并行处理、校验重试、循环修复或人工决策的多步骤任务。模型调用、业务接口、Schema 校验器及人工交互由宿主提供。下方 Standard 示例在同一进程执行，并行分支共享状态，`any` 汇合后其他分支仍可继续。需要持久化暂停和跨进程续跑的内部维护者可查看 [Interactive P0-A 接入](https://devcodex-labs.github.io/flowkit/guide/interactive)。
 
 ## 运营定位

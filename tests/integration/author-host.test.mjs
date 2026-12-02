@@ -954,3 +954,67 @@ test('I3 owner-specific authorization covers read, cancel, settle, discard and e
   await assert.rejects(f.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'revoke', input: 'Inspect' }, context), /denied/);
   assert.equal(f.calls.length, 1);
 });
+
+test('AR: a compiled candidate above 256 KiB reaches the guarded HTTP review request', async t => {
+  const nodes = Array.from({ length: 125 }, (_, i) => ({
+    id: 'step-' + i, kind: 'agent', name: 'Step ' + i, options: {
+      description: 'Inspect evidence. '.repeat(55) + i,
+      output: { type: 'object', properties: {}, additionalProperties: false },
+      next: i === 124 ? 'done' : 'step-' + (i + 1)
+    }
+  }));
+  nodes.push({ id: 'done', kind: 'terminal', name: 'Done', options: { status: 'succeeded' } });
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true, budgetPolicy: { maxResponseBytes: 1048576 },
+    proposal: { entryNodeId: 'step-0', nodes, edges: [], coverage: [{ intentId: 'goal', status: 'covered', coveredBy: ['step-0'] }] } });
+  const requests = [];
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', fetcher: async (_url, request) => {
+    requests.push(request.body);
+    return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text',
+      text: JSON.stringify({ passed: true, findings: [] }) }] }] });
+  } });
+  const fixtureRequest = f.options.execution.request;
+  const fixtureInput = input => input.prepared || input.stage === 'intent';
+  f.options.execution.reportsProviderDispatch = true;
+  f.options.execution.request = (input, scope) => {
+    if (!fixtureInput(input)) return model.execution.request(input, scope);
+    scope.onProviderDispatch('http');
+    return fixtureRequest(input, scope);
+  };
+  f.options.execution.measureRequest = input => fixtureInput(input) ? { actualBytes: Buffer.byteLength(JSON.stringify(input)) } :
+    model.execution.measureRequest(input);
+  const fixtureSession = f.options.execution.createSession;
+  f.options.execution.createSession = async (ports, scope) => {
+    const [base, wire] = await Promise.all([fixtureSession(ports, scope), model.execution.createSession(ports, scope)]);
+    const run = base.runtime.runAgentTask;
+    base.runtime.runAgentTask = (prepared, ctx) => prepared.task.node.id === 'semantic-review' ?
+      wire.runtime.runAgentTask(prepared, ctx) : run(prepared, ctx);
+    return base;
+  };
+  f.options.authorization.observeReview = model.observeReview;
+  const result = await candidate(f);
+  assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+  assert.equal(requests.length, 1);
+  const bytes = Buffer.byteLength(requests[0]);
+  assert.ok(bytes > 262144 && bytes < 1048576, 'actual HTTP bytes: ' + bytes);
+  t.diagnostic(`AR semantic-review HTTP request ${bytes} bytes`);
+  assert.match(requests[0], /candidateDiff/);
+  assert.equal(result.candidate.manifest.workflowDefinition.nodes.length, 126);
+  assert.equal(result.reviewReceipt.qualified, true);
+  assert.equal(result.approvalReceipt, null);
+});
+
+test('AR: the original Author turn byte reservation rejects oversized wire input before dispatch', async () => {
+  const turn = { status: 'running', executionToken: 'fixture',
+    budget: newTurnBudget(budgetPolicy({ maxBytes: 100, maxResponseBytes: 40 })) };
+  const ports = createTurnPorts({ changeTurn: update => update(turn, {}), signal: new AbortController().signal,
+    requestContext: context, track() {}, beforeDispatch() {}, execution: {
+      measureRequest: () => ({ actualBytes: 70, object: 'codex-stdin', transport: 'codex-cli' }),
+      request: async () => assert.fail('Oversized stdin must not be sent')
+    } });
+  await assert.rejects(ports.request({}, { stage: 'semantic-review' }), {
+    code: 'FKA_BUDGET_EXHAUSTED', size: { stage: 'semantic-review', source: 'host-turn', object: 'codex-stdin',
+      transport: 'codex-cli', actualBytes: 70, limitBytes: 60 }
+  });
+  assert.equal(turn.budget.used.bytes, 0);
+  assert.equal(turn.budget.used.requests, 0);
+});

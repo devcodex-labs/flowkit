@@ -2,6 +2,7 @@ import path from 'node:path';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
+import { modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { during } from '../runtime/tasks.mjs';
 import { openLocalSkillStore } from './local-skill-store.mjs';
 import { startAuthorDraft, isTerminalDraft } from './draft.mjs';
@@ -38,8 +39,9 @@ const matchesFingerprint = (stored, current, exactLegacy) => stored === current 
 // Multiple connections in this process share observed physical ownership, never a TTL takeover.
 const physicalExecutions = new Map();
 const NO_CHANGE = Symbol('no-change');
+const validatedStages = ['intent', 'plan', 'candidate'];
 const countsPendingCandidate = draft => !!draft && !isTerminalDraft(draft) && !draft.bodyPurged &&
-  !!draft.candidate && !draft.savedReceipt;
+  (!!draft.candidate || !!draft.stageRecovery?.candidateHash) && !draft.savedReceipt;
 const turnDeadlineExpired = turn => turn.deadlineExpired === true || turn.failure?.code === 'FKA_DEADLINE' ||
   (turn.budget.deadlineMs !== undefined && Date.now() >= turn.budget.deadlineMs);
 
@@ -117,6 +119,9 @@ export async function createWorkflowAuthorHost(supplied) {
   const publications = new Map();
   const closeBarriers = new Map();
   const terminalReceiptReserve = 2048;
+  const stagePolicy = hash([options.coreIdentity, options.hostProfile, options.hostExecutionContracts ?? [],
+    options.initialCapabilityIds ?? [], options.initialDocuments ?? [], options.authorization.reviewPolicy ?? 'separate-pass',
+    options.useNodeOptionsForNewDrafts ?? false, options.execution.recoveryPolicyRef ?? null]);
   function checkRetention(usage) {
     if (usage.draftBytes + usage.activeExecutionDrafts * terminalReceiptReserve > capacity.maxRetainedDraftBytes ||
         usage.receiptBytes + usage.tombstoneBytes + usage.settlementReserveBytes > capacity.maxReceiptBytes) {
@@ -166,6 +171,15 @@ export async function createWorkflowAuthorHost(supplied) {
       if (interrupted) {
         result.status = 'reconciliation-required';
         result.reconciliationRequired = true;
+      }
+    }
+    if (draft.stageRecovery && !isTerminalDraft(draft) && result.status !== 'running') {
+      const { turnId } = draft.stageRecovery;
+      const turn = turns.find(item => item.turnId === turnId);
+      if (turn?.validatedStage) {
+        const settled = turn.settlement?.decision === 'confirm-no-effect' && turn.retryStateVersion === draft.stateVersion;
+        result.stageRecovery = { ...draft.stageRecovery, attemptId: turn.attemptId, settled,
+          ...(settled && turn.retryRef && !turnDeadlineExpired(turn) ? { retryRef: turn.retryRef } : {}) };
       }
     }
     if (draft.resources) result.resources = { ...select(draft.resources, ['ready', 'gap', 'options', 'hostProfile', 'safetyPolicies', 'catalogIdentity']),
@@ -259,7 +273,7 @@ export async function createWorkflowAuthorHost(supplied) {
     if (result.outcome === 'candidate-ready' && !draft.reviewReceipt?.qualified) throw authorError('author-review', 'Completed result has no applicable review qualification');
     if (draft.approvalReceipt && draft.reviewReceipt?.qualified) draft.status = 'approved';
     turn.status = result.outcome; turn.executionToken = null; turn.reconciliationRequired = false;
-    delete turn.preparedResult;
+    delete turn.preparedResult; delete turn.validatedStage; delete draft.stageRecovery;
     const response = view({ ...draft, stateVersion: draft.stateVersion + 1 }, state);
     turn.result = response; turn.settlementReserveBytes = 0;
     state.writeTurn(turn);
@@ -536,6 +550,9 @@ export async function createWorkflowAuthorHost(supplied) {
             input.expectedStateVersion !== draft.stateVersion || turn.physicalOutstanding || turn.status === 'running') {
             throw authorError('author-settlement', 'Retry requires its unconsumed, current no-effect settlement and remaining budget');
           }
+          const saved = turn.validatedStage;
+          if (saved && (draft.stageRecovery?.turnId !== turn.turnId || saved.binding !== hash([stagePolicy, turn.fingerprint, draft.contentHash]) ||
+              saved.digest !== hash(saved.value))) throw authorError('author-conflict', 'Validated stage does not match current content or Host policy');
           if (turnDeadlineExpired(turn)) {
             if (!turn.deadlineExpired) {
               turn.deadlineExpired = true;
@@ -547,11 +564,13 @@ export async function createWorkflowAuthorHost(supplied) {
           // Check before consuming the reference, in the same SQLite transaction that starts the attempt.
           if (physicalSlotUnavailable(state, draft)) throw authorError('author-busy', 'No physical Author execution slot is available');
           const attemptId = randomUUID();
-          turn.attemptHistory ??= []; turn.attemptHistory.push({ attemptId: turn.attemptId, status: turn.status, failure: turn.failure ?? null });
+          turn.attemptHistory ??= []; turn.attemptHistory.push({ attemptId: turn.attemptId, status: turn.status, failure: turn.failure ?? null,
+            ...(turn.settlement ? { settlement: turn.settlement } : {}) });
           turn.consumedRetryRefs ??= {}; turn.consumedRetryRefs[input.retryRef] = attemptId;
           turn.attemptId = attemptId; turn.ownerId = ownerId; turn.executionToken = randomUUID(); turn.status = 'running'; turn.physicalOutstanding = true;
           turn.settlementReserveBytes = terminalReceiptReserve;
           turn.retryRef = null; delete turn.result; delete turn.failure; delete turn.cancelledAtVersion;
+          delete turn.settlement;
           delete turn.preparedResult; delete turn.preparedResultHash; delete draft.recoveryRef;
           draft.activeExecution = turn.executionToken; draft.status = 'running';
           draft.reviewReceipt = null; draft.approvalReceipt = null;
@@ -585,6 +604,7 @@ export async function createWorkflowAuthorHost(supplied) {
           throw authorError('author-capacity', 'Pending candidate capacity reached');
         }
         if (typeof input.input !== 'string' || !input.input.trim()) throw new TypeError('Current input is required');
+        delete draft.stageRecovery;
         draft.choices = { ...draft.choices, ...input.choices };
         if (input.target) {
           if (input.target.skillId && input.target.skillId !== draft.target.skillId) throw authorError('author-target', 'Target Skill ID is fixed for this draft');
@@ -730,7 +750,26 @@ export async function createWorkflowAuthorHost(supplied) {
       try {
         if (admitted) admitted(view(read(input.draftId)));
         const core = executeAuthorCore({ draft: read(input.draftId), turn, options, ports,
-          signal: combined, requestContext: currentRequestContext, observeReview: options.authorization.observeReview ?? (() => null), track, documentSteps });
+          signal: combined, requestContext: currentRequestContext, observeReview: options.authorization.observeReview ?? (() => null), track, documentSteps,
+          saveStage(stage, snapshot) {
+            mutate(input.draftId, undefined, (draft, state) => {
+              combined.throwIfAborted();
+              const current = state.readTurn(draft.id, turn.turnId);
+              if (draft.activeExecution !== turn.executionToken || current.executionToken !== turn.executionToken ||
+                  current.status !== 'running' || current.baseContentHash !== draft.contentHash) {
+                throw authorError('author-fenced', 'Validated stage was fenced before storage');
+              }
+              if (turnDeadlineExpired(current)) throw authorError('author-deadline', 'Turn deadline exhausted');
+              // A retry revalidates prerequisites without replacing its last usable stage.
+              if (current.validatedStage && validatedStages.indexOf(current.validatedStage.stage) >= validatedStages.indexOf(stage)) return NO_CHANGE;
+              const value = authorInput(snapshot, capacity.maxDraftBytes);
+              current.validatedStage = { stage, value, digest: hash(value), binding: hash([stagePolicy, current.fingerprint, draft.contentHash]) };
+              draft.stageRecovery = { stage, turnId: current.turnId,
+                ...(value.currentPlan ? { planHash: value.currentPlan.planHash } : {}),
+                ...(value.candidate ? { candidateHash: value.candidate.hash } : {}) };
+              state.writeTurn(current);
+            });
+          } });
         track(core);
         const result = await during(combined, () => core);
         combined.throwIfAborted();
@@ -765,6 +804,7 @@ export async function createWorkflowAuthorHost(supplied) {
           const code = deadline ? 'FKA_DEADLINE' : String(error.code ?? 'author-execution').slice(0, 64);
           const failureMessage = deadline ? 'Turn deadline exhausted' : error.message;
           const message = compact ? String(failureMessage).slice(0, 192) : failureMessage;
+          const size = !deadline && modelSizeDiagnostic(error.size);
           const observed = Object.values(current.budget.reservations);
           const unknownWrite = observed.some(item => item.sideEffectStatus === 'unknown');
           const knownWrite = observed.some(item => item.sideEffectStatus === 'known');
@@ -776,7 +816,7 @@ export async function createWorkflowAuthorHost(supplied) {
               (['FKA_BUDGET_EXHAUSTED', 'FKA_REPAIR_EXHAUSTED', 'FKA_DEADLINE'].includes(error.code) ||
                 ['FKA_BUDGET_EXHAUSTED', 'FKA_DEADLINE'].includes(error.kind) ? 'needs-revision' : 'failed'));
             draft.reconciliationRequired = current.reconciliationRequired;
-            draft.diagnostics = [{ code, message },
+            draft.diagnostics = [{ code, message, ...(size ? { size } : {}) },
               ...(!compact && error.code === 'FKA_REPAIR_EXHAUSTED' ? error.repairDiagnostics ?? [] : [])];
             if (code === 'FKA_INTENT_BASELINE_REVIEW_REQUIRED' && error.pendingIntentBaseline !== undefined) {
               draft.intentBaselineReview = { baseline: error.pendingIntentBaseline };
@@ -785,7 +825,7 @@ export async function createWorkflowAuthorHost(supplied) {
             draft.reviewReceipt = null; draft.approvalReceipt = null;
           }
           current.status = current.reconciliationRequired ? 'reconciliation-required' : draft.status; current.executionToken = null;
-          current.failure = { code, message, sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
+          current.failure = { code, message, ...(size ? { size } : {}), sideEffectStatus: unknownWrite ? 'unknown' : knownWrite ? 'known' : 'none' };
           current.settlementReserveBytes = 0;
           state.writeTurn(current);
         });
@@ -961,6 +1001,7 @@ export async function createWorkflowAuthorHost(supplied) {
         turn.settlement = { decision: input.decision, observation: authorInput(observation, capacity.maxDraftBytes) };
         if (input.decision === 'abandon') {
           current.status = 'abandoned'; current.reviewReceipt = null; current.approvalReceipt = null;
+          delete current.stageRecovery;
           turn.status = 'abandoned'; turn.retryRef = null;
           turn.unresolvedExternalRefs = Object.entries(turn.budget.reservations).filter(([, receipt]) => receipt.sideEffectStatus === 'unknown').map(([id]) => id);
         }
@@ -1036,6 +1077,7 @@ export async function createWorkflowAuthorHost(supplied) {
             delete turn.request; delete turn.result; delete turn.preparedResult; delete turn.priorReview; delete turn.priorApproval;
             delete turn.draftInputs; delete turn.draftContextSnapshot; delete turn.answeredQuestionIds;
             delete turn.reviewRevision; delete turn.reviewAuthorization;
+            delete turn.validatedStage;
             turn.status = 'expired'; turn.retryRef = null; turn.executionToken = null; state.writeTurn(turn);
           }
         }

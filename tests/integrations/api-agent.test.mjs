@@ -12,6 +12,28 @@ const answer = (output, id = 'response-a') => ({ id, status: 'completed', output
   usage: { input_tokens: 10, output_tokens: 5 } });
 const terminal = () => answer([{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }]);
 
+test('AR: adapter size diagnostics distinguish exact local wire bytes from a Provider context rejection', async () => {
+  let sent = 0;
+  const adapter = createApiAgentAdapter({ scope: 'size', model: 'fixture', limits: { maxInputBytes: 1800 },
+    measureRequest: body => Buffer.byteLength(JSON.stringify(body) + '证据'.repeat(100)),
+    request: async () => {
+      sent++;
+      return Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
+    } });
+  const tooLarge = { ...prepared, task: { ...prepared.task, input: { evidence: '证据'.repeat(1000) } } };
+  const local = await adapter.runAgentTask(tooLarge);
+  assert.equal(local.failure.code, 'size-limit');
+  assert.deepEqual(local.failure.size, { stage: 'write', source: 'adapter', object: 'http-request', transport: 'http',
+    actualBytes: local.failure.size.actualBytes, limitBytes: 1800 });
+  assert.ok(local.failure.size.actualBytes > 1800);
+  assert.equal(sent, 0);
+  const provider = await adapter.runAgentTask(prepared);
+  assert.equal(provider.failure.code, 'provider-error');
+  assert.deepEqual(provider.failure.size, { stage: 'write', source: 'provider', object: 'context-window', transport: 'http',
+    actualBytes: null, limitBytes: null });
+  assert.equal(sent, 1);
+});
+
 test('an API Agent without a Host deadline completes beyond the former adapter default', async t => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);

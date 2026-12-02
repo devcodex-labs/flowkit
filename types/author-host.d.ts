@@ -1,4 +1,4 @@
-import type { AgentExecutionResult, Diagnostic, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
+import type { AgentExecutionResult, Diagnostic, ModelSizeDiagnostic, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
 import type { DescriptionRef, JsonSchemaObject, JsonValue, ObjectSchema } from './dsl.js';
 
@@ -15,6 +15,8 @@ export interface AuthorBudgetPolicy {
 }
 export interface AuthorPortContext {
   signal: AbortSignal; requestContext: AuthorRequestContext;
+  /** Effective response reservation for this guarded request. */
+  maxResponseBytes?: number;
   /** Available in execution.request. Call when the actual transport is invoked. */
   onProviderDispatch?(transport: 'http' | 'codex-cli'): void;
   /** Available in execution.request. Report before reducing a Provider response to a business value. */
@@ -72,8 +74,11 @@ export interface AuthorDraftView {
   reviewReceipt?: { qualified: boolean; reviewRef: string; candidateHash: string; [key: string]: unknown } | null;
   reviewRejection?: AuthorReviewRejection;
   documentProgress?: { sourceIdentity: string; sections: number; extracted: number; merged: number; reviewed: number };
+  /** Validated but uncommitted stage. A verified no-effect settlement can issue retryRef for the original turn. */
+  stageRecovery?: { stage: 'intent' | 'plan' | 'candidate'; turnId: string; attemptId: string; settled: boolean;
+    planHash?: string; candidateHash?: string; retryRef?: string };
   approvalReceipt?: { approvalRef: string; [key: string]: unknown } | null;
-  diagnostics?: Array<{ code?: string; message?: string; repair?: DraftHumanRepair & {
+  diagnostics?: Array<{ code?: string; message?: string; size?: ModelSizeDiagnostic; repair?: DraftHumanRepair & {
     /** When present, append edge to this prefix to recover the full bounded witness. */
     witnessPrefix?: DraftHumanRepair['witness'];
   }; [key: string]: unknown }>;
@@ -123,10 +128,16 @@ export interface AuthorHostOptions {
   execution: {
     /** A trusted binding uses the request context hook to identify actual dispatches. */
     reportsProviderDispatch?: boolean;
+    /** Stable identity of the binding policies that must match when resuming a validated stage. */
+    recoveryPolicyRef?: string;
+    /** If supplied, bill these exact transport bytes instead of measuring the guarded JSON argument. */
+    measureRequest?(input: unknown): { actualBytes: number; object: 'http-request' | 'codex-stdin';
+      transport: 'http' | 'codex-cli' } | undefined;
     request(input: unknown, context: AuthorPortContext): Promise<unknown>;
     tool?(input: unknown, context: AuthorPortContext): Promise<unknown>;
     io?(input: unknown, context: AuthorPortContext): Promise<unknown>;
-    createSession(ports: AuthorGuardedPorts, context: { signal: AbortSignal; requestContext: AuthorRequestContext; draftId: string; turnId: string; attemptId: string }):
+    createSession(ports: AuthorGuardedPorts, context: { signal: AbortSignal; requestContext: AuthorRequestContext; draftId: string; turnId: string; attemptId: string;
+      budget: Readonly<Omit<AuthorBudgetPolicy, 'durationMs'>> }):
       Promise<{ intentRuntime: { parse(input: unknown, options?: { signal?: AbortSignal }): Promise<unknown> };
         runtime: Pick<Runtime, 'validateResult'> & { runAgentTask(task: PreparedAgentTask, context: HostPreparationContext): Promise<AgentExecutionResult>; [key: string]: unknown } }>;
   };

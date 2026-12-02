@@ -2,9 +2,20 @@
 export const PUBLIC_FUNCTIONS = Object.freeze(['run', 'runArtifact', 'compile', 'compileSource', 'compileArtifact', 'check', 'evalWhen', 'isControlSignal']);
 export const OPTION_KEYS = Object.freeze(['projectRoot', 'outDir', 'skillsRoot', 'skillCheck', 'remoteSkillHosts', 'trace', 'mermaid', 'fetch', 'signal', 'runId', 'dump']);
 
+/** Keep only bounded, content-free size evidence from a Host failure. */
+export function modelSizeDiagnostic(size, stage = size?.stage) {
+  if (!size || !['adapter', 'host-turn', 'provider'].includes(size.source) ||
+    !['prepared-task', 'http-request', 'codex-stdin', 'http-response', 'codex-event', 'codex-response', 'port-response', 'context-window'].includes(size.object) ||
+    !['http', 'codex-cli', 'host-port'].includes(size.transport) ||
+    ![size.actualBytes, size.limitBytes].every(value => value === null || Number.isSafeInteger(value) && value >= 0)) return;
+  return { ...(typeof stage === 'string' && /^[a-z0-9-]{1,80}$/.test(stage) ? { stage } : {}),
+    source: size.source, object: size.object, transport: size.transport, actualBytes: size.actualBytes, limitBytes: size.limitBytes };
+}
+
 /** Project compiler diagnostics for Author and authorized MCP clients without local source locations. */
-export function authorDiagnostic({ code, message, nodeId, repair }) {
-  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}) };
+export function authorDiagnostic({ code, message, nodeId, repair, size }) {
+  const measured = modelSizeDiagnostic(size);
+  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}), ...(measured ? { size: measured } : {}) };
   if (!repair || (code !== 'FK_C060' && code !== 'FK_C061')) return view;
   const { edge, witness, ...detail } = repair;
   const last = Array.isArray(witness) ? witness.at(-1) : undefined;

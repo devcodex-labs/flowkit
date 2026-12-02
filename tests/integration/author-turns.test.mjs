@@ -1060,7 +1060,7 @@ export default defineWorkflow({id:'any',version:'1.0.0',name:'Any',nodes:[parall
 });
 
 test('I2 S35/S45: trusted no-effect retry consumes one reference and inherits the original total request budget and deadline', async t => {
-  const f = await setup(t, { budgetPolicy: { maxRequests: 5 } }); const raw = f.options.execution.request;
+  const f = await setup(t, { budgetPolicy: { maxRequests: 4 } }); const raw = f.options.execution.request;
   let cut = true;
   f.options.execution.request = async input => {
     if (cut && input.prepared?.task.node.id === 'dsl-source') { cut = false; f.calls.push(input); throw new Error('controlled no-effect transport failure'); }
@@ -1074,9 +1074,112 @@ test('I2 S35/S45: trusted no-effect retry consumes one reference and inherits th
   assert.ok(settled.retryRef); assert.equal(settled.budget.used.requests, 3);
   const retryInput = { ...input, expectedStateVersion: settled.stateVersion, kind: 'retry', retryRef: settled.retryRef };
   const exhausted = await f.host.advanceTurn(retryInput, context);
-  assert.equal(exhausted.status, 'needs-revision', JSON.stringify(exhausted.diagnostics)); assert.equal(f.calls.length, 5);
-  const replay = await f.host.advanceTurn(retryInput, context); assert.equal(replay.status, exhausted.status); assert.equal(f.calls.length, 5);
+  assert.equal(exhausted.status, 'needs-revision', JSON.stringify(exhausted.diagnostics)); assert.equal(f.calls.length, 4);
+  const replay = await f.host.advanceTurn(retryInput, context); assert.equal(replay.status, exhausted.status); assert.equal(f.calls.length, 4);
   const after = await f.host.settleTurn({ draftId: draft.id, expectedStateVersion: (await current(f, draft)).stateVersion,
     turnId: input.turnId, decision: 'confirm-no-effect', evidenceRef: 'controlled-exhausted' }, context);
-  assert.equal(after.budget.deadlineMs, settled.budget.deadlineMs); assert.equal(after.budget.used.requests, 5);
+  assert.equal(after.retryRef, null); assert.equal(after.budget.deadlineMs, settled.budget.deadlineMs); assert.equal(after.budget.used.requests, 4);
+});
+
+test('AR: stage recovery uses the original turn and only reruns the unfinished stage after restart', async t => {
+  for (const [failureStage, savedStage, remaining] of [
+    ['proposal', 'intent', ['proposal', 'dsl-source', 'semantic-review']],
+    ['dsl-source', 'plan', ['dsl-source', 'semantic-review']],
+    ['semantic-review', 'candidate', ['semantic-review']]
+  ]) {
+    await t.test(failureStage, async t => {
+      let db, reopened;
+      t.after(async () => { db?.close(); await reopened?.close(); });
+      const f = await setup(t, { budgetPolicy: { maxRequests: 8, durationMs: 30000 } });
+      const original = f.options.execution.request;
+      const stages = [];
+      let fail = true;
+      f.options.execution.request = async (input, scope) => {
+        const stage = input.prepared?.task.node.id ?? input.stage;
+        stages.push(stage);
+        if (fail && stage === failureStage) throw Object.assign(new Error('Controlled Provider failure'), { code: 'FIXTURE_FAILED' });
+        return original(input, scope);
+      };
+      const draft = await f.start();
+      const input = { draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'original', input: 'Inspect' };
+      const failed = await f.host.advanceTurn(input, context);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.candidate, undefined);
+      assert.equal(failed.stageRecovery?.stage, savedStage);
+      if (savedStage === 'candidate') {
+        await assert.rejects(f.host.recordApproval({ draftId: draft.id, expectedStateVersion: failed.stateVersion,
+          candidateHash: failed.stageRecovery.candidateHash, previousHash: null, reviewRef: 'missing', approvalRef: 'unapproved' }, context),
+        { code: 'FKA_APPROVAL_REQUIRED' });
+      }
+      db = new DatabaseSync(path.join(f.dir, 'author.sqlite'), { readOnly: true });
+      const read = () => JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE turn_id = ?').get(input.turnId).payload);
+      const before = read();
+      assert.equal(before.preparedResult, undefined);
+      await f.host.close();
+      reopened = await createWorkflowAuthorHost(f.options);
+      const settled = await reopened.settleTurn({ draftId: draft.id, turnId: input.turnId, expectedStateVersion: failed.stateVersion,
+        decision: 'confirm-no-effect', evidenceRef: 'fixture-proof' }, context);
+      assert.ok(settled.retryRef);
+      const retry = { ...input, expectedStateVersion: settled.stateVersion, kind: 'retry', retryRef: settled.retryRef };
+      await assert.rejects(reopened.advanceTurn({ ...retry, input: 'Changed' }, context), /different bound material/);
+      await assert.rejects(reopened.advanceTurn(retry, { ...context, principalId: 'other' }), /different bound material/);
+      if (savedStage === 'candidate') {
+        const differentPolicy = await createWorkflowAuthorHost({ ...f.options, execution: {
+          ...f.options.execution, recoveryPolicyRef: 'different-model-policy'
+        } });
+        try { await assert.rejects(differentPolicy.advanceTurn(retry, context), /does not match current content or Host policy/); }
+        finally { await differentPolicy.close(); }
+      }
+      fail = false;
+      stages.length = 0;
+      const ready = await reopened.advanceTurn(retry, context);
+      assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+      assert.equal(ready.stageRecovery, undefined);
+      assert.ok(ready.reviewReceipt.qualified);
+      assert.equal(ready.approvalReceipt, null);
+      assert.deepEqual(stages, remaining);
+      if (savedStage === 'candidate') assert.equal(ready.candidate.hash, failed.stageRecovery.candidateHash);
+      const after = read();
+      assert.equal(after.budget.deadlineMs, before.budget.deadlineMs);
+      assert.deepEqual(after.budget.limits, before.budget.limits);
+      assert.equal(after.budget.used.requests, before.budget.used.requests + remaining.length);
+      assert.equal(after.budget.repairs.length, before.budget.repairs.length);
+    });
+  }
+});
+
+test('AR: a recovered candidate refuses changed authorized document bytes before review', async t => {
+  const bytes = Buffer.from('Original exact source');
+  const url = 'https://fixture.invalid/ar';
+  const pin = { kind: 'document', capabilityId: 'policy', documentId: 'guide', revision: '1', contentHash: artifactDigest(bytes), url };
+  const f = await setup(t, {
+    capabilityGraph: {
+      async getCapabilities() { return { meta: { revision: '1', completeness: 'complete' },
+        items: [{ capability: { id: 'policy', documents: [{ id: 'guide', source: { type: 'url', url } }] } }] }; },
+      async resolve() { return { meta: { completeness: 'complete' }, unresolved: [],
+        nodes: [{ capability: { id: 'policy' }, applicability: { status: 'applicable' } }] }; }
+    },
+    readDocumentUrl: async () => ({ url, bytes }),
+    readHistoricalDocument: async evidence => ({ evidence, bytes: Buffer.from('Changed bytes') })
+  });
+  replacePlan(f, plan => ({ ...plan, capabilityRequirements: ['policy'], resourceRequirements: [pin] }));
+  const original = f.options.execution.request;
+  f.options.execution.request = input => {
+    if (input.prepared?.task.node.id === 'semantic-review') throw new Error('Controlled first review failure');
+    return original(input);
+  };
+  const draft = await f.start();
+  const input = { draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'document', input: 'Inspect' };
+  const failed = await f.host.advanceTurn(input, context);
+  assert.equal(failed.stageRecovery?.stage, 'candidate');
+  await assert.rejects(f.host.settleTurn({ draftId: draft.id, turnId: input.turnId, expectedStateVersion: failed.stateVersion,
+    decision: 'confirm-result', evidenceRef: 'fabricated-result' }, context), /Only a durable completed core result/);
+  const settled = await f.host.settleTurn({ draftId: draft.id, turnId: input.turnId, expectedStateVersion: failed.stateVersion,
+    decision: 'confirm-no-effect', evidenceRef: 'fixture-proof' }, context);
+  f.options.execution.request = () => { assert.fail('Recovery must not dispatch a model for changed resources'); };
+  const rejected = await f.host.advanceTurn({ ...input, expectedStateVersion: settled.stateVersion, kind: 'retry', retryRef: settled.retryRef }, context);
+  assert.equal(rejected.status, 'needs-clarification', JSON.stringify(rejected.diagnostics));
+  assert.equal(rejected.questions[0].id, 'historical-document');
+  assert.equal(rejected.candidate, undefined);
+  assert.equal(rejected.stageRecovery.candidateHash, failed.stageRecovery.candidateHash);
 });

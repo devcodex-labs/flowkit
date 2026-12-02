@@ -180,7 +180,7 @@ export function openLocalSkillStore(file, authorizePublication, authorizeCollect
               activeDraftCount: () => db.prepare('SELECT count(*) AS total FROM fk_author_drafts WHERE ' + activeDraftWhere)
                 .get(...terminalDraftStatuses).total,
               pendingCandidateCount: () => db.prepare("SELECT count(*) AS total FROM fk_author_drafts WHERE " + activeDraftWhere +
-                " AND json_type(payload,'$.candidate')='object' AND coalesce(json_type(payload,'$.savedReceipt'),'null')='null'")
+                " AND (json_type(payload,'$.candidate')='object' OR json_type(payload,'$.stageRecovery.candidateHash')='text') AND coalesce(json_type(payload,'$.savedReceipt'),'null')='null'")
                 .get(...terminalDraftStatuses).total,
               // Scan durable outstanding turns, including terminal drafts and other connections.
               // Never truncate physical ownership by the active draft quota or a listing limit.

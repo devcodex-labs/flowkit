@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { modelSizeDiagnostic } from '../shared/contracts.mjs';
 import { during } from '../runtime/tasks.mjs';
 import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { observeProviderResponse, summarizeProviderTokens } from '../shared/provider-response.mjs';
@@ -63,7 +64,10 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
       ? AbortSignal.any([signal, supplied.signal]) : signal;
     operationSignal.throwIfAborted();
     await beforeDispatch(kind, input, supplied);
-    const id = randomUUID(), inputBytes = jsonBytes(input);
+    const id = randomUUID();
+    const measured = kind === 'request' ? execution.measureRequest?.(input) : undefined;
+    const inputBytes = measured?.actualBytes ?? jsonBytes(input);
+    if (!Number.isSafeInteger(inputBytes) || inputBytes < 0) throw authorError('author-executor', 'Invalid Host request byte measurement');
     const namedStage = modelObservation.getStore()?.stage ?? supplied.stage;
     const stage = typeof namedStage === 'string' && /^[a-z0-9-]{1,80}$/.test(namedStage) ? namedStage : 'request';
     const field = { request: 'requests', tool: 'toolCalls', io: 'ioCalls' }[kind];
@@ -93,8 +97,14 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
         if (entry.status !== 'no-effect' && entry.status !== 'not-sent') throw authorError('author-reconcile', 'An earlier Tool effect must be reconciled before retry');
       }
       const limit = { request: 'maxRequests', tool: 'maxToolCalls', io: 'maxIoCalls' }[kind];
-      if (used[field] >= limits[limit] || used.bytes + inputBytes + maximum > limits.maxBytes) {
+      if (used[field] >= limits[limit]) {
         throw authorError('author-budget', `Turn ${limit}/byte budget exhausted`);
+      }
+      if (inputBytes > limits.maxBytes - used.bytes - maximum) {
+        const error = authorError('author-budget', `Turn ${limit}/byte budget exhausted`);
+        if (measured) error.size = modelSizeDiagnostic({ ...measured, source: 'host-turn',
+          limitBytes: Math.max(0, limits.maxBytes - used.bytes - maximum) }, stage);
+        throw error;
       }
       used[field]++; used.bytes += inputBytes + maximum;
       turn.budget.reservations[id] = { kind, inputBytes, outputReserved: maximum, status: 'reserved',
@@ -161,7 +171,7 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
       if (kind !== 'request') dispatched = true;
       else if (execution.reportsProviderDispatch !== true) onProviderDispatch('host-port');
       return operation(input, { ...supplied, signal: operationSignal, requestContext,
-        ...(kind === 'request' ? { onProviderDispatch, onProviderResponse } : {}) });
+        ...(kind === 'request' ? { onProviderDispatch, onProviderResponse, maxResponseBytes: maximum } : {}) });
     }).then(async value => {
       processingOutput = true;
       if (kind === 'request' && !dispatched) {
@@ -179,7 +189,10 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
             const part = await reader.read();
             if (part.done) break;
             size += part.value.byteLength;
-            if (size > maximum) throw authorError('author-size', 'Port response exceeds reserved bytes');
+            if (size > maximum) throw Object.assign(authorError('author-size', 'Port response exceeds reserved bytes'), {
+              size: modelSizeDiagnostic({ source: 'host-turn', object: 'port-response', transport: transport ?? 'host-port',
+                actualBytes: size, limitBytes: maximum }, stage)
+            });
             chunks.push(part.value);
           }
         } finally { await reader?.cancel().catch(() => {}); }
@@ -193,7 +206,10 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
       }
       const size = value instanceof Uint8Array ? value.byteLength : value?.bytes instanceof Uint8Array ?
         value.bytes.byteLength + jsonBytes({ ...value, bytes: null }) - 4 : jsonBytes(value);
-      if (size > maximum) throw authorError('author-size', 'Port response exceeds reserved bytes');
+      if (size > maximum) throw Object.assign(authorError('author-size', 'Port response exceeds reserved bytes'), {
+        size: modelSizeDiagnostic({ source: 'host-turn', object: 'port-response', transport: transport ?? 'host-port',
+          actualBytes: size, limitBytes: maximum }, stage)
+      });
       return { value, size };
     }).then(result => {
       if (transportMismatch) {
@@ -307,12 +323,20 @@ export function createTurnPorts({ changeTurn, signal, requestContext, execution,
       if (observation.completed) return value;
       const failed = value?.status === 'failed' || value?.status === 'cancelled';
       const aborted = ['AbortError', 'TimeoutError'].includes(observation.failure?.name);
-      if (Object.hasOwn(observation, 'failure') && !(failed && aborted)) throw observation.failure;
+      if (Object.hasOwn(observation, 'failure') && !(failed && aborted)) {
+        const error = observation.failure;
+        const size = modelSizeDiagnostic(error?.size, stage);
+        if (size) error.size = size;
+        throw error;
+      }
       if (failed) {
         const reported = value.status === 'cancelled' ? 'cancelled' : value.failure?.code;
         const reason = typeof reported === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(reported) ? reported : 'unavailable';
         const phase = observation.started ? 'request not completed' : 'before guarded request';
-        throw authorError('FKA_MODEL_REQUEST_NOT_COMPLETED', `Model stage ${stage}: ${phase} (adapter: ${reason}).`);
+        const error = authorError('FKA_MODEL_REQUEST_NOT_COMPLETED', `Model stage ${stage}: ${phase} (adapter: ${reason}).`);
+        const size = modelSizeDiagnostic(value.failure?.size, stage);
+        if (size) error.size = size;
+        throw error;
       }
       throw authorError('author-unobserved', 'Execution bypassed the guarded model request port');
     },
