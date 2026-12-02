@@ -12,22 +12,38 @@ export function verifyRegistryBytes(bytes, metadata, manifest) {
   assert.ok(match, 'Missing supported registry dist.integrity');
   assert.equal(createHash(match[1]).update(bytes).digest('base64'), match[2], 'Registry integrity mismatch');
 }
-export async function archiveFiles(bytes) {
+export async function archiveFiles(bytes, { maxMetaEntrySize = 1024 * 1024 } = {}) {
   assert.ok(bytes.length <= 4 * 1024 * 1024, 'Archive too large');
   const raw = gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 });
-  const files = new Map(), errors = [];
-  await new Promise((resolve, reject) => {
-    const parser = new Parser({ strict: true }); parser.on('error', reject); parser.on('end', resolve);
-    parser.on('ignoredEntry', item => errors.push(`Ignored archive member ${item.path}`));
-    parser.on('entry', entry => {
+  const files = new Map();
+  const parser = new Parser({ strict: true, maxMetaEntrySize });
+  parser.push(raw);
+  parser.end();
+  let current, event;
+  while ((event = parser.next()) && event.type !== 'end') {
+    if (event.type === 'entry') {
+      const { entry } = event;
+      assert.ok(!entry.ignore && !entry.unsupported && !entry.invalid, `Ignored tar member is not permitted: ${entry.path}`);
       const name = entry.path.startsWith('package/') ? entry.path.slice(8) : '';
-      if (!name || entry.type !== 'File' || path.posix.isAbsolute(name) || /[\\\0]/.test(name) || name.split('/').some(x => !x || x === '..' || x === '.') || files.has(name)) {
-        errors.push(`Invalid archive member ${entry.path}`); entry.resume(); return;
-      }
-      const chunks = []; files.set(name, null); entry.on('data', chunk => chunks.push(chunk)); entry.on('end', () => files.set(name, Buffer.concat(chunks))); entry.resume();
-    }); parser.end(raw);
-  });
-  assert.equal(errors.length, 0, errors.join('\n')); assert.ok(files.has('package.json')); return files;
+      assert.ok(name && entry.type === 'File' && !path.posix.isAbsolute(name) && !/[\\\0]/.test(name) &&
+        !name.split('/').some(part => !part || part === '..' || part === '.') && !files.has(name),
+      `Invalid or duplicate archive member ${entry.path}`);
+      assert.ok(Number.isSafeInteger(entry.size) && entry.size >= 0, `Invalid archive member size: ${entry.path}`);
+      current = { name, start: parser.offset, size: entry.size };
+    } else if (event.type === 'entryEnd') {
+      const { name, start, size } = current;
+      assert.equal(parser.offset - start, 512 * Math.ceil(size / 512), `Truncated archive member ${name}`);
+      files.set(name, raw.subarray(start, start + size));
+      current = undefined;
+    }
+  }
+  // tar v8 stops at the first zero block and silently drops the remaining input.
+  const tail = raw.subarray(parser.position);
+  assert.ok(event?.type === 'end' && !current && parser.offset === parser.position + 512 &&
+    tail.length >= 1024 && tail.length % 512 === 0 && tail.every(byte => byte === 0),
+  'Invalid tar archive end marker or nonzero trailing data');
+  assert.ok(files.has('package.json'), 'Package archive is missing package.json');
+  return files;
 }
 export async function verifyInstalledArchive(installed, bytes) {
   const expected = await archiveFiles(bytes);

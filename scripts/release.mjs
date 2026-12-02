@@ -2,13 +2,12 @@ import { readFile, writeFile, mkdir, readdir, lstat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { gunzipSync } from 'node:zlib';
-import { Parser } from 'tar';
 import { isSemVer } from '../src/compiler/validate.mjs';
 import { packageFiles } from './package-files.mjs';
 import { generatedAuthorFiles, authorCoreFiles } from './author-core.mjs';
 import { validatePackage } from './check-package.mjs';
 import { runProcess } from './validation-process.mjs';
+import { archiveFiles } from './docs/package-proof.mjs';
 
 const registry = 'https://npm.pkg.github.com/';
 const repository = 'git+https://github.com/devcodex-labs/flowkit.git';
@@ -63,28 +62,11 @@ async function ready(root, tag) {
 
 /** Parse verified in-memory gzip bytes without extracting paths or trusting a manifest's member claims. */
 async function archiveContents(bytes, expected) {
-  if (bytes.length > 4 * 1024 * 1024) throw new Error('Release tarball exceeds the 4 MiB compressed limit');
-  const tar = gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 });
-  const actual = new Map(), seen = new Set(), invalid = [];
-  await new Promise((resolve, reject) => {
-    const parser = new Parser({ strict: true, maxMetaEntrySize: 65536 });
-    parser.on('error', reject); parser.on('end', resolve);
-    parser.on('ignoredEntry', entry => invalid.push(`Ignored tar member is not permitted: ${entry.path}`));
-    parser.on('entry', entry => {
-      const member = entry.path.startsWith('package/') ? entry.path.slice(8) : null;
-      if (entry.type !== 'File' || !expected.has(member) || seen.has(member)) {
-        invalid.push(`Unexpected, linked or duplicate tar member: ${entry.path}`); entry.resume(); return;
-      }
-      seen.add(member); const hash = createHash('sha256'); let size = 0;
-      entry.on('error', reject); entry.on('data', chunk => { size += chunk.length; hash.update(chunk); });
-      entry.on('end', () => actual.set(member, { sha256: hash.digest('hex'), size })); entry.resume();
-    });
-    parser.end(tar);
-  });
-  if (invalid.length || actual.size !== expected.size) throw new Error(invalid[0] ?? 'Release archive member set mismatch');
+  const actual = await archiveFiles(bytes, { maxMetaEntrySize: 65536 });
+  if (actual.size !== expected.size) throw new Error('Release archive member set mismatch');
   for (const [member, source] of expected) {
     const content = actual.get(member);
-    if (!content || content.sha256 !== source.sha256 || content.size !== source.size) throw new Error(`Release archive content mismatch: ${member}`);
+    if (!content || content.length !== source.size || digest(content) !== source.sha256) throw new Error(`Release archive content mismatch: ${member}`);
   }
 }
 

@@ -89,7 +89,7 @@
     "@modelcontextprotocol/client": "2.4.0",
     "playwright": "1.65.1",
     "schema-dsl": "3.0.4",
-    "tar": "7.5.22",
+    "tar": "8.0.4",
     "typescript": "5.0.4",
     "undici": "7.30.1"
   }
