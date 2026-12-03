@@ -23,8 +23,17 @@ try {
   const packageCheck = await validatePackage(root, packed.files.map(file => file.path));
   // Windows Node22.13 can crash loading TypeScript itself from Unicode paths, even for an empty file.
   const tarball = path.join(temporary, packed.filename), consumer = path.join(temporary, 'consumer workspace'); await mkdir(consumer);
-  await writeFile(path.join(consumer, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
-  await execute('install', [npm, 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', tarball, 'typescript@5.7.3', '@types/node@22.13.0'], consumer);
+  // Keep dependency resolution out of the bounded install while binding the lock to this exact tarball.
+  const lock = JSON.parse(await readFile(path.join(root, 'tests/package/consumer-package-lock.json'), 'utf8'));
+  const flowkit = lock.packages['node_modules/@devcodex-labs/flowkit'];
+  const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+  assert.deepEqual(flowkit.dependencies, pkg.dependencies, 'Refresh the independent consumer lock after changing package dependencies');
+  assert.equal(lock.packages[''].dependencies[pkg.name], 'file:candidate.tgz');
+  Object.assign(flowkit, { version: packed.version, integrity: packed.integrity });
+  await copyFile(tarball, path.join(consumer, 'candidate.tgz'));
+  await writeFile(path.join(consumer, 'package.json'), JSON.stringify({ private: true, type: 'module', dependencies: lock.packages[''].dependencies }));
+  await writeFile(path.join(consumer, 'package-lock.json'), JSON.stringify(lock));
+  await execute('install', [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], consumer);
   const installed = path.join(consumer, 'node_modules/@devcodex-labs/flowkit');
   assert.ok((await lstat(installed)).isDirectory() && !(await lstat(installed)).isSymbolicLink());
   assert.equal(path.resolve(await realpath(installed)), path.resolve(installed), 'Consumer package must be an installed copy');

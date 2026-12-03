@@ -493,23 +493,32 @@ test('API rechecks the deadline after reserving a provider request', async t => 
   assert.equal(result.usage.providerRequests, 0);
 });
 
-test('API task deadline retains its classification when the parent cancels after the deadline', { timeout: 5000 }, async t => {
-  const nativeTimeout = AbortSignal.timeout;
+function startApiTaskWithManualDeadline(t, adapter, signal) {
   const timer = new AbortController();
-  // Trigger the adapter's existing deadline only after actual provider dispatch.
-  // No scheduler race or provider latency is needed to order the two causes.
-  t.mock.method(AbortSignal, 'timeout', ms => ms === 12345 ? timer.signal : nativeTimeout(ms));
+  // The adapter installs one deadline synchronously, before the request callback runs.
+  // The remaining delay can be shorter than the configured activity window.
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => timer.signal, { times: 1 });
+  try {
+    const pending = adapter.runAgentTask(prepared, { signal });
+    return { pending, timer, deadlineCalls: timeout.mock.callCount() };
+  } finally { timeout.mock.restore(); }
+}
+
+test('API task deadline retains its classification when the parent cancels after the deadline', { timeout: 5000 }, async t => {
   const parent = new AbortController(), entered = Promise.withResolvers(), release = Promise.withResolvers();
   const deadline = new DOMException('API task deadline exceeded', 'TimeoutError');
+  let providerReturned = false;
   const adapter = createApiAgentAdapter({ scope: 'team', model: 'controlled-fixture', limits: { timeoutMs: 12345 },
     request: async (_body, { signal }) => {
       signal.addEventListener('abort', () => parent.abort(signal.reason), { once: true });
       entered.resolve(signal);
       await release.promise;
+      providerReturned = true;
       return Response.json(terminal());
     } });
-  const pending = adapter.runAgentTask(prepared, { signal: parent.signal });
+  const { pending, timer, deadlineCalls } = startApiTaskWithManualDeadline(t, adapter, parent.signal);
   try {
+    assert.equal(deadlineCalls, 1);
     const effective = await entered.promise;
     timer.abort(deadline);
     const result = await pending;
@@ -521,23 +530,24 @@ test('API task deadline retains its classification when the parent cancels after
     assert.equal(result.failure.code, 'deadline-exceeded');
     assert.equal(result.failure.sideEffectStatus, 'none');
     assert.equal(result.usage.providerRequests, 1);
+    assert.equal(providerReturned, false);
   } finally { parent.abort(); release.resolve(); await pending; }
 });
 
 test('API parent cancellation is preserved when the adapter deadline follows it', { timeout: 5000 }, async t => {
-  const nativeTimeout = AbortSignal.timeout;
-  const timer = new AbortController();
-  t.mock.method(AbortSignal, 'timeout', ms => ms === 12345 ? timer.signal : nativeTimeout(ms));
   const parent = new AbortController(), entered = Promise.withResolvers(), release = Promise.withResolvers();
   const reason = new Error('Host cancelled first');
+  let providerReturned = false;
   const adapter = createApiAgentAdapter({ scope: 'team', model: 'controlled-fixture', limits: { timeoutMs: 12345 },
     request: async (_body, { signal }) => {
       entered.resolve(signal);
       await release.promise;
+      providerReturned = true;
       return Response.json(terminal());
     } });
-  const pending = adapter.runAgentTask(prepared, { signal: parent.signal });
+  const { pending, timer, deadlineCalls } = startApiTaskWithManualDeadline(t, adapter, parent.signal);
   try {
+    assert.equal(deadlineCalls, 1);
     const effective = await entered.promise;
     parent.abort(reason);
     timer.abort(new DOMException('Later deadline', 'TimeoutError'));
@@ -545,5 +555,7 @@ test('API parent cancellation is preserved when the adapter deadline follows it'
     assert.equal(effective.reason, reason);
     assert.equal(result.status, 'cancelled');
     assert.equal(result.sideEffectStatus, 'none');
+    assert.equal(result.usage.providerRequests, 1);
+    assert.equal(providerReturned, false);
   } finally { parent.abort(); release.resolve(); await pending; }
 });
