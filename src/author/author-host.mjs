@@ -16,7 +16,7 @@ import { checkProfessionalSkill } from './professional-skills.mjs';
 import { discoverPublication, cleanupPublicationGeneration } from './host-discovery.mjs';
 import { authorError, budgetPolicy, newTurnBudget, positive, createTurnPorts, jsonBytes } from './host-budget.mjs';
 import { hasLongAuthorMaterials } from './document-work.mjs';
-import { INTENT_CONTRACT_VERSION, intentClarification, retainedRootFactsOnFailure, unansweredIntentQuestions } from './intent-clarification.mjs';
+import { INTENT_CONTRACT_VERSION, intentClarification, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 const clone = value => structuredClone(value);
 const select = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -585,7 +585,7 @@ export async function createWorkflowAuthorHost(supplied) {
           if (saved && (draft.stageRecovery?.turnId !== turn.turnId || saved.binding !== hash([stagePolicy, turn.fingerprint, draft.contentHash]) ||
               saved.digest !== hash(saved.value))) throw authorError('author-conflict', 'Validated stage does not match current content or Host policy');
           if (turn.kind !== 'review-only' &&
-              hash(draft.rootFactAnswers ?? []) !== hash(saved?.value.retainedRootFactAnswers ?? turn.rootFactAnswers ?? [])) {
+              hash(draft.rootFactAnswers ?? []) !== hash(turn.rootFactAnswers ?? [])) {
             throw authorError('author-conflict', 'Root fact history changed after this turn was admitted');
           }
           if (turnDeadlineExpired(turn)) {
@@ -835,6 +835,15 @@ export async function createWorkflowAuthorHost(supplied) {
         if (!flight.pending.size) releaseFlight();
         return response;
       } catch (error) {
+        let settledRootFacts;
+        if (error[settledRootFactsOnIntentBlock] && !combined.aborted) {
+          try {
+            const commitAuthorization = authorize('advance-commit', initial.collectionId, currentRequestContext, combined, { draftId: initial.id });
+            track(commitAuthorization);
+            await during(combined, () => commitAuthorization);
+            settledRootFacts = error[settledRootFactsOnIntentBlock];
+          } catch (commitError) { error = commitError; }
+        }
         const recordFailure = compact => mutate(input.draftId, undefined, (draft, state) => {
           const current = state.readTurn(draft.id, turn.turnId);
           if (current.attemptId !== flight.attemptId || current.result) return NO_CHANGE;
@@ -865,8 +874,9 @@ export async function createWorkflowAuthorHost(supplied) {
             if (!compact && error.intentObservation) draft.intentObservation = error.intentObservation;
             const receipts = !deadline && !combined.aborted && !current.reconciliationRequired ? error.clarificationResults : undefined;
             if (!compact && receipts) draft.clarificationResults = receipts;
-            if (!deadline && !combined.aborted && !current.reconciliationRequired && error[retainedRootFactsOnFailure]) {
-              draft.rootFactAnswers = error[retainedRootFactsOnFailure];
+            if (settledRootFacts && !deadline && !combined.aborted && !current.reconciliationRequired &&
+                current.baseContentHash === draft.contentHash && hash(draft.rootFactAnswers ?? []) === hash(current.rootFactAnswers ?? [])) {
+              draft.rootFactAnswers = settledRootFacts;
             }
             // An invalid/stalled reply has no settlement and cannot consume pending SDK questions.
             draft.questions = (!compact && error.questions) || unansweredIntentQuestions(

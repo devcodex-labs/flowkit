@@ -19,7 +19,7 @@ import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
 import { intentQuestion, intentResultForRequest, localRootFactAnswers, reconcileRootFactAnswers,
-  reportsMissingRootFact, retainedRootFactsOnFailure, rootFactHistory, unansweredIntentQuestions } from './intent-clarification.mjs';
+  reportsMissingRootFact, rootFactHistory, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
 function userIntentSource({ root, pointer }, context, suppliedPath, pureUserContext) {
@@ -439,10 +439,12 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       let suppliedPath = '';
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
       const revisionEvidence = revisionIntentEvidence(draft, turn);
+      const factHistory = rootFactAnswers.length ? rootFactHistory(rootFactAnswers) : undefined;
+      let factHistoryPath = (trustedContracts.length ? '/suppliedContext' : '') + '/settledRootFacts/facts';
       const intentContext = draftContext || context != null || rootFactAnswers.length ? {
         ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
         ...(draftContext && turn.draftInputs.length > 1 ? { priorInputs: turn.draftInputs.slice(0, -1) } : {}),
-        ...(rootFactAnswers.length ? { settledRootFacts: rootFactHistory(rootFactAnswers) } : {}),
+        ...(factHistory ? { settledRootFacts: factHistory } : {}),
         suppliedContext: context ?? null
       } : context;
       if (intentContext != null) suppliedPath = '/suppliedContext' + suppliedPath;
@@ -463,7 +465,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           const questions = unansweredIntentQuestions(draft.questions, receipts).filter(({ id, clarification }) =>
             clarification || id === 'execution-mode' && !draft.choices.executionMode ||
             id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
-          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent);
+          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent, factHistory, factHistoryPath);
           if (retained.length !== rootFactAnswers.length) retainedRootFactAnswers = retained;
           let bindingConflict = false;
           for (const issue of intent.issues) {
@@ -478,6 +480,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           const contextIssue = intent.issues.some(issue => issue.category === 'context');
           const intentObservation = { coverage: intent.coverage, unresolved: intent.unresolved, issues: intent.issues };
           const blocked = { ...(revisionEvidence ? {} : { intentObservation }), clarificationResults: receipts, questions };
+          // Only a validated semantic stop can settle facts outside the normal Core result.
+          if (retainedRootFactAnswers) blocked[settledRootFactsOnIntentBlock] = retainedRootFactAnswers;
           if (factConflict || bindingConflict) {
             throw Object.assign(authorError('FKA_INTENT_CLARIFICATION_CONFLICT', factConflict ?
               'Intent conflicts with a verified root fact. An exact replacement or withdrawal is required.' :
@@ -513,6 +517,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
             if (Array.isArray(error.details?.violations)) {
               request.context = { suppliedContext: request.context ?? null, recognitionFeedback: error.details.violations };
               suppliedPath = '/suppliedContext' + suppliedPath;
+              factHistoryPath = '/suppliedContext' + factHistoryPath;
             }
             continue;
           }
@@ -949,11 +954,6 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     }
     return { outcome: result.terminal === 'candidate-ready' ? 'candidate-ready' : result.terminal === 'needs-info' ?
       'needs-clarification' : 'needs-revision', state: result.state, coreIdentity: identity, intentBaseline, retainedRootFactAnswers };
-  } catch (error) {
-    if (retainedRootFactAnswers && !resume && error && typeof error === 'object') {
-      error[retainedRootFactsOnFailure] = retainedRootFactAnswers;
-    }
-    throw error;
   } finally {
     // Only remove this invocation's owned temporary directory, never Host resources or published files.
     if (path.dirname(workspace) === path.resolve(options.workRoot) && path.basename(workspace).startsWith('.flowkit-author-')) {

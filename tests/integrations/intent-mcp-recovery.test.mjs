@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -10,7 +11,7 @@ import { createIntentMcpAdapter } from '@devcodex/intent-runtime/mcp';
 import { startLocalMcp } from '../../scripts/run-local-mcp.mjs';
 import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { monthlyTimesheetModel } from './local-mcp-fixture.mjs';
-import { fixture, context } from '../integration/author-host-fixture.mjs';
+import { fixture, context, executableProposal } from '../integration/author-host-fixture.mjs';
 import { intentQuestion, reconcileRootFactAnswers } from '../../src/author/intent-clarification.mjs';
 
 const source = { root: 'input', pointer: '' };
@@ -81,8 +82,33 @@ test('B4-R1 retires only an exact root fact after verified replacement or invali
     { retained: [answers[1]], conflict: false });
 });
 
+test('B4-R2 retires rejected facts only with the exact Host history and field report', () => {
+  const answers = [{ field: 'period/~', value: null }, { field: 'another', value: 13 }];
+  const path = '/period~1~0';
+  const historyPath = '/suppliedContext/settledRootFacts/facts';
+  const prior = { root: 'context', pointer: historyPath + path };
+  const report = { container: 'facts', intentId: null, field: 'period/~', path, trigger: 'selection',
+    status: 'invalid', sourceRefs: [prior] };
+  const issue = { ...report, category: 'data', code: 'FIELD_VALUE_INVALID' };
+  const history = { facts: { 'period/~': null, another: 13 } };
+  const reconcile = (fieldReport, issues = [issue], facts = {}, sent = history) =>
+    reconcileRootFactAnswers(answers, { fieldResults: [fieldReport], facts, issues }, sent, historyPath);
+  assert.deepEqual(reconcile(report), { retained: [answers[1]], conflict: false });
+  for (const reportWithoutProof of [
+    { ...report, sourceRefs: [{ ...prior, pointer: '/suppliedContext' + prior.pointer }] },
+    { ...report, sourceRefs: [prior, source] }, { ...report, sourceRefs: [] }
+  ]) assert.deepEqual(reconcile(reportWithoutProof), { retained: answers, conflict: true });
+  assert.deepEqual(reconcile(report, [{ ...issue, sourceRefs: [source] }]), { retained: answers, conflict: true });
+  assert.deepEqual(reconcile(report, [issue], {}, { facts: { 'period/~': 13 } }), { retained: answers, conflict: true });
+  assert.deepEqual(reconcile(report, [issue], { 'period/~': null }), { retained: answers, conflict: true });
+  assert.deepEqual(reconcile({ ...report, container: 'inputs', intentId: 'other' }), { retained: answers, conflict: false });
+  assert.deepEqual(reconcile({ ...report, status: 'unknown' }), { retained: answers, conflict: false });
+  assert.deepEqual(reconcile({ ...report, sourceRefs: [source] }), { retained: answers, conflict: false });
+});
+
 test('B4 C20: Native structured fields persist the actual value and exact receipt without planning', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'flowkit-b4-intent-field-'));
+  const file = path.join(root, 'author.sqlite');
   const goal = 'Record the approved retention schedule.';
   const location = { container: 'facts', field: 'retentionMonths', path: '/retentionMonths' };
   const wire = { ...candidate, normalizedInput: goal, nodes: [], relatedKeys: [], changes: [], issues: [{
@@ -91,19 +117,29 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
     questions: [{ key: 'duration', question: 'How many months?', optionKeys: [] }],
     clarification: { questionKey: 'duration', target: { kind: 'field' } }
   }] };
-  let dispatches = 0;
+  const requests = [];
+  let revalidate = false;
   const schema = { type: 'object', properties: { retentionMonths: { type: 'integer', minimum: 1 } },
     required: ['retentionMonths'] };
+  const currentSchema = { ...schema, properties: { retentionMonths: { type: 'integer', minimum: 20 } } };
+  const previousValue = { root: 'context', pointer: '/settledRootFacts/facts/retentionMonths' };
   let host;
+  function receiptPayload(id) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(id, 'valid').payload; }
+    finally { db.close(); }
+  }
   try {
-    const testHost = await fixture(path.join(root, 'author.sqlite'), { execution: {
-      request: () => {
-        dispatches++;
-        return { outcome: 'complete', text: JSON.stringify(wire) };
+    const testHost = await fixture(file, { execution: {
+      request: ({ request }) => {
+        requests.push(request);
+        return { outcome: 'complete', text: JSON.stringify({ ...wire, normalizedInput: request.input,
+          ...(revalidate ? { usedHistory: true, issues: [], observations: [observedFact('retentionMonths', 13, previousValue)] } : {}) }) };
       },
       async createSession(ports) {
         return { intentRuntime: { async parse(request, options) {
-          const sdk = new Intent({ schema, executor: { id: 'fixture', generate: () => ports.request({ stage: 'intent' }) } });
+          const sdk = new Intent({ schema: revalidate ? currentSchema : schema,
+            executor: { id: 'fixture', generate: () => ports.request({ stage: 'intent', request }) } });
           try { return await sdk.parse({ ...request, fields: 'all' }, options); }
           finally { await sdk.dispose(); }
         } },
@@ -140,8 +176,134 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
     assert.deepEqual(read.clarificationResults, settled.clarificationResults);
     await assert.rejects(host.advanceTurn({ draftId: draft.id, expectedStateVersion: read.stateVersion,
       turnId: 'foreign-history', input: 'Show the recorded policy.' }, { ...context, principalId: 'another-owner' }), /owner scope/);
-    assert.equal(dispatches, 1);
+    assert.equal(requests.length, 1);
+    const receiptBefore = receiptPayload(draft.id);
+    revalidate = true;
+    const rejected = await advance(read, 'review-rule', { input: 'Check the recorded period against the current policy.' });
+    assert.deepEqual(requests[1].context.settledRootFacts.facts, { retentionMonths: 13 });
+    assert.equal(rejected.status, 'needs-revision');
+    assert.equal(rejected.intentObservation.issues[0].code, 'FIELD_VALUE_INVALID');
+    assert.deepEqual(rejected.intentObservation.issues[0].sourceRefs, [previousValue]);
+    revalidate = false;
+    const needsAnswer = await advance(rejected, 'read-again', { input: 'Use the valid retention period.' });
+    assert.equal(requests[2].context.settledRootFacts, undefined);
+    assert.equal(needsAnswer.status, 'needs-clarification');
+    assert.equal(needsAnswer.questions[0].clarification.binding.target.location.field, 'retentionMonths');
+    assert.equal(receiptPayload(draft.id), receiptBefore);
   } finally {
+    await host?.close({ mode: 'cancel' });
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+for (const requestCap of [false, true]) test(requestCap ?
+  'B4-R2 keeps committed facts when Proposal cannot dispatch within the request budget' :
+  'B4-R2 retries a staged withdrawal against admitted facts and commits only after recovery succeeds', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'flowkit-b4-root-fact-recovery-'));
+  const file = path.join(root, 'author.sqlite');
+  const field = 'retentionMonths';
+  const askText = 'Record the retention period.';
+  const input = 'Withdraw the recorded retention period.';
+  const schema = { type: 'object', properties: { [field]: rootSchema.properties[field] }, required: [field] };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const dispatch = [];
+  let proposals = 0, host;
+  function rows(id, updateDraft) {
+    const db = new DatabaseSync(file);
+    try {
+      const draft = JSON.parse(db.prepare('SELECT payload FROM fk_author_drafts WHERE draft_id=?').get(id).payload);
+      const turn = JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(id, 'withdraw').payload);
+      if (updateDraft) {
+        updateDraft(draft);
+        db.prepare('UPDATE fk_author_drafts SET payload=? WHERE draft_id=?').run(JSON.stringify(draft), id);
+      }
+      return { draft, turn };
+    } finally { db.close(); }
+  }
+  try {
+    const service = await fixture(file, { ...(requestCap ? { budgetPolicy: { maxRequests: 1 } } : {}), execution: {
+      request({ stage, input: text, prepared }) {
+        dispatch.push(stage);
+        if (stage === 'intent') return { outcome: 'complete', text: JSON.stringify({
+          ...candidate, normalizedInput: text, nodes: [], relatedKeys: [], changes: [],
+          issues: text === askText ? [missingFact(field)] : [],
+          observations: text === askText ? [] : [observedFact(field, null, source, true)]
+        }) };
+        const node = prepared.task.node.id;
+        if (node === 'semantic-review') {
+          service.calls.push({ prepared });
+          return { status: 'succeeded', result: { passed: true, findings: [] }, events: [] };
+        }
+        assert.equal(node, 'proposal');
+        return { status: 'succeeded', result: { rawText: JSON.stringify({ ...executableProposal, coverage: [] }) }, events: [] };
+      },
+      async createSession(ports) {
+        return { intentRuntime: { async parse(request, options) {
+          const sdk = new Intent({ schema, executor: { id: 'fixture', generate: () => ports.request({ stage: 'intent', input: request.input }) } });
+          try { return await sdk.parse({ ...request, fields: 'all' }, options); }
+          finally { await sdk.dispose(); }
+        } }, runtime: { validateResult: () => [], async runAgentTask(prepared) {
+          const result = await ports.request({ stage: prepared.task.node.id, prepared });
+          if (prepared.task.node.id === 'proposal' && ++proposals === 1) { entered.resolve(); await release.promise; }
+          return result;
+        } } };
+      }
+    } });
+    host = service.host;
+    const draft = await service.start({ goal: askText });
+    const advance = (d, turnId, material) => host.advanceTurn({ draftId: d.id, expectedStateVersion: d.stateVersion,
+      turnId, ...material }, context);
+    const asked = await advance(draft, 'ask', { input: askText });
+    const { scopeRef, binding: { ref, revision } } = asked.questions[0].clarification;
+    const answered = await advance(asked, 'value', { clarification: { scopeRef, responses: [{ ref, revision, kind: 'value', value: 13 }] } });
+    assert.deepEqual(dispatch, ['intent']);
+    const pending = advance(answered, 'withdraw', { input });
+    if (requestCap) {
+      const failed = await pending;
+      const { draft: stored, turn } = rows(draft.id);
+      assert.equal(failed.diagnostics[0].code, 'FKA_BUDGET_EXHAUSTED');
+      assert.deepEqual(stored.rootFactAnswers, turn.rootFactAnswers);
+      assert.equal(stored.rootFactAnswers[0].value, 13);
+      assert.deepEqual(turn.validatedStage.value.retainedRootFactAnswers, []);
+      assert.equal(turn.budget.used.requests, 1);
+      assert.deepEqual(dispatch, ['intent', 'intent']);
+      assert.equal(failed.candidate, answered.candidate);
+      return;
+    }
+    await Promise.race([entered.promise, pending.then(result => assert.fail(JSON.stringify(result.diagnostics)))]);
+    const running = await host.readDraft({ draftId: draft.id }, context);
+    const admitted = rows(draft.id);
+    assert.equal(admitted.turn.validatedStage.stage, 'intent');
+    assert.deepEqual(admitted.turn.validatedStage.value.retainedRootFactAnswers, []);
+    assert.equal(admitted.draft.rootFactAnswers[0].value, 13);
+    await host.cancelTurn({ draftId: draft.id, turnId: 'withdraw', expectedStateVersion: running.stateVersion }, context);
+    release.resolve();
+    const cancelled = await pending;
+    assert.equal(cancelled.status, 'cancelled');
+    let stopped = cancelled;
+    for (let i = 0; stopped.physicalOutstanding.length && i < 20; i++) {
+      await delay(20);
+      stopped = await host.readDraft({ draftId: draft.id }, context);
+    }
+    assert.deepEqual(stopped.physicalOutstanding, []);
+    const settled = await host.settleTurn({ draftId: draft.id, turnId: 'withdraw', expectedStateVersion: stopped.stateVersion,
+      evidenceRef: 'fixture-no-effect', decision: 'confirm-no-effect' }, context);
+    assert.ok(settled.retryRef);
+    const retry = { input, kind: 'retry', retryRef: settled.retryRef };
+    const state = { ...stopped, stateVersion: settled.stateVersion };
+    rows(draft.id, stored => { stored.rootFactAnswers[0].value = 14; });
+    await assert.rejects(advance(state, 'withdraw', retry), /Root fact history changed/);
+    assert.equal(rows(draft.id).turn.retryRef, settled.retryRef);
+    assert.deepEqual(dispatch, ['intent', 'intent', 'proposal']);
+    rows(draft.id, stored => { stored.rootFactAnswers = admitted.draft.rootFactAnswers; });
+    const completed = await advance(state, 'withdraw', retry);
+    assert.equal(completed.status, 'candidate-ready', JSON.stringify(completed.diagnostics));
+    assert.deepEqual(rows(draft.id).draft.rootFactAnswers, []);
+    assert.equal(rows(draft.id).turn.budget.used.requests, dispatch.length - 1);
+    assert.equal(dispatch.filter(stage => stage === 'intent').length, 2);
+    assert.equal(proposals, 2);
+  } finally {
+    release.resolve();
     await host?.close({ mode: 'cancel' });
     await rm(root, { force: true, recursive: true });
   }

@@ -4,7 +4,7 @@ import { INTENT_CONTRACT_VERSION } from '@devcodex/intent-runtime';
 import { authorError } from './host-budget.mjs';
 
 export { INTENT_CONTRACT_VERSION };
-export const retainedRootFactsOnFailure = Symbol('retainedRootFactsOnFailure');
+export const settledRootFactsOnIntentBlock = Symbol('settledRootFactsOnIntentBlock');
 
 export function intentClarification(draft, reply, requestContext) {
   const bindings = draft.questions.flatMap(question => question.clarification ? [question.clarification.binding] : []);
@@ -139,14 +139,24 @@ export function reportsMissingRootFact(issue, answers) {
   return rootField(location) && location.path === fieldPath(location.field) && answers.some(item => item.field === location.field);
 }
 
-/** A newer verified removal or replacement ends the older local answer's applicability. */
-export function reconcileRootFactAnswers(answers, intent) {
+/** A newer verified removal, replacement, or rejection ends a local answer's applicability. */
+export function reconcileRootFactAnswers(answers, intent, history, historyPath) {
   let conflict = false;
   const retained = answers.filter(({ field, value }) => {
     const report = intent.fieldResults?.find(item => rootField(item) && item.field === field);
     if (report?.status === 'invalidated' && report.trigger === 'invalidation') return false;
     const fromInput = report?.sourceRefs?.some(ref => ref.root === 'input' && ref.pointer === '');
     if (fromInput && ['removed', 'not_applicable'].includes(report.status)) return false;
+    if (report?.status === 'invalid' && report.trigger === 'selection') {
+      const pointer = historyPath + fieldPath(field);
+      const onlyHistory = refs => refs?.length && refs.every(ref => ref.root === 'context' && ref.pointer === pointer);
+      if (history && Object.hasOwn(history.facts, field) && isDeepStrictEqual(history.facts[field], value) &&
+          !Object.hasOwn(intent.facts ?? {}, field) && onlyHistory(report.sourceRefs) && intent.issues.some(issue =>
+            issue.category === 'data' && issue.code === 'FIELD_VALUE_INVALID' &&
+            rootField({ ...issue, intentId: issue.intentId ?? null }) && issue.field === field && onlyHistory(issue.sourceRefs))) return false;
+      // An invalid replacement with only current input as evidence does not invalidate the saved value.
+      if (!(fromInput && report.sourceRefs.every(ref => ref.root === 'input' && ref.pointer === ''))) conflict = true;
+    }
     if (report && Object.hasOwn(intent.facts ?? {}, field) && present(report, intent.facts[field]) &&
       !isDeepStrictEqual(value, intent.facts[field])) {
       if (fromInput) return false;
