@@ -16,7 +16,7 @@ import { checkProfessionalSkill } from './professional-skills.mjs';
 import { discoverPublication, cleanupPublicationGeneration } from './host-discovery.mjs';
 import { authorError, budgetPolicy, newTurnBudget, positive, createTurnPorts, jsonBytes } from './host-budget.mjs';
 import { hasLongAuthorMaterials } from './document-work.mjs';
-import { INTENT_CONTRACT_VERSION, intentClarification, unansweredIntentQuestions } from './intent-clarification.mjs';
+import { INTENT_CONTRACT_VERSION, intentClarification, retainedRootFactsOnFailure, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 const clone = value => structuredClone(value);
 const select = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -257,6 +257,7 @@ export async function createWorkflowAuthorHost(supplied) {
     }
     const value = result.state;
     if (result.intentBaseline !== undefined) draft.intentBaseline = result.intentBaseline;
+    if (result.retainedRootFactAnswers !== undefined) draft.rootFactAnswers = result.retainedRootFactAnswers;
     draft.clarificationResults = value.localAnswer ? value.clarificationResults :
       value.effectiveIntent?.clarificationResults ?? [];
     draft.localAnswer = value.localAnswer;
@@ -557,8 +558,8 @@ export async function createWorkflowAuthorHost(supplied) {
       const priorTurn = input.kind === 'retry' ? store.authorTransaction(state => state.readTurn(input.draftId, input.turnId)) : null;
       const turnMaterial = { request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring',
         operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity };
-      const fingerprintFor = bindings => hash({ ...turnMaterial, intentContract: INTENT_CONTRACT_VERSION,
-        intentClarification: bindings, operationScope: operationScope(currentRequestContext, initial.collectionId) });
+      const fingerprintFor = (bindings, rootFactAnswers) => hash({ ...turnMaterial, intentContract: INTENT_CONTRACT_VERSION,
+        intentClarification: bindings, rootFactAnswers, operationScope: operationScope(currentRequestContext, initial.collectionId) });
       let turn, replay, retryExpired;
       store.authorTransaction(state => {
         beforeAdmission?.throwIfAborted();
@@ -571,7 +572,7 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         if (turn) {
           if (turn.status === 'expired') throw authorError('author-expired', 'Turn ID is expired and cannot be replayed as a new execution');
-          if (turn.intentContract !== INTENT_CONTRACT_VERSION || turn.fingerprint !== fingerprintFor(turn.intentClarification)) {
+          if (turn.intentContract !== INTENT_CONTRACT_VERSION || turn.fingerprint !== fingerprintFor(turn.intentClarification, turn.rootFactAnswers)) {
             throw authorError('author-conflict', 'Turn ID has different bound material or belongs to a different Intent contract');
           }
           if (input.kind !== 'retry' || turn.consumedRetryRefs && Object.hasOwn(turn.consumedRetryRefs, input.retryRef)) { replay = turn.result ?? view(draft, state); return; }
@@ -583,6 +584,10 @@ export async function createWorkflowAuthorHost(supplied) {
           const saved = turn.validatedStage;
           if (saved && (draft.stageRecovery?.turnId !== turn.turnId || saved.binding !== hash([stagePolicy, turn.fingerprint, draft.contentHash]) ||
               saved.digest !== hash(saved.value))) throw authorError('author-conflict', 'Validated stage does not match current content or Host policy');
+          if (turn.kind !== 'review-only' &&
+              hash(draft.rootFactAnswers ?? []) !== hash(saved?.value.retainedRootFactAnswers ?? turn.rootFactAnswers ?? [])) {
+            throw authorError('author-conflict', 'Root fact history changed after this turn was admitted');
+          }
           if (turnDeadlineExpired(turn)) {
             if (!turn.deadlineExpired) {
               turn.deadlineExpired = true;
@@ -616,7 +621,12 @@ export async function createWorkflowAuthorHost(supplied) {
           throw authorError('author-conflict', 'The rejected review is no longer current');
         }
         const clarification = input.kind === 'review-only' ? undefined : intentClarification(draft, request.clarification, currentRequestContext);
-        const fingerprint = fingerprintFor(clarification);
+        const rootFactAnswers = input.kind !== 'review-only' && draft.rootFactAnswers?.length ? draft.rootFactAnswers : undefined;
+        if (rootFactAnswers && (draft.ownerScope.principalId !== currentRequestContext.principalId ||
+            draft.ownerScope.workspaceId !== currentRequestContext.workspaceId)) {
+          throw authorError('author-conflict', 'Root fact history belongs to a different draft owner scope');
+        }
+        const fingerprint = fingerprintFor(clarification, rootFactAnswers);
         const matchesTurn = stored => stored === fingerprint;
         const ownTurns = state.turns(draft.id, capacity.maxTurnsPerDraft + 1);
         if (ownTurns.length >= capacity.maxTurnsPerDraft) throw authorError('author-capacity', 'Retained turn receipt capacity reached');
@@ -678,6 +688,7 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         turn = { draftId: draft.id, turnId: input.turnId, intentContract: INTENT_CONTRACT_VERSION,
           ...(clarification ? { intentClarification: clarification } : {}),
+          ...(rootFactAnswers ? { rootFactAnswers } : {}),
           kind: input.kind ?? 'authoring', attemptId: randomUUID(), executionToken: randomUUID(),
           ownerId, baseContentHash: draft.contentHash, clarifyingDraft,
           ...(input.kind === 'review-only' ? {} : { useCapabilityGraph: request.useCapabilityGraph ?? lastTurn?.useCapabilityGraph ??
@@ -854,6 +865,9 @@ export async function createWorkflowAuthorHost(supplied) {
             if (!compact && error.intentObservation) draft.intentObservation = error.intentObservation;
             const receipts = !deadline && !combined.aborted && !current.reconciliationRequired ? error.clarificationResults : undefined;
             if (!compact && receipts) draft.clarificationResults = receipts;
+            if (!deadline && !combined.aborted && !current.reconciliationRequired && error[retainedRootFactsOnFailure]) {
+              draft.rootFactAnswers = error[retainedRootFactsOnFailure];
+            }
             // An invalid/stalled reply has no settlement and cannot consume pending SDK questions.
             draft.questions = (!compact && error.questions) || unansweredIntentQuestions(
               draft.questions.filter(question => question.clarification), receipts ?? []);
@@ -1115,6 +1129,7 @@ export async function createWorkflowAuthorHost(supplied) {
           for (const turn of turns) {
             delete turn.request; delete turn.result; delete turn.preparedResult; delete turn.priorReview; delete turn.priorApproval;
             delete turn.draftInputs; delete turn.draftContextSnapshot; delete turn.answeredPlanQuestionIds; delete turn.intentClarification;
+            delete turn.rootFactAnswers;
             delete turn.reviewRevision; delete turn.reviewAuthorization;
             delete turn.validatedStage;
             turn.status = 'expired'; turn.retryRef = null; turn.executionToken = null; state.writeTurn(turn);

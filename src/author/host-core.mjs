@@ -18,7 +18,8 @@ import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
-import { intentQuestion, intentResultForRequest, unansweredIntentQuestions } from './intent-clarification.mjs';
+import { intentQuestion, intentResultForRequest, localRootFactAnswers, reconcileRootFactAnswers,
+  reportsMissingRootFact, retainedRootFactsOnFailure, rootFactHistory, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
 function userIntentSource({ root, pointer }, context, suppliedPath, pureUserContext) {
@@ -108,6 +109,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   const execution = options.execution;
   if (typeof execution?.createSession !== 'function') throw authorError('author-executor', 'An independently responsive Host execution session is required');
   const localAnswer = turn.request.input === undefined;
+  const rootFactAnswers = turn.rootFactAnswers ?? [];
+  let retainedRootFactAnswers = resume?.retainedRootFactAnswers;
   const noDispatch = () => { throw authorError('FKA_INTENT_RESULT_INVALID', 'Local clarification cannot dispatch Host work'); };
   const session = await execution.createSession(Object.freeze(localAnswer ?
     { request: noDispatch, tool: noDispatch, io: noDispatch } : { request: ports.request, tool: ports.tool, io: ports.io }),
@@ -127,8 +130,9 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     const result = intentResultForRequest(await during(signal, () => pending), undefined, clarification);
     const receipts = result.turn.clarificationResults;
     const questions = unansweredIntentQuestions(draft.questions, receipts);
+    retainedRootFactAnswers = localRootFactAnswers(rootFactAnswers, result, clarification);
     return { outcome: questions.length ? 'needs-clarification' : 'needs-revision', coreIdentity: options.coreIdentity,
-      intentBaseline: result.effective, state: { questions, clarificationResults: receipts,
+      intentBaseline: result.effective, retainedRootFactAnswers, state: { questions, clarificationResults: receipts,
         localAnswer: { status: result.status, fieldResults: result.fieldResults, issues: result.issues, facts: result.turn.facts } } };
   }
   let graphBinding;
@@ -275,6 +279,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   function recordStage(stage, value) {
     saveStage(stage, { authorizedRequest: value.authorizedRequest, effectiveIntent: value.effectiveIntent,
       intentChanges: value.intentChanges, baselineEvidence: value.baselineEvidence, questions: value.questions, intentBaseline,
+      ...(retainedRootFactAnswers ? { retainedRootFactAnswers } : {}),
       ...(documentWork ? { documentSource: documentWork.manifest, documentRequest } : {}),
       ...(stage !== 'intent' ? { currentPlan: value.currentPlan } : {}),
       ...(stage === 'plan' && skillDrafts.size ? { skillDrafts: [...skillDrafts.values()].map(item => item.candidate) } : {}),
@@ -434,9 +439,10 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       let suppliedPath = '';
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
       const revisionEvidence = revisionIntentEvidence(draft, turn);
-      const intentContext = draftContext || context != null ? {
+      const intentContext = draftContext || context != null || rootFactAnswers.length ? {
         ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
         ...(draftContext && turn.draftInputs.length > 1 ? { priorInputs: turn.draftInputs.slice(0, -1) } : {}),
+        ...(rootFactAnswers.length ? { settledRootFacts: rootFactHistory(rootFactAnswers) } : {}),
         suppliedContext: context ?? null
       } : context;
       if (intentContext != null) suppliedPath = '/suppliedContext' + suppliedPath;
@@ -457,10 +463,14 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           const questions = unansweredIntentQuestions(draft.questions, receipts).filter(({ id, clarification }) =>
             clarification || id === 'execution-mode' && !draft.choices.executionMode ||
             id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
+          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent);
+          if (retained.length !== rootFactAnswers.length) retainedRootFactAnswers = retained;
+          let bindingConflict = false;
           for (const issue of intent.issues) {
-            if (!issue.clarification || issue.category === 'context' ||
+            if (!issue.clarification || issue.category === 'context' || reportsMissingRootFact(issue, retained) ||
               !issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext))) continue;
-            const question = intentQuestion(issue, draft.id);
+            const { question, conflict } = intentQuestion(issue, draft.id, questions);
+            bindingConflict ||= conflict === true;
             if (question) questions.push(question);
           }
           const complete = intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length &&
@@ -468,6 +478,12 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           const contextIssue = intent.issues.some(issue => issue.category === 'context');
           const intentObservation = { coverage: intent.coverage, unresolved: intent.unresolved, issues: intent.issues };
           const blocked = { ...(revisionEvidence ? {} : { intentObservation }), clarificationResults: receipts, questions };
+          if (factConflict || bindingConflict) {
+            throw Object.assign(authorError('FKA_INTENT_CLARIFICATION_CONFLICT', factConflict ?
+              'Intent conflicts with a verified root fact. An exact replacement or withdrawal is required.' :
+              'Intent proposes a different clarification for an already pending target. The original binding remains pending.'),
+            { outcome: 'needs-revision', ...blocked, intentObservation });
+          }
           if (questions.length && revisionEvidence) {
             // A question during revision must retain the rejected candidate and its original Plan.
             throw Object.assign(clarify(contextIssue ? 'A business decision and an unverified Intent context issue remain.' :
@@ -932,7 +948,12 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       result.state.candidateDiff = { ...diff, compilerEvidence };
     }
     return { outcome: result.terminal === 'candidate-ready' ? 'candidate-ready' : result.terminal === 'needs-info' ?
-      'needs-clarification' : 'needs-revision', state: result.state, coreIdentity: identity, intentBaseline };
+      'needs-clarification' : 'needs-revision', state: result.state, coreIdentity: identity, intentBaseline, retainedRootFactAnswers };
+  } catch (error) {
+    if (retainedRootFactAnswers && !resume && error && typeof error === 'object') {
+      error[retainedRootFactsOnFailure] = retainedRootFactAnswers;
+    }
+    throw error;
   } finally {
     // Only remove this invocation's owned temporary directory, never Host resources or published files.
     if (path.dirname(workspace) === path.resolve(options.workRoot) && path.basename(workspace).startsWith('.flowkit-author-')) {

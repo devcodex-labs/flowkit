@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { INTENT_CONTRACT_VERSION } from '@devcodex/intent-runtime';
 import { authorError } from './host-budget.mjs';
 
 export { INTENT_CONTRACT_VERSION };
+export const retainedRootFactsOnFailure = Symbol('retainedRootFactsOnFailure');
 
 export function intentClarification(draft, reply, requestContext) {
   const bindings = draft.questions.flatMap(question => question.clarification ? [question.clarification.binding] : []);
@@ -54,21 +56,103 @@ export function unansweredIntentQuestions(questions, receipts) {
   });
 }
 
-export function intentQuestion(issue, draftId) {
+// Only these target coordinates are exclusive in the Intent 3.0 binding contract.
+// A proposed label is never an identity, even when its owner and wording match.
+function exclusiveTarget(target) {
+  switch (target?.kind) {
+    case 'field': {
+      const { container, intentId, field, path } = target.location;
+      return JSON.stringify(['field', container, intentId, field, path]);
+    }
+    case 'constraint': return JSON.stringify(['constraint', target.constraintId]);
+    case 'reference': return JSON.stringify(['reference', target.intentId, target.referenceId]);
+    case 'facet': return JSON.stringify(['facet', target.intentId, target.facet]);
+    default: return undefined;
+  }
+}
+
+export function intentQuestion(issue, draftId, pending) {
   const { target, basis, questionIndex, binding: previous } = issue.clarification;
   // Existing bindings keep their issued form and identity. They cannot be reissued from model text.
-  if (previous) return;
+  if (previous) return {};
   const { question, optionIds = [] } = issue.questions[questionIndex];
   const choices = optionIds.map(id => {
     const { description } = issue.candidates.find(candidate => candidate.id === id);
     return { id, description };
   });
   const binding = {
-    ref: randomUUID(), revision: 1, target, issue: { category: issue.category, code: issue.code },
+    target, issue: { category: issue.category, code: issue.code },
     origin: 'issued', state: 'pending', answerForm: choices.length ? { kind: 'choice', options: choices } : { kind: 'open' }
   };
-  return { id: 'intent:' + binding.ref, question,
+  const key = exclusiveTarget(target);
+  const match = key && pending.find(item => exclusiveTarget(item.clarification?.binding.target) === key);
+  if (match) {
+    const { scopeRef, basis: issuedBasis, binding: { ref, revision, ...issued } } = match.clarification;
+    return { conflict: scopeRef !== draftId || issuedBasis !== basis || !isDeepStrictEqual(issued, binding) };
+  }
+  Object.assign(binding, { ref: randomUUID(), revision: 1 });
+  return { question: { id: 'intent:' + binding.ref, question,
     options: choices.map(({ id, description }) => ({ value: id, label: description })),
     recommended: 'keep-draft', customAllowed: true,
-    clarification: { scopeRef: draftId, binding, basis, questionIndex } };
+    clarification: { scopeRef: draftId, binding, basis, questionIndex } } };
+}
+
+const fieldPath = field => '/' + field.replaceAll('~', '~0').replaceAll('/', '~1');
+const rootField = item => item?.container === 'facts' && item.intentId === null &&
+  typeof item.field === 'string' && item.path === fieldPath(item.field);
+const present = (report, value) => value === null ? report.status === 'explicit_null' : report.status === 'present';
+
+/** Project only verified root writes from the admitted structured reply and its SDK receipt. */
+export function localRootFactAnswers(prior, result, clarification) {
+  let facts;
+  for (const { answerRef, status, fieldEffect } of result.turn.clarificationResults) {
+    if (status !== 'resolved' || !fieldEffect) continue;
+    const sameBinding = item => item.ref === answerRef.ref && item.revision === answerRef.revision;
+    const binding = clarification.bindings.find(sameBinding);
+    if (binding?.target.kind !== 'field' || !rootField(binding.target.location)) continue;
+    const { field, path } = binding.target.location;
+    const response = clarification.responses.find(sameBinding);
+    const supplied = response.kind === 'value' ? response : response.kind === 'choice' &&
+      binding.answerForm.options?.find(option => option.id === response.optionId);
+    const index = /^\/fieldResults\/(0|[1-9][0-9]*)$/u.exec(fieldEffect.fieldResultPointer)?.[1];
+    const report = result.fieldResults[index];
+    const value = result.turn.facts[field];
+    if (!supplied || !Object.hasOwn(supplied, 'value') || !Object.hasOwn(result.turn.facts, field) ||
+      !isDeepStrictEqual(value, supplied.value) || fieldEffect.valuePointer !== '/turn/facts' + path ||
+      !rootField(report) || report.field !== field || report.trigger !== 'selection' || !present(report, value)) {
+      throw authorError('FKA_INTENT_RESULT_INVALID', 'Root fact effect does not match the admitted answer and verified field');
+    }
+    facts ??= new Map(prior.map(item => [item.field, item]));
+    facts.set(field, { field, value, answerRef, fieldEffect });
+  }
+  return facts && [...facts.values()];
+}
+
+export function rootFactHistory(answers) {
+  return { facts: Object.fromEntries(answers.map(({ field, value }) => [field, value])),
+    provenance: answers.map(({ field, answerRef, fieldEffect }) => ({ field, answerRef, fieldEffect })) };
+}
+
+export function reportsMissingRootFact(issue, answers) {
+  if (!['FIELD_REQUIRED_MISSING', 'INTENT_INFORMATION_MISSING'].includes(issue.code)) return false;
+  const location = issue.clarification?.target.location ?? { ...issue, intentId: issue.intentId ?? null };
+  return rootField(location) && location.path === fieldPath(location.field) && answers.some(item => item.field === location.field);
+}
+
+/** A newer verified removal or replacement ends the older local answer's applicability. */
+export function reconcileRootFactAnswers(answers, intent) {
+  let conflict = false;
+  const retained = answers.filter(({ field, value }) => {
+    const report = intent.fieldResults?.find(item => rootField(item) && item.field === field);
+    if (report?.status === 'invalidated' && report.trigger === 'invalidation') return false;
+    const fromInput = report?.sourceRefs?.some(ref => ref.root === 'input' && ref.pointer === '');
+    if (fromInput && ['removed', 'not_applicable'].includes(report.status)) return false;
+    if (report && Object.hasOwn(intent.facts ?? {}, field) && present(report, intent.facts[field]) &&
+      !isDeepStrictEqual(value, intent.facts[field])) {
+      if (fromInput) return false;
+      conflict = true;
+    }
+    return true;
+  });
+  return { retained, conflict: conflict || intent.issues.some(issue => reportsMissingRootFact(issue, retained)) };
 }

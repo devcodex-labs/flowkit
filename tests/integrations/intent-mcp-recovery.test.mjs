@@ -11,6 +11,7 @@ import { startLocalMcp } from '../../scripts/run-local-mcp.mjs';
 import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 import { fixture, context } from '../integration/author-host-fixture.mjs';
+import { intentQuestion, reconcileRootFactAnswers } from '../../src/author/intent-clarification.mjs';
 
 const source = { root: 'input', pointer: '' };
 const text = 'Inspect inventory without writing it.';
@@ -25,6 +26,60 @@ const candidate = {
   changes: [{ operation: 'add', effect: 'applied', targetKind: 'intent', targetKey: 'inspect', conditionKey: null,
     description: 'Inspect inventory without writing it', sources: [source], deltaHints: [] }]
 };
+
+const rootSchema = { type: 'object', properties: {
+  retentionMonths: { type: 'integer', minimum: 1 }, reminderMonths: { type: ['integer', 'null'], minimum: 1 },
+  archiveMonths: { type: 'integer', minimum: 1 }
+}, required: ['retentionMonths', 'reminderMonths', 'archiveMonths'] };
+const rootFields = Object.keys(rootSchema.properties);
+const missingFact = (field, options = []) => ({ key: field, ownerKey: null,
+  fieldTarget: { container: 'facts', field, path: '/' + field }, category: 'data', code: 'FIELD_REQUIRED_MISSING',
+  message: `The policy needs ${field}.`, sources: [source],
+  candidates: options.map(key => ({ key, description: key, intentKey: null, sources: [source] })),
+  questions: [{ key: field, question: `What is ${field}?`, optionKeys: options }],
+  clarification: { questionKey: field, target: { kind: 'field' } } });
+const observedFact = (field, value, sourceRef, withdrawn = false) => ({ ownerKey: null, container: 'facts', field,
+  presence: withdrawn ? 'unknown' : 'known', withdrawn, valueJson: withdrawn ? null : JSON.stringify(value),
+  rawText: null, sources: [sourceRef], semantic: null });
+
+test('B4-R1 issues only equivalent exclusive bindings and preserves distinct coordinates', () => {
+  const location = { container: 'inputs', intentId: 'one', path: '/period', field: 'period' };
+  const make = (target, basis = 'formal') => ({ category: 'data', code: 'FIELD_REQUIRED_MISSING',
+    questions: [{ question: 'Which period?', optionIds: ['one'] }], candidates: [{ id: 'one', description: 'One month' }],
+    clarification: { target, basis, questionIndex: 0 } });
+  const target = { kind: 'field', location };
+  const issue = make(target);
+  const { question } = intentQuestion(issue, 'draft', []);
+  assert.deepEqual(intentQuestion(issue, 'draft', [question]), { conflict: false });
+  assert.deepEqual(intentQuestion(make(target, 'proposed'), 'draft', [question]), { conflict: true });
+  const mapped = structuredClone(question);
+  mapped.clarification.binding.answerForm.options[0].value = 1;
+  assert.deepEqual(intentQuestion(issue, 'draft', [mapped]), { conflict: true });
+  const witnessed = structuredClone(question);
+  witnessed.clarification.binding.knownValueRef = { root: 'baseline', pointer: '/intents/0/inputs/period' };
+  assert.deepEqual(intentQuestion(issue, 'draft', [witnessed]), { conflict: true });
+  for (const different of [{ ...location, intentId: 'two' }, { ...location, field: 'other', path: '/other' }]) {
+    assert(intentQuestion(make({ kind: 'field', location: different }), 'draft', [question]).question);
+  }
+  const dynamic = make({ kind: 'proposedValue', owner: { kind: 'root' }, label: 'Period' }, 'proposed');
+  dynamic.category = 'missing';
+  const initial = intentQuestion(dynamic, 'draft', []).question;
+  assert.notEqual(intentQuestion(dynamic, 'draft', [initial]).question.id, initial.id);
+});
+
+test('B4-R1 retires only an exact root fact after verified replacement or invalidation', () => {
+  const answers = [{ field: 'period', value: 13 }, { field: 'reminder', value: null }];
+  const root = { container: 'facts', intentId: null, field: 'period', path: '/period', trigger: 'selection' };
+  const reconcile = (report, facts) => reconcileRootFactAnswers(answers, { fieldResults: [report], facts, issues: [] });
+  assert.deepEqual(reconcile({ ...root, status: 'invalid', sourceRefs: [source] }, {}), { retained: answers, conflict: false });
+  assert.deepEqual(reconcile({ ...root, container: 'inputs', intentId: 'another-owner', status: 'removed',
+    sourceRefs: [source] }, {}), { retained: answers, conflict: false });
+  assert.deepEqual(reconcile({ ...root, status: 'present' }, { period: 14 }), { retained: answers, conflict: true });
+  assert.deepEqual(reconcile({ ...root, status: 'present', sourceRefs: [source] }, { period: 14 }),
+    { retained: [answers[1]], conflict: false });
+  assert.deepEqual(reconcile({ ...root, status: 'invalidated', trigger: 'invalidation' }, {}),
+    { retained: [answers[1]], conflict: false });
+});
 
 test('B4 C20: Native structured fields persist the actual value and exact receipt without planning', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'flowkit-b4-intent-field-'));
@@ -83,6 +138,8 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
     const read = await host.readDraft({ draftId: draft.id }, context);
     assert.deepEqual(read.localAnswer, settled.localAnswer);
     assert.deepEqual(read.clarificationResults, settled.clarificationResults);
+    await assert.rejects(host.advanceTurn({ draftId: draft.id, expectedStateVersion: read.stateVersion,
+      turnId: 'foreign-history', input: 'Show the recorded policy.' }, { ...context, principalId: 'another-owner' }), /owner scope/);
     assert.equal(dispatches, 1);
   } finally {
     await host?.close({ mode: 'cancel' });
@@ -96,6 +153,7 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
   const credential = 'controlled-intent-clarification-credential';
   let client, service, phase = 'reject';
   const stages = [];
+  const factRequests = [];
   const intent = localModel({ provider: 'openai', model: 'controlled', apiKey: 'fixture', async fetcher(_url, { body }) {
     const { request } = JSON.parse(JSON.parse(body).input[1].content);
     stages.push('intent');
@@ -124,15 +182,24 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
   } });
   const model = monthlyTimesheetModel();
   const createSession = model.execution.createSession, request = model.execution.request;
-  const localSdk = new Intent({ executor: { id: 'no-provider', generate() { assert.fail('Local reply must not dispatch'); } } });
+  const localSdk = new Intent({ schema: rootSchema, executor: { id: 'no-provider', generate() { assert.fail('Local reply must not dispatch'); } } });
   const adapter = createIntentMcpAdapter({ mode: 'host', instances: { main: localSdk } });
   const session = adapter.connect({ protocolVersion: '2025-11-25' });
   const prepareName = adapter.tools.find(tool => tool.name.endsWith('_prepare')).name;
   model.execution.createSession = async ports => {
     const binding = (await intent.execution.createSession(ports)).intentRuntime;
     return { ...await createSession(ports), intentRuntime: { parse: async (input, options) => {
+      const facts = phase.startsWith('facts-');
+      const fields = ['facts-host-only', 'facts-followup', 'facts-withdraw', 'facts-after-withdraw'].includes(phase) ?
+        rootFields.slice(0, 2) : rootFields;
+      if (facts && (input.input !== undefined || transport === 'native')) {
+        const sdk = new Intent({ schema: rootSchema, executor: { id: 'facts-fixture', generate: ({ input: material, signal }) =>
+          ports.request({ rootFactIntent: material }, { signal }) } });
+        try { return await sdk.parse({ ...input, fields }, options); }
+        finally { await sdk.dispose(); }
+      }
       if (transport !== 'intent-mcp' || input.input !== undefined) return binding.parse(input, options);
-      const result = await session.callTool(prepareName, { instance: 'main', ...input }, options);
+      const result = await session.callTool(prepareName, { instance: 'main', ...input, ...(facts ? { fields } : {}) }, options);
       assert.equal(result.isError, false, JSON.stringify(result));
       const local = result.structuredContent ?? JSON.parse(result.content[0].text);
       assert.equal(local.kind, 'local_result');
@@ -147,6 +214,30 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
   model.execution.request = async (input, scope) => {
     if (input.flowkitIntentCandidate) return intent.execution.request(input, scope);
     scope.onProviderDispatch?.('host-port');
+    if (input.rootFactIntent) {
+      stages.push('intent');
+      const { request: material } = input.rootFactIntent;
+      factRequests.push(material);
+      const wire = { ...candidate, normalizedInput: material.input, nodes: [], relatedKeys: [], changes: [] };
+      if (['facts-ask', 'facts-repeat', 'facts-conflict'].includes(phase)) {
+        wire.issues = rootFields.map(field => missingFact(field,
+          phase === 'facts-conflict' && field === 'retentionMonths' ? ['six', 'thirteen'] : []));
+      } else {
+        wire.usedHistory = true;
+        const facts = material.context.settledRootFacts.facts;
+        wire.observations = Object.entries(facts).map(([field, value]) => observedFact(field, value,
+          { root: 'context', pointer: '/settledRootFacts/facts/' + field }));
+        if (phase === 'facts-withdraw') {
+          wire.observations[0] = observedFact('retentionMonths', undefined, source, true);
+        }
+        wire.issues = [{ key: 'audience', ownerKey: null, fieldTarget: null, code: 'SUMMARY_AUDIENCE', category: 'missing',
+          message: 'A summary audience is missing.', sources: phase === 'facts-host-only' ?
+            [{ root: 'context', pointer: '/settledRootFacts/facts/retentionMonths' }] : [source], candidates: [],
+          questions: [{ key: 'audience', question: 'Who should receive the summary?', optionKeys: [] }],
+          clarification: { questionKey: 'audience', target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Summary audience' } } }];
+      }
+      return { outcome: 'complete', text: JSON.stringify(wire) };
+    }
     const task = input.prepared?.task;
     stages.push(task.node.id);
     if (task.node.id === 'proposal') {
@@ -279,6 +370,83 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
       assert.equal(continued.status, 'candidate-ready', JSON.stringify(continued.diagnostics));
       assert.equal(continued.clarificationResults[0].status, 'resolved');
       assert.deepEqual(stages.slice(calls), ['intent', 'intent', 'proposal', 'semantic-review']);
+    }
+
+    phase = 'facts-ask';
+    const policyGoal = 'Record the retention and reminder policy.';
+    const policy = (await tool('flowkit_start_workflow', { operation: 'create', requestId: 'policy-facts',
+      goal: policyGoal })).body;
+    const first = (await prepare(policy, 'facts-ask', policyGoal)).body;
+    assert.equal(first.status, 'needs-clarification', JSON.stringify(first));
+    const byField = Object.fromEntries(first.questions.map(({ clarification }) => [clarification.binding.target.location.field, clarification]));
+    assert.deepEqual(Object.keys(byField).sort(), [...rootFields].sort());
+    phase = 'facts-repeat';
+    const again = (await prepare(first, 'facts-repeat', 'Also include a compact summary.')).body;
+    assert.deepEqual(again.questions, first.questions);
+    phase = 'facts-conflict';
+    const conflict = (await prepare(again, 'facts-conflict', 'Consider an alternate duration menu.')).body;
+    assert.equal(conflict.status, 'needs-revision', JSON.stringify(conflict));
+    assert.equal(conflict.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_CONFLICT');
+    assert.deepEqual(conflict.questions, first.questions);
+    assert.equal(factRequests.at(-1).clarification.bindings.length, 3);
+
+    const structured = (field, response) => {
+      const { scopeRef, binding: { ref, revision } } = byField[field];
+      return { clarification: { scopeRef, responses: [{ ref, revision, ...response }] } };
+    };
+    phase = 'facts-local';
+    const beforeLocal = stages.length;
+    const staleFactReply = structured('retentionMonths', { kind: 'value', value: 13 });
+    staleFactReply.clarification.responses[0].revision++;
+    assert.equal((await prepare(conflict, 'facts-stale', undefined, staleFactReply)).error, true);
+    const retention = (await prepare(conflict, 'facts-value', undefined, structured('retentionMonths', { kind: 'value', value: 13 }))).body;
+    assert.deepEqual(retention.localAnswer.facts, { retentionMonths: 13 });
+    const rejectedValue = (await prepare(retention, 'facts-invalid', undefined, structured('reminderMonths', { kind: 'value', value: 0 }))).body;
+    assert.equal(rejectedValue.clarificationResults[0].status, 'unresolved');
+    const declined = (await prepare(rejectedValue, 'facts-decline', undefined, structured('archiveMonths', { kind: 'decline' }))).body;
+    assert.equal(declined.clarificationResults[0].status, 'declined');
+    const reminder = (await prepare(declined, 'facts-null', undefined, structured('reminderMonths', { kind: 'value', value: null }))).body;
+    assert.deepEqual(reminder.localAnswer.facts, { reminderMonths: null });
+    assert.equal(reminder.clarificationResults[0].status, 'resolved');
+    assert.equal(stages.length, beforeLocal);
+    await close();
+    await connect();
+
+    phase = 'facts-host-only';
+    const ungrounded = (await prepare(reminder, 'facts-host-only', 'Review the recorded facts.')).body;
+    assert.equal(ungrounded.status, 'needs-revision');
+    assert.deepEqual(ungrounded.questions, []);
+    assert.equal(ungrounded.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+    phase = 'facts-followup';
+    const followup = 'Use the recorded facts in a policy summary.';
+    const summary = (await prepare(ungrounded, 'facts-followup', followup)).body;
+    const material = factRequests.at(-1);
+    assert.equal(material.input, followup);
+    assert(!Object.hasOwn(material.baseline, 'facts'));
+    assert.deepEqual(material.context.settledRootFacts, { facts: { retentionMonths: 13, reminderMonths: null }, provenance: [
+      { field: 'retentionMonths', answerRef: retention.clarificationResults[0].answerRef, fieldEffect: retention.clarificationResults[0].fieldEffect },
+      { field: 'reminderMonths', answerRef: reminder.clarificationResults[0].answerRef, fieldEffect: reminder.clarificationResults[0].fieldEffect }
+    ] });
+    assert.deepEqual(summary.questions.map(item => item.question), ['Who should receive the summary?'], JSON.stringify(summary.diagnostics));
+    phase = 'facts-withdraw';
+    const withdrawn = (await prepare(summary, 'facts-withdraw', 'Withdraw the recorded retention value.')).body;
+    phase = 'facts-after-withdraw';
+    await prepare(withdrawn, 'facts-after-withdraw', 'Use the remaining recorded facts.');
+    assert.deepEqual(factRequests.at(-1).context.settledRootFacts.facts, { reminderMonths: null });
+    assert.deepEqual(stages.slice(beforeLocal), ['intent', 'intent', 'intent', 'intent']);
+    if (transport === 'native') {
+      await close();
+      const db = new DatabaseSync(path.join(dataDir, 'author.sqlite'));
+      try {
+        const turn = JSON.parse(db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?')
+          .get(policy.id, 'facts-followup').payload);
+        turn.rootFactAnswers[0].value = 99;
+        db.prepare('UPDATE fk_author_turns SET payload=? WHERE draft_id=? AND turn_id=?')
+          .run(JSON.stringify(turn), policy.id, 'facts-followup');
+      } finally { db.close(); }
+      await connect();
+      assert.equal((await prepare(ungrounded, 'facts-followup', followup)).error, true);
+      assert.deepEqual(stages.slice(beforeLocal), ['intent', 'intent', 'intent', 'intent']);
     }
   } finally {
     await close();
