@@ -67,6 +67,8 @@ export interface AuthorReviewRejection {
   actions: Array<{ kind: 'review-only' | 'authoring'; candidateHash: string; label: string }>;
 }
 type DraftHumanRepair = NonNullable<Diagnostic['repair']>;
+type AuthorIntentViolationRule = 'STRUCTURE' | 'MISSING_REQUIRED' | 'TYPE_MISMATCH' | 'UNKNOWN_KEY' | 'DUPLICATE_ID' |
+  'REFERENCE_NOT_FOUND' | 'SOURCE_INVALID' | 'FIELD_OWNERSHIP' | 'SEMANTIC_INVARIANT';
 export interface AuthorDraftView {
   id: string; namespace: string; storeId: string; collectionId: string; stateVersion: number; contentRevision: number; contentHash: string;
   status: string; goal: string; choices: AuthorChoices; questions: Array<{ id: string; question: string; options: unknown[]; recommended: string; customAllowed?: boolean }>;
@@ -79,6 +81,9 @@ export interface AuthorDraftView {
     planHash?: string; candidateHash?: string; retryRef?: string };
   approvalReceipt?: { approvalRef: string; [key: string]: unknown } | null;
   diagnostics?: Array<{ code?: string; message?: string; size?: ModelSizeDiagnostic;
+    /** Bounded, redacted Intent output violations when code is MODEL_OUTPUT_INVALID. */
+    intentViolations?: Array<{ rule?: AuthorIntentViolationRule; code?: AuthorIntentViolationRule | 'MODEL_OUTPUT_INVALID';
+      path?: string; field?: string; validator?: string }>;
     /** The measured value or the first measured prefix that exceeded a limit. */
     dtoLimit?: { object: 'input' | 'validated-stage' | 'core-result' | 'settlement-proof' | 'task' | 'prepared-task';
       stage: string; unit: 'members' | 'depth' | 'bytes'; actual: number; limit: number };

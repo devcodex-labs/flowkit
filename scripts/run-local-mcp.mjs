@@ -17,7 +17,7 @@ import { validateSkillName } from '../src/author/skill-document.mjs';
 import { authorIdentity, isNewerWorkflowVersion, sameSignedWorkflowOrigin } from '../src/author/host-target.mjs';
 import { checkCandidate, rebindImportedCandidate } from '../src/author/standard-artifact.mjs';
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
-import { authorDiagnostic } from '../src/shared/contracts.mjs';
+import { authorDiagnostic } from '../src/author/diagnostics.mjs';
 import { canExportPortable, commitDelivery, deliveryMatches, deliveryNames, escapeHtml, exportTrust, newExportKey, publicDelivery,
   readPortableExport } from './local-mcp-artifacts.mjs';
 import { localModel, localModelResponseBytes } from './local-mcp-model.mjs';

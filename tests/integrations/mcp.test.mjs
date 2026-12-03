@@ -12,7 +12,7 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { createFlowkitHttpHandler, createFlowkitMcpServer } from '../../src/mcp.mjs';
 import { fixtureOptions } from './mcp-fixture.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
-import { authorDiagnostic } from '../../src/shared/contracts.mjs';
+import { authorDiagnostic } from '../../src/author/diagnostics.mjs';
 import { authorIdentity } from '../../src/author/host-target.mjs';
 import { planCollectionRename } from '../../src/author/collections.mjs';
 import { materializePlan } from '../../src/author/workflow-plan.mjs';

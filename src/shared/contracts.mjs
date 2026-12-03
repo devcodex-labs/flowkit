@@ -21,22 +21,6 @@ export function authorDtoLimit(detail) {
   return { object, stage, unit, actual, limit };
 }
 
-/** Project compiler diagnostics for Author and authorized MCP clients without local source locations. */
-export function authorDiagnostic({ code, message, nodeId, repair, size, dtoLimit }) {
-  const measured = modelSizeDiagnostic(size);
-  const boundary = authorDtoLimit(dtoLimit);
-  const view = { code, message, ...(typeof nodeId === 'string' ? { nodeId } : {}), ...(measured ? { size: measured } : {}),
-    ...(boundary ? { dtoLimit: boundary } : {}) };
-  if (!repair || (code !== 'FK_C060' && code !== 'FK_C061')) return view;
-  const { edge, witness, ...detail } = repair;
-  const last = Array.isArray(witness) ? witness.at(-1) : undefined;
-  // The offending edge already carries the final step of this witness.
-  if (edge && last && edge.from === last.from && edge.to === last.to &&
-    edge.role === last.role && edge.optionPath === last.optionPath) {
-    return { ...view, repair: { ...detail, edge, witnessPrefix: witness.slice(0, -1) } };
-  }
-  return { ...view, repair };
-}
 export const DSL_FIELDS = Object.freeze(Object.fromEntries(Object.entries({
   defineWorkflow: ['id', 'version', 'name', 'nodes', 'contract'],
   node: ['name', 'agent', 'skill', 'description', 'descriptionRefs', 'requiredSkills', 'output', 'inputs', 'retries', 'verify', 'overview', 'integrity', 'next'],

@@ -16,6 +16,8 @@ test('formal Intent invalid persisted baseline and interrupted reconfirmation pr
   const initial = 'Inspect inventory in preview mode. Do not write inventory.';
   const followup = 'Keep the original restriction and reconcile missing rows.';
   const failedAnswer = 'Use the existing confirmed restrictions.';
+  const rejectedKey = 'fixture-private-intent-key';
+  const violation = [{ rule: 'REFERENCE_NOT_FOUND', path: '/relatedKeys/0' }];
   const observed = [];
   let fail = false, service, client;
   const source = { root: 'input', pointer: '' };
@@ -34,7 +36,7 @@ test('formal Intent invalid persisted baseline and interrupted reconfirmation pr
   const intent = localModel({ provider: 'openai', model: 'controlled', apiKey: 'fixture',
     async fetcher(_url, { body }) {
       observed.push(JSON.parse(JSON.parse(body).input[1].content));
-      const wire = fail ? { ...base, nodes: [] } : base;
+      const wire = fail ? { ...base, relatedKeys: [rejectedKey], nodes: [] } : base;
       return Response.json({ status: 'completed', output: [{ type: 'message',
         content: [{ type: 'output_text', text: JSON.stringify(wire) }] }] });
     } });
@@ -104,12 +106,25 @@ test('formal Intent invalid persisted baseline and interrupted reconfirmation pr
     fail = true;
     const failed = await prepare(pending, 'failed-review', failedAnswer, { reconfirmIntentBaseline: true });
     assert.equal(failed.diagnostics[0].code, 'MODEL_OUTPUT_INVALID');
-    assert.ok(row(draft.id, value => value.intentBaselineReview));
+    row(draft.id, (value, db) => {
+      const { payload } = db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(draft.id, 'failed-review');
+      const turn = JSON.parse(payload);
+      assert.ok(value.intentBaselineReview);
+      assert.deepEqual(value.diagnostics[0].intentViolations, violation);
+      assert.deepEqual(turn.failure.intentViolations, violation);
+      assert.equal(turn.failure.sideEffectStatus, 'none');
+      assert.equal(JSON.stringify(value).includes(rejectedKey) || payload.includes(rejectedKey), false);
+    });
+    assert.deepEqual(failed.diagnostics[0].intentViolations, violation);
+    const latest = await tool('flowkit_get_workflow_draft', { draftId: draft.id });
+    assert.deepEqual(latest.diagnostics, failed.diagnostics);
+    assert.equal(JSON.stringify({ failed, latest }).includes(rejectedKey), false);
     await close();
     fail = false;
     await connect();
     const reopened = await tool('flowkit_get_workflow_draft', { draftId: draft.id });
     assert.equal(reopened.stateVersion, failed.stateVersion);
+    assert.deepEqual(reopened.diagnostics, failed.diagnostics);
     const recovered = await prepare(reopened, 'resume-review', 'Continue on the saved request.', { reconfirmIntentBaseline: true });
     assert.equal(recovered.status, 'candidate-ready', JSON.stringify(recovered));
     assert.equal(row(draft.id, value => value.intentBaselineReview), undefined);

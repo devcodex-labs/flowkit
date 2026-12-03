@@ -10,7 +10,7 @@ import { runArtifact, isControlSignal } from '../../src/index.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { compileArtifactDraft } from '../../src/compiler/api.mjs';
 import { createWorkflowAuthorHost } from '../../dist/host.mjs';
-import { sanitizeIntentViolations } from '../../src/author/author-host.mjs';
+import { sanitizeIntentViolations } from '../../src/author/diagnostics.mjs';
 
 async function setup(t, overrides) {
   const dir = await mkdtemp(path.join(tmpdir(), 'flowkit-author-turns-'));
@@ -922,6 +922,44 @@ test('A clarification with invalid Intent output resumes after restart using bot
     assert(observed.input.includes(goal) && observed.input.includes(answer));
     assert(!ready.approvalReceipt);
   } finally { await reopened.close({ mode: 'cancel' }); }
+});
+
+test('Intent failure that exceeds draft capacity commits the first safe compact violation', async t => {
+  const maxDraftBytes = 4600;
+  const f = await setup(t, { capacity: { maxDraftBytes } });
+  const reference = { rule: 'REFERENCE_NOT_FOUND', path: '/relatedKeys/8' };
+  const secret = 'fixture-private-diagnostic';
+  const long = { rule: 'STRUCTURE', path: '/nodes/0' + '/children/0'.repeat(16) };
+  const error = Object.assign(new Error('Model output is invalid.'), { code: 'MODEL_OUTPUT_INVALID',
+    details: { violations: [{ rule: secret, rawOutput: secret }, reference, ...Array(18).fill(long)] } });
+  f.options.execution.request = async input => {
+    assert.equal(input.stage, 'intent');
+    f.calls.push(input);
+    throw error;
+  };
+  const draft = await f.start();
+  const failed = await advance(f, draft, { turnId: 'over-capacity' });
+  const store = f.host.createMcpOptions().store;
+  const { saved, turn } = store.authorTransaction(state => ({ saved: state.readDraft(draft.id), turn: state.readTurn(draft.id, 'over-capacity') }));
+  const [diagnostic] = saved.diagnostics;
+  const fullDraft = { ...saved, diagnostics: [{ ...diagnostic, intentViolations: sanitizeIntentViolations(error) }] };
+  assert.ok(Buffer.byteLength(JSON.stringify(fullDraft)) > maxDraftBytes, 'Ordinary failure must exceed the real draft byte capacity');
+  assert.ok(Buffer.byteLength(JSON.stringify(saved)) <= maxDraftBytes);
+  assert.equal(turn.status, 'needs-revision');
+  assert.equal(saved.stateVersion, failed.stateVersion);
+  assert.equal(saved.contentHash, draft.contentHash);
+  assert.equal(saved.activeExecution, null);
+  assert.equal(turn.executionToken, null);
+  assert.equal(turn.physicalOutstanding, false);
+  assert.equal(turn.reconciliationRequired, false);
+  assert.equal(turn.settlementReserveBytes, 0);
+  assert.ok(Object.values(turn.budget.reservations).every(item => item.sideEffectStatus === 'none'));
+  assert.equal(turn.result, undefined);
+  assert.equal(turn.preparedResult, undefined);
+  assert.equal(JSON.stringify({ saved, turn }).includes(secret), false);
+  assert.deepEqual(diagnostic.intentViolations, [reference]);
+  assert.deepEqual(turn.failure, { ...diagnostic, sideEffectStatus: 'none' });
+  assert.deepEqual((await current(f, draft)).diagnostics, failed.diagnostics);
 });
 
 test('Malformed Plan output can exhaust repair and accept the exact same answer in a later turn', async t => {
