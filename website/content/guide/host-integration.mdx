@@ -132,8 +132,6 @@ Host 可用 `limits.maxResponseBytes` 为 MCP 工具结果的 UTF-8 文本设置
 
 草稿 Human 修订诊断含 `repair.witnessPrefix` 时，将 `repair.edge` 追加到该前缀即可还原完整的有界见证。编译器和历史草稿的 `repair.witness` 已含末边。已有的 `witnessTruncated` 仍表示更早的边已省略。
 
-Intent 输出校验失败时，`AuthorDraftView.diagnostics` 与授权本机 MCP 的 `flowkit_prepare_workflow`、`flowkit_get_workflow_draft` 返回可包含 `MODEL_OUTPUT_INVALID` 的 `intentViolations`。例如 `{ rule: "REFERENCE_NOT_FOUND", path: "/relatedKeys/8" }`。投影仅包含通过白名单的 `rule`、`code`、`path`、`field` 和 `validator`，未知路径片段显示为 `*`。常规检查前 20 项，容量回退只保留其中第一项可安全保留的诊断。原始输入、输出和字段值不属于该诊断。
-
 `flowkit_review_candidate` 返回的 `rejection.actions` 使用相同的两种动作。Host 将动作的 `kind`、`candidateHash` 及当轮材料绑定到新的 `inputRef`，再调用 `flowkit_prepare_workflow`。客户端继续使用现有工具参数，候选变化后需要按当前草稿重新生成引用。
 
 工具覆盖起草、编译候选、查看差异、批准发布、丢弃候选、集合操作和运行。Resources 的集合主入口 URI 使用 namespace、集合 ID、根正文 SHA-256、名称；业务 Skill URI 使用 namespace、集合 ID、Skill ID、候选 SHA-256、名称。列表只展示当前批准的根正文。内置 Store 保留被替换的已批准根正文，原 URI 仍按当前读取权限返回原字节。自定义 Store 可以实现 `readCollectionRootVersion(collectionId, rootHash, name)` 提供这项历史读取能力。业务历史版本也按精确身份和当前权限读取，正文受单次字节预算限制。

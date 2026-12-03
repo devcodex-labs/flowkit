@@ -46,6 +46,10 @@ Host 接入的 `ApiHostOptions`、`IndependentAgentOptions` 和 `CompilationCach
 
 大小拒绝可在 `AgentExecutionResult.failure.size` 提供结构化证据。参考本机 Author 的 TaskV2 按实际 HTTP 请求体或 Codex stdin 计量，并沿用已准入 turn 的资源策略。流式读取在超限时停止，记录当时已读取的字节数。Provider 未报告字节数时，相应字段为 `null`。
 
+## Author 错误诊断
+
+Intent 输出校验失败时，`AuthorDraftView.diagnostics` 与授权本机 MCP 的 `flowkit_prepare_workflow`、`flowkit_get_workflow_draft` 返回可包含 `MODEL_OUTPUT_INVALID` 的 `intentViolations`。例如 `{ rule: "REFERENCE_NOT_FOUND", path: "/relatedKeys/8" }`。投影仅包含通过白名单的 `rule`、`code`、`path`、`field` 和 `validator`，未知路径片段显示为 `*`。常规检查前 20 项，容量回退只保留其中第一项可安全保留的诊断。原始输入、输出和字段值不属于该诊断。
+
 ## DSL 数据类型
 
 | 导出类型 | 含义 |
