@@ -128,6 +128,11 @@ test('formal Intent invalid persisted baseline and interrupted reconfirmation pr
     const recovered = await prepare(reopened, 'resume-review', 'Continue on the saved request.', { reconfirmIntentBaseline: true });
     assert.equal(recovered.status, 'candidate-ready', JSON.stringify(recovered));
     assert.equal(row(draft.id, value => value.intentBaselineReview), undefined);
+    const reconfirmed = observed.at(-1).request;
+    assert.equal(reconfirmed.baseline, undefined);
+    assert.ok(reconfirmed.context.currentDraft);
+    assert.deepEqual(reconfirmed.context.suppliedContext.priorIntentInterpretation, { intents: [], coverage: 'complete' });
+    assert.equal(reconfirmed.context.suppliedContext.suppliedContext, null);
     const prompt = JSON.stringify(observed.at(-1));
     for (const text of [initial, followup, failedAnswer]) assert.ok(prompt.includes(text));
   } finally {

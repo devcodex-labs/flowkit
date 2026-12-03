@@ -14,7 +14,8 @@ import { isControlSignal } from '../../src/index.mjs';
 
 export async function fixtureOptions(file, collectionId = 'test-collection', namespace = 'test-project', additionalCollections = []) {
   let authorized = true;
-  const approved = new Map(), calls = [], controls = { barrier: null, intentGap: null, reviewFindings: [], recordWrite: null, authorize: null };
+  const approved = new Map(), calls = [], controls = { barrier: null, intentGap: null, intentIssue: null,
+    reviewFindings: [], recordWrite: null, authorize: null };
   const collections = [{ id: collectionId, name: 'fixture-flows' }, ...additionalCollections];
   const collectionIds = collections.map(item => item.id);
   const requestContext = { namespace, principalId: 'fixture-user', sessionId: 'fixture-session', workspaceId: path.dirname(file), authorizedCollections: collectionIds, authorizationSnapshotRef: 'fixture-permissions-v1' };
@@ -26,9 +27,12 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[acti
     execution: { tool: () => controls.recordWrite(), async request(input) {
       calls.push(input);
       if (input.prepared && controls.barrier) await controls.barrier;
-      if (input.intent) return { effective: { intents: [{ id: 'inspect', goal: 'Inspect', children: [], constraints: [] }], constraints: [], relations: [],
-        coverage: controls.intentGap ? 'partial' : 'complete', unresolved: controls.intentGap ? [controls.intentGap] : [] },
-      turn: { changes: [], facts: {} }, issues: [], inferences: [] };
+      if (input.intent) {
+        const unresolved = controls.intentIssue?.message ?? controls.intentGap;
+        return { effective: { intents: [{ id: 'inspect', goal: 'Inspect', children: [], constraints: [] }],
+          constraints: [], relations: [], coverage: unresolved ? 'partial' : 'complete', unresolved: unresolved ? [unresolved] : [] },
+        turn: { changes: [], facts: {} }, issues: controls.intentIssue ? [controls.intentIssue] : [], inferences: [] };
+      }
       const id = input.prepared.task.node.id;
       const proposal = { entryNodeId:'work', nodes:[{id:'work',kind:'action'},{id:'done',kind:'terminal'}],
         edges:[{from:'work',to:'done',kind:'control'}], coverage:[{intentId:'inspect',status:'covered',coveredBy:['work']}] };
@@ -63,7 +67,8 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[acti
     async resolveAuthoringInput({ inputRef, requestContext: context }) {
       if(!inputRef.startsWith('fixture-input-')) throw new Error('Unknown input reference');
       const draftId = inputRef.slice('fixture-input-'.length), draft = await authorHost.readDraft({ draftId }, context);
-      return { draftId, expectedStateVersion: draft.stateVersion, turnId: 'fixture-turn', input: 'Inspect the synthetic result',
+      return { draftId, expectedStateVersion: draft.stateVersion, turnId: 'fixture-turn',
+        input: controls.intentIssue ? draft.goal : 'Inspect the synthetic result',
         choices: { executionMode: 'standard' }, target: { name: 'test-workflow' } };
     },
     async runWorkflow({ collectionId, skillId, candidateHash, executionRef }) {

@@ -20,10 +20,11 @@ import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, 
 import { authorDocumentWork } from './document-work.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
-function userIntentSource({ root, pointer }, context, suppliedPath) {
+function userIntentSource({ root, pointer }, context, suppliedPath, pureUserContext) {
   if (root === 'input') return pointer === '';
-  if (root !== 'context' || typeof pointer !== 'string' ||
-    pointer !== suppliedPath && !pointer.startsWith(suppliedPath + '/')) return false;
+  if (root !== 'context' || typeof pointer !== 'string') return false;
+  if (pointer === '' && pureUserContext) return true;
+  if (pointer !== suppliedPath && !pointer.startsWith(suppliedPath + '/')) return false;
   let value = context;
   if (pointer !== suppliedPath) for (const part of pointer.slice(suppliedPath.length + 1).split('/')) {
     if (/~(?![01])/u.test(part)) return false;
@@ -43,17 +44,22 @@ function clarificationQuestions(draft, issues, answered) {
     const questionId = `intent:${issue.id}`;
     if (answered.has(questionId)) continue;
     for (const { question, optionIds } of issue.questions ?? []) {
-      if (typeof question !== 'string' || !question.trim() || shown.has(question.trim()) || !Array.isArray(optionIds)) continue;
-      const options = optionIds.map(value => {
+      if (typeof question !== 'string' || !question.trim() || shown.has(question.trim())) continue;
+      // The official SDK omits optionIds for an open question.
+      const open = issue.category === 'missing' &&
+        (optionIds === undefined || Array.isArray(optionIds) && optionIds.length === 0) &&
+        (issue.candidates === undefined || Array.isArray(issue.candidates) && issue.candidates.length === 0);
+      if (!open && !Array.isArray(optionIds)) continue;
+      const options = (optionIds ?? []).map(value => {
         const candidate = issue.candidates?.find(item => item.id === value);
         return candidate && typeof value === 'string' && value.trim() &&
           !['keep-draft', 'provide-details', 'clarify', 'revise'].includes(value) &&
           typeof candidate.description === 'string' && candidate.description.trim() &&
           { value, label: candidate.description, reason: 'Use this option for the current decision.' };
       });
-      if (options.length < 2 || options.some(option => !option) ||
+      if (!open && (options.length < 2 || options.some(option => !option) ||
         new Set(options.map(option => option.value)).size !== options.length ||
-        new Set(options.map(option => option.label.trim())).size !== options.length) continue;
+        new Set(options.map(option => option.label.trim())).size !== options.length)) continue;
       shown.add(question.trim());
       questions.push({ id: questionId, question, options: [
         { value: 'keep-draft', label: 'Keep this as a draft', reason: 'Wait for this decision before generating the workflow.' },
@@ -472,9 +478,12 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       for (let attempt = 0; attempt <= 1; attempt++) {
         try {
           const intent = JSON.parse(JSON.stringify(await observed(() => author.analyze(draft, request), 'intent')));
+          // A root reference is equivalent only when the Host envelope contains user material alone.
+          const pureUserContext = !documentWork && suppliedContext != null && suppliedPath === '/suppliedContext' &&
+            request.context.suppliedContext === suppliedContext && Object.keys(request.context).length === 1;
           const businessIssues = intent.issues.filter(issue => typeof issue.id === 'string' && issue.id.trim() &&
             ['ambiguity', 'missing', 'conflict'].includes(issue.category) &&
-            issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath)));
+            issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext)));
           const questions = clarificationQuestions(draft, businessIssues, answered);
           const complete = intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length;
           const contextIssue = intent.issues.some(issue => issue.category === 'context');

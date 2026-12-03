@@ -393,6 +393,216 @@ function inspectIntentCandidate() {
   };
 }
 
+async function clarificationFixture(t, intentFor, { rejectFirst = false, ...overrides } = {}) {
+  const seen = [];
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', async fetcher(_url, { body }) {
+    const text = JSON.parse(body).input.at(-1).content;
+    const parsed = JSON.parse(text.split('\n').at(-1));
+    const task = parsed.task;
+    const stage = task?.node.id ?? 'intent';
+    const input = task?.input ?? parsed.request;
+    seen.push({ stage, input });
+    let result;
+    if (stage === 'intent') {
+      result = inspectIntentCandidate();
+      if (input.baseline) {
+        result.kind = 'amendment';
+        result.usedHistory = true;
+        result.nodes[0].priorRef = { root: 'baseline', pointer: '/intents/0' };
+        result.changes[0].operation = 'modify';
+      }
+      intentFor(result, input);
+    } else if (stage === 'semantic-review') {
+      const rejected = rejectFirst && seen.filter(call => call.stage === stage).length === 1;
+      result = { passed: !rejected, findings: rejected ? ['Verify the retention period.'] : [] };
+    } else {
+      const plan = structuredClone(executableProposal);
+      plan.coverage[0].intentId = input.effectiveIntent.goals[0].id;
+      result = { rawText: JSON.stringify(plan) };
+    }
+    return Response.json({ id: 'clarification-' + seen.length, status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] });
+  } });
+  const f = await setup(t, { ...overrides, useNodeOptionsForNewDrafts: true, execution: model.execution });
+  f.options.authorization.observeReview = model.observeReview;
+  const advance = (draft, turnId, input, fields = {}) => f.host.advanceTurn({
+    draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId, input, ...fields
+  }, context);
+  return { ...f, seen, advance };
+}
+
+function retentionQuestion(category, sources, options = []) {
+  return { key: 'retention', ownerKey: null, fieldTarget: null, code: 'RETENTION_POLICY', category,
+    message: 'A retention period has yet to be established.', sources,
+    candidates: options.map(key => ({ key, description: key, intentKey: null, sources })),
+    questions: [{ question: 'How long should the workflow retain the records?', optionKeys: options }] };
+}
+
+test('IR-04-R1: the formal SDK can ground a finite conflict in the pure user context root', async t => {
+  let pointer = '';
+  const f = await clarificationFixture(t, result => {
+    result.usedHistory = true;
+    result.issues = [retentionQuestion('conflict', [{ root: 'context', pointer }], ['6-months', '12-months'])];
+  });
+  const suppliedContext = { 'retention/~periods': ['6 months', '12 months'] };
+  for (const source of ['', '/suppliedContext/retention~1~0periods']) {
+    pointer = source;
+    const draft = await f.start({ requestId: 'context-' + pointer.length, goal: 'Archive records under one retention policy.' });
+    const pending = await f.advance(draft, 'context', draft.goal, { contextSnapshot: suppliedContext });
+    assert.equal(pending.status, 'needs-clarification', JSON.stringify(pending.diagnostics));
+    assert.deepEqual(pending.questions[0].options.map(option => option.value), ['keep-draft', '6-months', '12-months', 'provide-details']);
+    assert.equal(pending.candidate, null);
+    assert.deepEqual(f.seen.at(-1).input.context, { suppliedContext });
+  }
+  assert.deepEqual(f.seen.map(call => call.stage), ['intent', 'intent']);
+});
+
+test('IR-05-R1: the formal SDK can ask and resolve an open missing business answer', async t => {
+  const f = await clarificationFixture(t, (result, input) => {
+    if (!input.input.includes('13 months')) result.issues = [retentionQuestion('missing', [{ root: 'input', pointer: '' }])];
+  });
+  const draft = await f.start({ goal: 'Archive records for a retention period to be specified.' });
+  const pending = await f.advance(draft, 'ask', draft.goal);
+  assert.equal(pending.status, 'needs-clarification', JSON.stringify(pending.diagnostics));
+  assert.equal(pending.questions[0].question, 'How long should the workflow retain the records?');
+  assert.deepEqual(pending.questions[0].options.map(option => option.value), ['keep-draft', 'provide-details']);
+  assert.equal(pending.questions[0].customAllowed, true);
+  assert.deepEqual(f.seen.map(call => call.stage), ['intent']);
+  const ready = await f.advance(pending, 'answer', 'Retain the records for 13 months.');
+  assert.equal(ready.id, draft.id);
+  assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+  assert.deepEqual(ready.questions, []);
+  assert.deepEqual(f.seen.find(call => call.stage === 'proposal').input.authorizedRequest.draftInputs,
+    [draft.goal, 'Retain the records for 13 months.']);
+});
+
+test('IR-04-R1 / IR-05-R1: an open revision question preserves the candidate and a separate unresolved material gap', async t => {
+  const userRef = { root: 'context', pointer: '/suppliedContext/retention~1~0period' };
+  const historicalGap = { ...retentionQuestion('context', [{ root: 'input', pointer: '' }]),
+    key: 'history', message: 'This original synthetic issue detail must not be stored on revision failure.' };
+  let phase = 'reject';
+  const f = await clarificationFixture(t, (result, input) => {
+    if (phase === 'mixed-root') result.issues = [retentionQuestion('missing', [{ root: 'context', pointer: '' }])];
+    if (phase === 'open') result.issues = [retentionQuestion('missing', [userRef]), historicalGap];
+    if (phase === 'answered') {
+      assert.match(input.input, /Retain the records for 13 months\./);
+      result.issues = [historicalGap];
+    }
+    if (phase === 'material') {
+      assert.match(input.input, /Retain the records for 13 months\./);
+      assert.match(input.input, /Use the supplied archive policy/);
+    }
+  }, { rejectFirst: true });
+  const draft = await f.start();
+  const rejected = await f.advance(draft, 'rejected', draft.goal);
+  assert.equal(rejected.status, 'needs-revision');
+  const { candidate, plan, reviewRejection } = rejected;
+  const stored = () => f.host.createMcpOptions().store.authorTransaction(state => state.readDraft(draft.id));
+  const baseline = stored().intentBaseline;
+  const revision = { candidateHash: candidate.hash, contextSnapshot: { 'retention/~period': 'Ask the owner' } };
+  const firstRevision = f.seen.length;
+  phase = 'mixed-root';
+  const ungrounded = await f.advance(rejected, 'mixed-root', 'Set a retention policy.', revision);
+  assert.equal(ungrounded.status, 'needs-revision');
+  assert.equal(ungrounded.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+  assert.deepEqual(ungrounded.questions, []);
+  phase = 'open';
+  const waiting = await f.advance(ungrounded, 'open', 'Set a retention policy.', revision);
+  assert.equal(waiting.status, 'needs-clarification', JSON.stringify(waiting.diagnostics));
+  assert.equal(waiting.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+  assert.deepEqual(waiting.questions.map(question => question.question), ['How long should the workflow retain the records?']);
+  assert.deepEqual(waiting.questions[0].options.map(option => option.value), ['keep-draft', 'provide-details']);
+  assert.deepEqual(waiting.candidate, candidate);
+  assert.deepEqual(waiting.plan, plan);
+  assert.deepEqual(waiting.reviewRejection, reviewRejection);
+  assert.deepEqual(stored().intentBaseline, baseline);
+  assert(!JSON.stringify(stored()).includes(historicalGap.message));
+  phase = 'answered';
+  const blocked = await f.advance(waiting, 'answered', 'Retain the records for 13 months.', { candidateHash: candidate.hash });
+  assert.equal(blocked.status, 'needs-revision');
+  assert.equal(blocked.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+  assert.deepEqual(blocked.questions, []);
+  assert.deepEqual(stored().intentBaseline, baseline);
+  assert.deepEqual(blocked.candidate, candidate);
+  assert.deepEqual(f.seen.slice(firstRevision).map(call => call.stage), ['intent', 'intent', 'intent']);
+  phase = 'material';
+  const ready = await f.advance(blocked, 'material', 'Use the supplied archive policy as the historical reference.',
+    { candidateHash: candidate.hash, contextSnapshot: { archivePolicy: 'Archive policy with the required historical evidence.' } });
+  assert.equal(ready.id, draft.id);
+  assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+  assert.deepEqual(ready.questions, []);
+  const planned = f.seen.filter(call => call.stage === 'proposal').at(-1).input;
+  assert.deepEqual(planned.authorizedRequest.draftInputs, [
+    draft.goal, 'Set a retention policy.', 'Retain the records for 13 months.', 'Use the supplied archive policy as the historical reference.'
+  ]);
+  assert.equal(planned.baselineEvidence.candidateHash, candidate.hash);
+  assert.deepEqual(planned.baselineEvidence.plan, plan);
+});
+
+test('IR-05-R1: a missing issue with a bad finite choice or a vague prompt stays blocked', async t => {
+  let kind = 'single';
+  const f = await clarificationFixture(t, result => {
+    const issue = retentionQuestion(kind === 'conflict' ? 'conflict' : 'missing', [{ root: 'input', pointer: '' }],
+      kind === 'single' ? ['6-months'] : []);
+    if (kind === 'blank') issue.questions[0].question = ' ';
+    result.issues = [issue];
+  });
+  for (kind of ['single', 'blank', 'conflict']) {
+    const draft = await f.start({ requestId: kind });
+    const blocked = await f.advance(draft, kind, 'Choose a retention period.');
+    assert.equal(blocked.status, 'needs-revision');
+    assert.equal(blocked.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+    assert.deepEqual(blocked.questions, []);
+  }
+  assert.deepEqual(f.seen.map(call => call.stage), ['intent', 'intent', 'intent']);
+});
+
+test('IR-04-R1: mixed Host contracts and document summaries need a scoped context citation', async t => {
+  const hostExecutionContracts = [{ id: 'inspect', version: 'fixture-1', kind: 'action', effect: 'read-only',
+    reads: [], writes: ['report'], roles: ['operator'], implementationDigest: artifactDigest('fixture implementation'),
+    rules: ['Return the observed result.'] }];
+  let pointer = '';
+  const host = await clarificationFixture(t, result => {
+    result.usedHistory = true;
+    result.issues = [retentionQuestion('missing', [{ root: 'context', pointer }])];
+  }, { hostExecutionContracts });
+  const snapshot = { policy: 'Retention period requires input.' };
+  for (const [source, status] of [['', 'needs-revision'], ['/hostExecutionContracts/0', 'needs-revision'],
+    ['/suppliedContext/suppliedContext/policy', 'needs-clarification']]) {
+    pointer = source;
+    const draft = await host.start({ requestId: 'host-' + pointer.length });
+    const result = await host.advance(draft, 'check', draft.goal, { contextSnapshot: snapshot });
+    assert.equal(result.status, status, JSON.stringify(result.diagnostics));
+    if (status === 'needs-revision') assert.equal(result.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+  }
+  assert.deepEqual(host.seen.map(call => call.stage), ['intent', 'intent', 'intent']);
+
+  const document = await setup(t, { documentTask(kind, input) {
+    if (kind === 'document-extract') return { sectionId: input.id, classification: 'rules', rules: ['Set retention period.'], links: [] };
+    assert.equal(kind, 'document-merge');
+    return { rules: ['Set retention period.'], links: [] };
+  } });
+  const execute = document.options.execution.request;
+  document.options.execution.request = async input => {
+    const result = await execute(input);
+    if (input.stage !== 'intent') return result;
+    assert.equal(input.request.context.suppliedContext.evidence[0].rules[0], 'Set retention period.');
+    result.effective.coverage = 'partial';
+    result.effective.unresolved = ['Retention period is pending.'];
+    result.issues = [{ id: 'retention', category: 'missing', message: result.effective.unresolved[0],
+      sourceRefs: [{ root: 'context', pointer }], questions: [{ question: 'How long should records be retained?' }] }];
+    return result;
+  };
+  for (const [source, status] of [['', 'needs-revision'], ['/suppliedContext/evidence/0/rules/0', 'needs-clarification']]) {
+    pointer = source;
+    const draft = await document.start({ requestId: 'doc-' + pointer.length });
+    const result = await document.host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'check',
+      input: draft.goal, contextSnapshot: { materials: [{ id: 'archive', title: 'Archive',
+        content: '# Archive rules\n' + 'Consult this policy before retaining records.\n'.repeat(600) }] } }, context);
+    assert.equal(result.status, status, JSON.stringify(result.diagnostics));
+  }
+});
+
 test('IR-03 to IR-05: SDK receives bound revision evidence and only complete intent reaches planning', async t => {
   const seen = [];
   const findings = Array.from({ length: 14 }, (_, index) => ({

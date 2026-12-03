@@ -1021,7 +1021,8 @@ test('Clarification rechecks a grounded issue with missing options and asks for 
       result.effective.coverage = 'partial';
     } else if (pass === 2) {
       assert.deepEqual(input.request.context.recognitionFeedback, { businessQuestionUnverified: true });
-      const refs = [{ root: 'input', pointer: '' }];
+      assert.deepEqual(input.request.context.suppliedContext.suppliedContext, { 'unit/kind': 'items or boxes' });
+      const refs = [{ root: 'context', pointer: '/suppliedContext/suppliedContext/unit~1kind' }];
       result.issues = [{ id: 'missing-units', category: 'missing', message: 'Units are unresolved.', sourceRefs: refs,
         candidates: [{ id: 'items', description: 'Count individual items', sourceRefs: refs },
           { id: 'boxes', description: 'Count sealed boxes', sourceRefs: refs }],
@@ -1033,7 +1034,7 @@ test('Clarification rechecks a grounded issue with missing options and asks for 
   };
   const draft = await f.start({ goal });
   const waiting = await advance(f, draft, { input: goal });
-  const missing = await advance(f, waiting, { input: answer });
+  const missing = await advance(f, waiting, { input: answer, contextSnapshot: { 'unit/kind': 'items or boxes' } });
   assert.equal(pass, 2);
   assert.equal(missing.status, 'needs-clarification');
   assert.deepEqual(missing.questions.map(question => [question.id, question.question]),

@@ -486,11 +486,13 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   const unclear = JSON.parse((await client.callTool({ name: 'flowkit_start_workflow', arguments: {
     collectionId: 'test-collection', requestId: 'unclear-delivery', operation: 'create', goal: 'Create a delivery workflow', executionMode: 'standard'
   } })).content[0].text);
-  fixture.controls.intentGap = 'publication-destination';
+  fixture.controls.intentIssue = { id: 'publication-destination', code: 'DESTINATION_UNSPECIFIED', category: 'missing',
+    message: 'A destination has not been specified.', sourceRefs: [{ root: 'input', pointer: '' }],
+    questions: [{ question: 'Where should the workflow deliver its result?' }] };
   const response = await client.callTool({ name: 'flowkit_prepare_workflow', arguments: {
     collectionId: 'test-collection', inputRef: 'fixture-input-' + unclear.id
   } });
-  fixture.controls.intentGap = null;
+  fixture.controls.intentIssue = null;
   assert.equal(response.isError, undefined);
   const pending = JSON.parse(response.content[0].text);
   assert.equal(pending.status, 'needs-clarification');
@@ -499,7 +501,26 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.deepEqual(pending.questions.map(({ id }) => id), ['intent:publication-destination']);
   assert.equal(pending.questions[0].recommended, 'keep-draft');
   assert.equal(pending.questions[0].customAllowed, true);
+  assert.equal(pending.questions[0].question, 'Where should the workflow deliver its result?');
+  assert.deepEqual(pending.questions[0].options.map(({ value }) => value), ['keep-draft', 'provide-details']);
   assert.deepEqual(fixture.calls.map(call => Boolean(call.intent)), [true]);
+  assert.equal(fixture.calls[0].intent.input, unclear.goal);
+  const ungroundedStart = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
+    collectionId: 'test-collection', requestId: 'ungrounded-delivery', operation: 'create', goal: 'Create a delivery workflow', executionMode: 'standard'
+  } });
+  const ungroundedDraft = JSON.parse(ungroundedStart.content[0].text);
+  fixture.controls.intentGap = 'publication-destination';
+  const ungrounded = await client.callTool({ name: 'flowkit_prepare_workflow', arguments: {
+    collectionId: 'test-collection', inputRef: 'fixture-input-' + ungroundedDraft.id
+  } });
+  fixture.controls.intentGap = null;
+  assert.equal(ungrounded.isError, undefined);
+  const blocked = JSON.parse(ungrounded.content[0].text);
+  assert.equal(blocked.status, 'needs-revision');
+  assert.equal(blocked.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+  assert.deepEqual(blocked.questions, []);
+  assert.equal(blocked.candidate, undefined);
+  assert.deepEqual(fixture.calls.map(call => Boolean(call.intent)), [true, true]);
   const rejectedStart = await client.callTool({ name: 'flowkit_start_workflow', arguments: {
     collectionId: 'test-collection', requestId: 'rejected-review', operation: 'create', goal: 'Inspect the rejected review'
   } });
