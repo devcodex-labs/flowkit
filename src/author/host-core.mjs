@@ -19,44 +19,70 @@ import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
 
-function clarificationQuestions(draft, intent, continuation, answered) {
+// Resolve only references into the authorized dialogue or the actual supplied material.
+function userIntentSource({ root, pointer }, context, suppliedPath) {
+  if (root === 'input') return pointer === '';
+  if (root !== 'context' || typeof pointer !== 'string' ||
+    pointer !== suppliedPath && !pointer.startsWith(suppliedPath + '/')) return false;
+  let value = context;
+  if (pointer !== suppliedPath) for (const part of pointer.slice(suppliedPath.length + 1).split('/')) {
+    if (/~(?![01])/u.test(part)) return false;
+    const key = part.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key)) return false;
+    value = value[key];
+  }
+  return value != null;
+}
+
+function clarificationQuestions(draft, issues, answered) {
   const questions = draft.questions.filter(({ id }) =>
     id === 'execution-mode' && !draft.choices.executionMode ||
     id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
-  const byId = new Map(intent.issues.map(issue => [issue.id, issue]));
-  const messages = new Set(intent.issues.map(issue => issue.message).filter(Boolean));
-  const unresolved = new Set([...intent.unresolved.filter(value => !messages.has(value)), ...byId.keys()]
-    .filter(id => typeof id === 'string' && id.trim()));
-  if (!unresolved.size && intent.coverage !== 'complete') unresolved.add('workflow-goal');
   const shown = new Set();
-  for (const id of unresolved) {
-    const questionId = `intent:${id}`;
+  for (const issue of issues) {
+    const questionId = `intent:${issue.id}`;
     if (answered.has(questionId)) continue;
-    const isDestination = ['publication-destination', 'publication-target', 'delivery-target'].includes(id);
-    const issue = byId.get(id);
-    const proposed = issue?.questions?.find(item => typeof item.question === 'string' && item.question.trim());
-    const text = isDestination ? 'Where should the workflow deliver or publish its result?' :
-      proposed?.question ?? issue?.message ?? 'Which inputs or rules should the workflow use where the behavior is still undecided?';
-    const options = proposed?.optionIds?.map(value => {
-      const candidate = issue.candidates?.find(item => item.id === value);
-      return candidate && { value, label: candidate.description, reason: 'Use this option for the current decision.' };
-    }).filter(Boolean) ?? [];
-    if (continuation && (!['ambiguity', 'missing', 'conflict'].includes(issue?.category) ||
-      !issue.sourceRefs?.some(ref => ref.root === 'input' || ref.root === 'context') ||
-      !proposed || new Set(options.map(option => option.value)).size < 2 ||
-      new Set(options.map(option => option.label)).size < 2)) continue;
-    if (shown.has(text)) continue;
-    shown.add(text);
-    questions.push({ id: questionId,
-      question: text,
-      options: [
+    for (const { question, optionIds } of issue.questions ?? []) {
+      if (typeof question !== 'string' || !question.trim() || shown.has(question.trim()) || !Array.isArray(optionIds)) continue;
+      const options = optionIds.map(value => {
+        const candidate = issue.candidates?.find(item => item.id === value);
+        return candidate && typeof value === 'string' && value.trim() &&
+          !['keep-draft', 'provide-details', 'clarify', 'revise'].includes(value) &&
+          typeof candidate.description === 'string' && candidate.description.trim() &&
+          { value, label: candidate.description, reason: 'Use this option for the current decision.' };
+      });
+      if (options.length < 2 || options.some(option => !option) ||
+        new Set(options.map(option => option.value)).size !== options.length ||
+        new Set(options.map(option => option.label.trim())).size !== options.length) continue;
+      shown.add(question.trim());
+      questions.push({ id: questionId, question, options: [
         { value: 'keep-draft', label: 'Keep this as a draft', reason: 'Wait for this decision before generating the workflow.' },
         ...options,
-        { value: 'provide-details', label: isDestination ? 'Specify the destination' : 'Specify the expected behavior',
-          reason: 'Use the details you provide in the next turn.' }
+        { value: 'provide-details', label: 'Specify the expected behavior', reason: 'Use the details you provide in the next turn.' }
       ], recommended: 'keep-draft', customAllowed: true });
+      break;
+    }
   }
   return questions;
+}
+
+function revisionIntentEvidence(draft, turn) {
+  const candidate = draft.candidate;
+  if (!candidate || turn.reviewRevision?.candidateHash !== candidate.hash) return;
+  // advanceTurn binds the rejected review to this candidate after authorization and CAS.
+  const { name, version, skillId, artifactHash, graphSnapshotJson, planRef } = candidate.manifest;
+  if ((planRef && planRef.planHash !== draft.plan?.planHash) || typeof graphSnapshotJson !== 'string' || !graphSnapshotJson) {
+    throw Object.assign(authorError('FKA_INTENT_REVISION_MATERIAL_UNAVAILABLE',
+      'The Host cannot identify the retained Plan or graph for the rejected candidate.'), { outcome: 'needs-revision' });
+  }
+  const { findings } = turn.reviewRevision;
+  const excerpt = (value, limit) => value.slice(0, limit).toWellFormed().replace(/[\u0000-\u001f]/gu, ' ');
+  return { candidateHash: candidate.hash, target: { name, version, skillId }, previousHash: draft.previousHash,
+    originalGoalHash: artifactDigest(draft.goal), planHash: planRef?.planHash ?? null, programHash: artifactHash,
+    graphSnapshotHash: artifactDigest(graphSnapshotJson), reviewRejection: {
+      findingCount: findings.length, findings: findings.slice(0, 12).map(({ message, nodeIds }) =>
+        ({ message: excerpt(message, 240), nodeIds: nodeIds.slice(0, 4).map(id => excerpt(id, 64)) }))
+    } };
 }
 
 function concretePlanDecision(issue) {
@@ -424,12 +450,21 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       if (reconfirmBaseline || (continuation && !session.intentRuntime.usesOfficialIntent && !Object.hasOwn(authorization, 'baseline'))) {
         baseline = undefined;
       }
+      const suppliedContext = context;
+      let suppliedPath = '';
       if (reconfirmBaseline) {
         context = { suppliedContext: context, priorIntentInterpretation: draft.intentBaselineReview?.baseline ?? draft.intentBaseline,
           initialRequest: draft.goal };
+        suppliedPath += '/suppliedContext';
       }
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
-      const intentContext = draftContext ? { currentDraft: draftContext, suppliedContext: context ?? null } : context;
+      const revisionEvidence = revisionIntentEvidence(draft, turn);
+      const intentContext = draftContext || context != null ? {
+        ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
+        suppliedContext: context ?? null
+      } : context;
+      if (intentContext != null) suppliedPath = '/suppliedContext' + suppliedPath;
+      if (trustedContracts.length) suppliedPath = '/suppliedContext' + suppliedPath;
       const request = { input,
         context: trustedContracts.length ? { suppliedContext: intentContext ?? null, hostExecutionContracts: trustedContracts } : intentContext,
         baseline, baselineId: baseline === undefined ? undefined : authorization.baselineId ?? authorIdentity(baseline),
@@ -437,16 +472,34 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       for (let attempt = 0; attempt <= 1; attempt++) {
         try {
           const intent = JSON.parse(JSON.stringify(await observed(() => author.analyze(draft, request), 'intent')));
-          const questions = clarificationQuestions(draft, intent, continuation, answered);
-          if (!continuation || questions.length ||
-            (intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length)) {
+          const businessIssues = intent.issues.filter(issue => typeof issue.id === 'string' && issue.id.trim() &&
+            ['ambiguity', 'missing', 'conflict'].includes(issue.category) &&
+            issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath)));
+          const questions = clarificationQuestions(draft, businessIssues, answered);
+          const complete = intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length;
+          const contextIssue = intent.issues.some(issue => issue.category === 'context');
+          if (questions.length && revisionEvidence) {
+            // A question during revision must retain the rejected candidate and its original Plan.
+            throw clarify(contextIssue ? 'A business decision and an unverified Intent context issue remain.' :
+              'A decision is required before revising the candidate.', questions,
+            contextIssue ? 'FKA_INTENT_CONTEXT_UNVERIFIED' : 'FKA_INTENT_DECISION_REQUIRED');
+          }
+          if (questions.length || complete) {
             ctx.state.effectiveIntent = intent;
             ctx.state.questions = questions;
             break;
           }
-          if (!attempt) { ports.retryIntentOutput(); continue; }
+          if (contextIssue) throw Object.assign(authorError('FKA_INTENT_CONTEXT_UNVERIFIED',
+            'Intent reported a context gap without a verified business question. The available materials did not establish complete intent.'),
+          { outcome: 'needs-revision' });
+          if (continuation && !attempt && businessIssues.some(issue => !answered.has(`intent:${issue.id}`))) {
+            ports.retryIntentOutput();
+            request.context = { suppliedContext: request.context ?? null, recognitionFeedback: { businessQuestionUnverified: true } };
+            suppliedPath = '/suppliedContext' + suppliedPath;
+            continue;
+          }
           throw Object.assign(authorError('FKA_INTENT_CLARIFICATION_UNVERIFIED',
-            'The model did not identify a concrete business decision. Continue on this draft with the answers already saved.'),
+            'Intent is incomplete and no unanswered business decision could be verified from the supplied evidence.'),
           { outcome: 'needs-revision' });
         } catch (error) {
           if (baseline !== undefined && session.intentRuntime.usesOfficialIntent &&
@@ -467,6 +520,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           if (!attempt) {
             if (session.intentRuntime.usesOfficialIntent && Array.isArray(error.details?.violations)) {
               request.context = { suppliedContext: request.context ?? null, recognitionFeedback: error.details.violations };
+              suppliedPath = '/suppliedContext' + suppliedPath;
             }
             continue;
           }

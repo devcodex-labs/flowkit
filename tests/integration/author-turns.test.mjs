@@ -36,6 +36,18 @@ async function save(f, approved, id = 'save') {
 }
 function agentResult(result) { return { status: 'succeeded', events: [], result }; }
 
+const intentInput = [{ root: 'input', pointer: '' }];
+function deliveryDecision(result) {
+  result.effective.coverage = 'partial';
+  result.effective.unresolved = ['Choose a publication destination.'];
+  result.issues = [{ id: 'publication-destination', category: 'missing', message: result.effective.unresolved[0],
+    sourceRefs: intentInput, candidates: [
+      { id: 'review', description: 'Internal review queue', sourceRefs: intentInput },
+      { id: 'preview', description: 'Local preview', sourceRefs: intentInput }
+    ], questions: [{ question: 'Where should the workflow deliver or publish its result?', optionIds: ['review', 'preview'] }] }];
+  return result;
+}
+
 test('SD defaults preserve the goal and explicit descriptions at the Unicode boundary', async t => {
   const f = await setup(t, { useNodeOptionsForNewDrafts: true });
   const short = '核对工时 🌱';
@@ -91,9 +103,7 @@ test('R-03 S03: unresolved publication offers a draft recommendation and custom 
   f.options.execution.request = async input => {
     const result = await raw(input);
     if (input.stage === 'intent' && input.request.input.startsWith('Prepare')) {
-      result.effective.coverage = 'partial';
-      result.effective.unresolved = ['publication-destination'];
-      result.issues = [{ id: 'publication-destination' }];
+      deliveryDecision(result);
     }
     return result;
   };
@@ -106,7 +116,7 @@ test('R-03 S03: unresolved publication offers a draft recommendation and custom 
   assert.deepEqual(f.calls.map(call => call.stage), ['intent']);
   assert.deepEqual(pending.questions.map(question => question.id), ['intent:publication-destination']);
   const [question] = pending.questions;
-  assert.deepEqual(question.options.map(({ value }) => value), ['keep-draft', 'provide-details']);
+  assert.deepEqual(question.options.map(({ value }) => value), ['keep-draft', 'review', 'preview', 'provide-details']);
   assert.equal(question.recommended, 'keep-draft');
   assert.equal(question.customAllowed, true);
   const ready = await advance(f, pending, { input: 'Deliver the result to our approved internal review queue' });
@@ -284,8 +294,7 @@ test('Revising a rejected candidate preserves authorized dialogue and treats the
     }
     const result = await request(input);
     if (input.stage === 'intent' && phase === 'initial') {
-      result.effective.coverage = 'partial';
-      result.effective.unresolved = ['publication-destination'];
+      deliveryDecision(result);
     }
     return result;
   };
@@ -871,8 +880,7 @@ test('A clarification with invalid Intent output resumes after restart using bot
     attempts.push(input.request);
     if (input.request.input === goal) {
       const result = await request(input);
-      result.effective.coverage = 'partial';
-      result.effective.unresolved = ['publication-destination'];
+      deliveryDecision(result);
       return result;
     }
     if (failures > 0) {
@@ -971,8 +979,7 @@ test('Malformed Plan output can exhaust repair and accept the exact same answer 
   f.options.execution.request = async input => {
     if (input.stage === 'intent' && input.request.input === goal) {
       const result = await request(input);
-      result.effective.coverage = 'partial';
-      result.effective.unresolved = ['publication-destination'];
+      deliveryDecision(result);
       return result;
     }
     if (broken && ['proposal', 'plan-repair'].includes(input.prepared?.task.node.id)) {
@@ -997,7 +1004,7 @@ test('Malformed Plan output can exhaust repair and accept the exact same answer 
   assert.equal(intentCall.request.input, `Initial workflow request:\n${goal}\n\nUser clarification 1:\n${answer}`);
 });
 
-test('Clarification rechecks unsupported assertions and asks for a grounded missing decision', async t => {
+test('Clarification rechecks a grounded issue with missing options and asks for a concrete decision', async t => {
   const f = await setup(t);
   const request = f.options.execution.request;
   const goal = 'Reconcile inventory';
@@ -1007,13 +1014,13 @@ test('Clarification rechecks unsupported assertions and asks for a grounded miss
     if (input.stage !== 'intent') return request(input);
     const result = await request(input);
     if (input.request.input === goal) {
-      result.effective.coverage = 'partial';
-      result.effective.unresolved = ['publication-destination'];
+      deliveryDecision(result);
     } else if (++pass === 1) {
-      result.issues = [{ id: 'context-note', category: 'context', message: 'There is no existing workflow to modify.' }];
+      result.issues = [{ id: 'missing-units', category: 'missing', message: 'Units are unresolved.', sourceRefs: intentInput }];
       result.effective.unresolved = [result.issues[0].message];
       result.effective.coverage = 'partial';
     } else if (pass === 2) {
+      assert.deepEqual(input.request.context.recognitionFeedback, { businessQuestionUnverified: true });
       const refs = [{ root: 'input', pointer: '' }];
       result.issues = [{ id: 'missing-units', category: 'missing', message: 'Units are unresolved.', sourceRefs: refs,
         candidates: [{ id: 'items', description: 'Count individual items', sourceRefs: refs },
@@ -1072,7 +1079,7 @@ test('An already-answered or unsupported Plan assumption is repaired without ask
 test('Clarifying a creation with a caller-supplied Intent baseline keeps the amendment contract', async t => {
   const f = await setup(t);
   const request = f.options.execution.request;
-  const provisional = { ...structuredClone(intent), effective: { ...intent.effective, coverage: 'partial', unresolved: ['delivery'] } };
+  const provisional = deliveryDecision(structuredClone(intent));
   let calls = 0;
   f.options.execution.request = async input => {
     const result = await request(input);

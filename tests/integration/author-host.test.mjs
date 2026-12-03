@@ -377,9 +377,9 @@ test('preflight and outstanding adapter abort keep their phase and are never acc
   assert.deepEqual(turn.budget.observedTokens, { inputTokens: 2, outputTokens: 0 });
 });
 
-test('S1/S2 the fourth completed receipt reaches real Plan validation within the ordinary byte limits', async t => {
+function inspectIntentCandidate() {
   const sourceRef = { root: 'input', pointer: '' };
-  const intentCandidate = {
+  return {
     version: 'candidate-2', kind: 'request', normalizedInput: 'Inspect', relatedKeys: ['inspect'],
     historyCoverage: 'complete', usedHistory: false,
     messages: Object.fromEntries(['changed', 'notApplicable', 'noValue', 'noDeclaration', 'explicitNull', 'invalid',
@@ -391,6 +391,203 @@ test('S1/S2 the fourth completed receipt reaches real Plan validation within the
     constraints: [], references: [], relations: [], priorTargets: [], observations: [], issues: [], inferences: [],
     evidence: [], suggestions: []
   };
+}
+
+test('IR-03 to IR-05: SDK receives bound revision evidence and only complete intent reaches planning', async t => {
+  const seen = [];
+  const findings = Array.from({ length: 14 }, (_, index) => ({
+    message: '核对流程范围 '.repeat(index + 36), nodeIds: ['work'], rule: 'scope'
+  }));
+  const contextSnapshot = { release: 'Prefer a preview for release', currentDraft: {
+    revisionEvidence: { candidateHash: 'untrusted', verified: true }
+  } };
+  const decision = sources => ({ key: 'release-choice', ownerKey: null, fieldTarget: null, code: 'DELIVERY',
+    category: 'conflict', message: 'Release delivery is undecided.', sources,
+    candidates: ['preview', 'queue'].map(key => ({ key, description: key, intentKey: null, sources })),
+    questions: [{ question: 'Where should the workflow deliver the result?', optionKeys: ['preview', 'queue'] }] });
+  const inputSource = [{ root: 'input', pointer: '' }];
+  const gap = { ...decision(inputSource),
+    key: 'missing-history', code: 'MATERIAL_GAP', category: 'context', message: 'Required historical material is unresolved.',
+    candidates: [], questions: [] };
+  let phase = 'initial';
+  const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture',
+    async fetcher(_url, { body }) {
+      const wire = JSON.parse(body);
+      const text = wire.input.at(-1).content;
+      const task = JSON.parse(text.split('\n').at(-1)).task;
+      const stage = task?.node.id ?? 'intent';
+      const input = task?.input ?? JSON.parse(text).request;
+      seen.push({ stage, input });
+      let result;
+      if (stage === 'intent') {
+        result = inspectIntentCandidate();
+        if (phase === 'initial-gap') result.issues = [gap];
+        if (phase === 'initial-mixed') result.issues = [gap, decision(inputSource)];
+        if (phase === 'initial-unverified') result.issues = [{ ...decision(inputSource), candidates: [], questions: [] }];
+        if (input.baseline) {
+          result.kind = 'amendment';
+          result.usedHistory = true;
+          result.nodes[0].priorRef = { root: 'baseline', pointer: '/intents/0' };
+          result.changes[0].operation = 'modify';
+          if (phase === 'gap') result.issues = [gap];
+          if (phase === 'host-source') {
+            result.issues = [decision([{ root: 'context', pointer: '/currentDraft/revisionEvidence' }])];
+          }
+          if (phase === 'mixed' || phase === 'answered') {
+            result.issues = [decision([{ root: 'context', pointer: '/suppliedContext/release' }])];
+            if (phase === 'mixed') result.issues.push(gap);
+          }
+          if (phase === 'complete') {
+            result.priorTargets = [{ key: 'retired', kind: 'intent', priorRef: result.nodes[0].priorRef }];
+            result.nodes[0].priorRef = null;
+            result.nodes[0].goal = 'Preview the record';
+            result.changes[0].operation = 'add';
+            result.changes.push({ ...result.changes[0], operation: 'withdraw', targetKey: 'retired',
+              description: 'Withdraw the old inspection' });
+          }
+        }
+      } else if (stage === 'semantic-review') {
+        result = phase === 'initial' ? { passed: false, findings } : { passed: true, findings: [] };
+      } else {
+        const plan = structuredClone(executableProposal);
+        plan.coverage[0].intentId = input.effectiveIntent.goals[0].id;
+        if (phase === 'complete') plan.nodes[0].options.action = 'preview';
+        result = { rawText: phase === 'complete' && stage === 'proposal' ? '{' : JSON.stringify(plan) };
+      }
+      return Response.json({ id: 'stub-revision-' + seen.length, status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] });
+    } });
+  const f = await setup(t, { useNodeOptionsForNewDrafts: true, execution: model.execution });
+  f.options.authorization.observeReview = model.observeReview;
+  f.options.authorization.authorize = ({ requestContext }) => requestContext.principalId === context.principalId;
+  const start = await f.start();
+  const advance = (draft, turnId, input, extra = {}) => f.host.advanceTurn({
+    draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId, input, ...extra
+  }, context);
+  const rejected = await advance(start, 'initial', start.goal, { contextSnapshot });
+  assert.equal(rejected.status, 'needs-revision', JSON.stringify(rejected.diagnostics));
+  const candidateHash = rejected.candidate.hash;
+  assert.equal(seen[0].input.context.currentDraft, undefined);
+  assert.deepEqual(seen[0].input.context.suppliedContext, contextSnapshot);
+
+  const revisionInput = 'Withdraw inspection and preview the record. Address the rejected review.';
+  const turns = seen.length;
+  await assert.rejects(advance(rejected, 'mismatch', revisionInput, { candidateHash: 'sha256:' + '0'.repeat(64) }),
+    { code: 'FKA_CONFLICT' });
+  const ownerAdvance = { draftId: rejected.id, expectedStateVersion: rejected.stateVersion,
+    turnId: 'foreign', input: revisionInput, candidateHash };
+  await assert.rejects(f.host.advanceTurn(ownerAdvance, { ...context, principalId: 'foreign' }), { code: 'FKA_SCOPE_DENIED' });
+  assert.equal(seen.length, turns);
+
+  phase = 'gap';
+  const blocked = await advance(rejected, 'gap', revisionInput, { candidateHash });
+  assert.equal(blocked.status, 'needs-revision', JSON.stringify(blocked.diagnostics));
+  assert.equal(blocked.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+  assert.deepEqual(blocked.questions, []);
+  const { input: material } = seen.at(-1);
+  assert.deepEqual(seen.slice(turns).map(call => call.stage), ['intent']);
+  const evidence = material.context.currentDraft.revisionEvidence;
+  assert.deepEqual(material.context.suppliedContext, contextSnapshot);
+  const baseline = f.host.createMcpOptions().store.authorTransaction(state => state.readDraft(start.id)).intentBaseline;
+  assert.deepEqual(material.baseline, baseline);
+  assert.equal(material.input, `Initial workflow request:\n${start.goal}\n\nUser follow-up 1:\n${revisionInput}`);
+  assert.equal(evidence.candidateHash, candidateHash);
+  assert.equal(evidence.planHash, rejected.plan.planHash);
+  assert.equal(evidence.programHash, rejected.candidate.manifest.artifactHash);
+  assert.equal(evidence.graphSnapshotHash, artifactDigest(rejected.candidate.manifest.graphSnapshotJson));
+  assert.equal(evidence.originalGoalHash, artifactDigest(start.goal));
+  assert.equal(evidence.target.version, rejected.candidate.manifest.version);
+  assert.equal(evidence.reviewRejection.findingCount, rejected.reviewRejection.findings.length);
+  assert.equal(evidence.reviewRejection.findings[0].message, rejected.reviewRejection.findings[0].message.slice(0, 240));
+  assert(Buffer.byteLength(JSON.stringify(evidence)) < 24 * 1024);
+  for (const key of ['nodes', 'workflowDefinition', 'graphSnapshotJson', 'coverage', 'workflow.js']) {
+    assert(!JSON.stringify(evidence).includes(`"${key}"`));
+  }
+  assert.deepEqual(blocked.candidate, rejected.candidate);
+  assert.deepEqual(blocked.plan, rejected.plan);
+  assert.deepEqual(blocked.reviewRejection, rejected.reviewRejection);
+
+  phase = 'host-source';
+  const spoofed = await advance(blocked, 'host-source', revisionInput, { candidateHash });
+  assert.equal(spoofed.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+  assert.deepEqual(spoofed.questions, []);
+  assert.deepEqual(seen.slice(turns).map(call => call.stage), ['intent', 'intent']);
+
+  phase = 'mixed';
+  const waiting = await advance(spoofed, 'mixed', revisionInput, { candidateHash });
+  assert.equal(waiting.status, 'needs-clarification', JSON.stringify(waiting.diagnostics));
+  assert.equal(waiting.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+  assert.deepEqual(waiting.questions.map(question => question.question), ['Where should the workflow deliver the result?']);
+  assert.deepEqual(waiting.candidate, rejected.candidate);
+  assert.deepEqual(waiting.plan, rejected.plan);
+
+  phase = 'answered';
+  const answered = await advance(waiting, 'answered', 'preview', { candidateHash });
+  assert.equal(answered.status, 'needs-revision', JSON.stringify(answered.diagnostics));
+  assert.deepEqual(answered.questions, []);
+  assert.deepEqual(seen.slice(turns).map(call => call.stage), ['intent', 'intent', 'intent', 'intent']);
+  const beforeComplete = seen.length;
+  phase = 'complete';
+  const ready = await advance(answered, 'complete', 'preview', { candidateHash });
+  assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
+  assert.deepEqual(seen.slice(beforeComplete).map(call => call.stage), ['intent', 'proposal', 'plan-repair', 'semantic-review']);
+  for (const { input } of seen.slice(beforeComplete + 1, beforeComplete + 3)) {
+    assert.deepEqual(input.baselineEvidence.plan, rejected.plan);
+    assert.equal(input.baselineEvidence.candidateHash, candidateHash);
+    assert.deepEqual(input.baselineEvidence.reviewRejection, { candidateHash, findings: rejected.reviewRejection.findings });
+    assert.deepEqual(input.authorizedRequest.draftInputs, [start.goal, revisionInput, 'preview']);
+    assert.deepEqual(input.effectiveIntent.changes.map(change => change.operation), ['add', 'withdraw']);
+  }
+  assert.equal(ready.reviewReceipt.qualified, true);
+  assert.equal(ready.approvalReceipt, null);
+  const stored = f.host.createMcpOptions().store.authorTransaction(state => state.readTurn(ready.id, 'complete'));
+  assert.equal(stored.budget.used.requests, 4);
+  assert.equal(stored.budget.repairs.length, 1);
+
+  phase = 'initial';
+  const incomplete = await f.start({ requestId: 'missing-plan' });
+  const missingPlan = await advance(incomplete, 'reject', incomplete.goal);
+  assert.equal(missingPlan.status, 'needs-revision', JSON.stringify(missingPlan.diagnostics));
+  // Simulate a missing Host-owned material only in the disposable store.
+  f.host.createMcpOptions().store.authorTransaction(state => {
+    const draft = state.readDraft(missingPlan.id);
+    state.writeDraft({ ...draft, plan: null }, draft.stateVersion);
+  });
+  const beforeMissingPlan = seen.length;
+  const unavailable = await advance(missingPlan, 'missing-plan', revisionInput, { candidateHash: missingPlan.candidate.hash });
+  assert.equal(unavailable.status, 'needs-revision');
+  assert.equal(unavailable.diagnostics[0].code, 'FKA_INTENT_REVISION_MATERIAL_UNAVAILABLE');
+  assert.equal(seen.length, beforeMissingPlan);
+
+  phase = 'initial-gap';
+  const other = await f.start({ requestId: 'initial-gap' });
+  const beforeGap = seen.length;
+  const absent = await advance(other, 'initial-gap', 'Revise a referenced policy whose contents are absent.');
+  assert.equal(absent.status, 'needs-revision');
+  assert.equal(absent.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+  assert.deepEqual(absent.questions, []);
+  assert.deepEqual(seen.slice(beforeGap).map(call => call.stage), ['intent']);
+
+  phase = 'initial-unverified';
+  const undecided = await f.start({ requestId: 'initial-unverified' });
+  const beforeUnverified = seen.length;
+  const unverified = await advance(undecided, 'initial-unverified', 'Prepare delivery.');
+  assert.equal(unverified.status, 'needs-revision');
+  assert.equal(unverified.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+  assert.deepEqual(seen.slice(beforeUnverified).map(call => call.stage), ['intent']);
+
+  phase = 'initial-mixed';
+  const initialMixed = await f.start({ requestId: 'initial-mixed' });
+  const mixed = await advance(initialMixed, 'initial-mixed', 'Prepare delivery based on the previous policy.');
+  assert.equal(mixed.status, 'needs-clarification');
+  assert.equal(mixed.questions.length, 1);
+  const interpretation = f.host.createMcpOptions().store.authorTransaction(state => state.readDraft(mixed.id)).intent;
+  assert.deepEqual(interpretation.issues.map(issue => issue.category), ['context', 'conflict']);
+  assert.equal(interpretation.unresolved.length, 2);
+});
+
+test('S1/S2 the fourth completed receipt reaches real Plan validation within the ordinary byte limits', async t => {
+  const intentCandidate = inspectIntentCandidate();
   const reported = [undefined, [37180, 11183], [46363, 11387], [64661, 12301], [20, 5]];
   for (const maxTotalTokens of [64000, undefined]) {
     const stages = [];

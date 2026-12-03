@@ -50,6 +50,10 @@ Host 接入的 `ApiHostOptions`、`IndependentAgentOptions` 和 `CompilationCach
 
 Intent 输出校验失败时，`AuthorDraftView.diagnostics` 与授权本机 MCP 的 `flowkit_prepare_workflow`、`flowkit_get_workflow_draft` 返回可包含 `MODEL_OUTPUT_INVALID` 的 `intentViolations`。例如 `{ rule: "REFERENCE_NOT_FOUND", path: "/relatedKeys/8" }`。投影仅包含通过白名单的 `rule`、`code`、`path`、`field` 和 `validator`，未知路径片段显示为 `*`。常规检查前 20 项，容量回退只保留其中第一项可安全保留的诊断。原始输入、输出和字段值不属于该诊断。
 
+修订被驳回的候选时，Host 在 Intent 上下文中传入已绑定的候选和保留材料身份，以及有界的驳回摘要。原对话、用户上下文和 Intent 基线仍各自保留。节点、边和覆盖在后续规划与复审中核对。修订证据不授予权限。
+
+`FKA_INTENT_CONTEXT_UNVERIFIED` 表示 Intent 报告的上下文缺口尚未核实；`FKA_INTENT_REVISION_MATERIAL_UNAVAILABLE` 表示 Host 无法绑定保留的 Plan 或图。两者都阻止规划。只有具备来源和具体选项的业务决定才进入澄清。有效业务问题与上下文缺口同时存在时，API 可同时返回问题与诊断。
+
 ## DSL 数据类型
 
 | 导出类型 | 含义 |

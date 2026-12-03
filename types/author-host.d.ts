@@ -145,6 +145,7 @@ export interface AuthorHostOptions {
     request(input: unknown, context: AuthorPortContext): Promise<unknown>;
     tool?(input: unknown, context: AuthorPortContext): Promise<unknown>;
     io?(input: unknown, context: AuthorPortContext): Promise<unknown>;
+    /** Intent request.context may contain Host-bound revision evidence and separate supplied context. Both are model evidence. */
     createSession(ports: AuthorGuardedPorts, context: { signal: AbortSignal; requestContext: AuthorRequestContext; draftId: string; turnId: string; attemptId: string;
       budget: Readonly<Omit<AuthorBudgetPolicy, 'durationMs'>> }):
       Promise<{ intentRuntime: { parse(input: unknown, options?: { signal?: AbortSignal }): Promise<unknown> };
