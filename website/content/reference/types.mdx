@@ -52,7 +52,7 @@ Intent 输出校验失败时，`AuthorDraftView.diagnostics` 与授权本机 MCP
 
 修订被驳回的候选时，Host 在 Intent 上下文中传入已绑定的候选和保留材料身份，以及有界的驳回摘要。原对话、用户上下文和 Intent 基线仍各自保留。节点、边和覆盖在后续规划与复审中核对。修订证据不授予权限。
 
-`FKA_INTENT_CONTEXT_UNVERIFIED` 表示 Intent 报告的上下文缺口尚未核实；`FKA_INTENT_REVISION_MATERIAL_UNAVAILABLE` 表示 Host 无法绑定保留的 Plan 或图。两者都阻止规划。业务澄清须有可核对的来源。明确缺少一个业务值时可返回开放式问题，由用户通过 `customAllowed` 自由补答；有限选择须有可核对的候选项。纯用户上下文可引用根；混合封包中的上下文引用须落到实际用户材料。有效业务问题与上下文缺口同时存在时，API 可同时返回问题与诊断。
+`FKA_INTENT_CONTEXT_UNVERIFIED` 表示 Intent 报告的上下文缺口尚未核实；`FKA_INTENT_REVISION_MATERIAL_UNAVAILABLE` 表示 Host 无法绑定保留的 Plan 或图。两者都阻止规划。Intent 正式澄清须有 SDK 的目标绑定和可核对来源。开放式问题可自由补答，有限选项使用 `answerForm` 的 ID。纯用户上下文可引用根；混合封包中的上下文引用须落到实际用户材料。有效业务问题与上下文缺口同时存在时，API 可同时返回问题与诊断。局部答复通过 `clarificationResults` 和 `localAnswer` 查看，规划须有本轮真实文本识别。
 
 ## DSL 数据类型
 
@@ -103,7 +103,7 @@ npx tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext --mod
 
 ## Author 与 Host 类型 {#author-types}
 
-`/host` 提供 `createWorkflowAuthorHost` 及 `AuthorHostOptions`、`WorkflowAuthorHost`、`AuthorRequestContext`、`AuthorDraftView`、`AuthorTurnInput`、`AuthorCandidate`、`AuthorBudgetPolicy`。RequestContext 由 Host 逐请求认证生成；配置、状态/回执、独立复审观察、发现 CAS 与清理引用的完整合同如下。结构类型不替代运行时授权或实际证据。
+`/host` 提供 `createWorkflowAuthorHost` 及 `AuthorHostOptions`、`WorkflowAuthorHost`、`AuthorRequestContext`、`AuthorDraftView`、`AuthorTurnInput`、`AuthorCandidate`、`AuthorBudgetPolicy`。Host 声明引用正式 Intent Runtime 类型，TypeScript 消费端需安装与运行环境匹配的 `@types/node`。RequestContext 由 Host 逐请求认证生成；配置、状态/回执、独立复审观察、发现 CAS 与清理引用的完整合同如下。结构类型不替代运行时授权或实际证据。
 
 ```ts file="../../../types/author-host.d.ts" title="Author 服务完整声明"
 ```

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fixture, context, executableProposal } from './author-host-fixture.mjs';
+import { fixture, context, executableProposal, textIntent } from './author-host-fixture.mjs';
 import { authorDocumentWork, splitAuthorMaterials } from '../../src/author/document-work.mjs';
 import { budgetPolicy, createTurnPorts, newTurnBudget } from '../../src/author/host-budget.mjs';
 import { createApiAgentAdapter } from '../../src/host/api-agent.mjs';
@@ -380,7 +380,7 @@ test('preflight and outstanding adapter abort keep their phase and are never acc
 function inspectIntentCandidate() {
   const sourceRef = { root: 'input', pointer: '' };
   return {
-    version: 'candidate-2', kind: 'request', normalizedInput: 'Inspect', relatedKeys: ['inspect'],
+    version: 'candidate-3', kind: 'request', normalizedInput: 'Inspect', relatedKeys: ['inspect'],
     historyCoverage: 'complete', usedHistory: false,
     messages: Object.fromEntries(['changed', 'notApplicable', 'noValue', 'noDeclaration', 'explicitNull', 'invalid',
       'open', 'mixed', 'semanticUnknown', 'unresolved', 'relationConflict'].map(key => [key, 'Use the supplied evidence.'])),
@@ -435,7 +435,21 @@ function retentionQuestion(category, sources, options = []) {
   return { key: 'retention', ownerKey: null, fieldTarget: null, code: 'RETENTION_POLICY', category,
     message: 'A retention period has yet to be established.', sources,
     candidates: options.map(key => ({ key, description: key, intentKey: null, sources })),
-    questions: [{ question: 'How long should the workflow retain the records?', optionKeys: options }] };
+    questions: [{ key: 'duration', question: 'How long should the workflow retain the records?', optionKeys: options }],
+    ...(category === 'context' ? {} : { clarification: { questionKey: 'duration',
+      target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Retention period' } } }) };
+}
+
+function replyTo(draft, kind = 'input', fields = {}) {
+  const { scopeRef, binding } = draft.questions.find(question => question.clarification).clarification;
+  return { clarification: { scopeRef, responses: [{ ref: binding.ref, revision: binding.revision, kind, ...fields }] } };
+}
+
+function interpretedAnswer(result, input, optionId) {
+  const { scopeRef, responses: [{ ref, revision }] } = input.clarification;
+  result.answers = [{ answerRef: { kind: 'answer', scopeRef, ref, revision },
+    interpretation: { explanation: 'The current reply states the requested answer.', sources: [{ root: 'input', pointer: '' }],
+      ...(optionId ? { optionId } : {}) } }];
 }
 
 test('IR-04-R1: the formal SDK can ground a finite conflict in the pure user context root', async t => {
@@ -450,7 +464,7 @@ test('IR-04-R1: the formal SDK can ground a finite conflict in the pure user con
     const draft = await f.start({ requestId: 'context-' + pointer.length, goal: 'Archive records under one retention policy.' });
     const pending = await f.advance(draft, 'context', draft.goal, { contextSnapshot: suppliedContext });
     assert.equal(pending.status, 'needs-clarification', JSON.stringify(pending.diagnostics));
-    assert.deepEqual(pending.questions[0].options.map(option => option.value), ['keep-draft', '6-months', '12-months', 'provide-details']);
+    assert.deepEqual(pending.questions[0].options.map(option => option.value), ['6-months', '12-months']);
     assert.equal(pending.candidate, null);
     assert.deepEqual(f.seen.at(-1).input.context, { suppliedContext });
   }
@@ -460,20 +474,42 @@ test('IR-04-R1: the formal SDK can ground a finite conflict in the pure user con
 test('IR-05-R1: the formal SDK can ask and resolve an open missing business answer', async t => {
   const f = await clarificationFixture(t, (result, input) => {
     if (!input.input.includes('13 months')) result.issues = [retentionQuestion('missing', [{ root: 'input', pointer: '' }])];
+    else interpretedAnswer(result, input);
   });
   const draft = await f.start({ goal: 'Archive records for a retention period to be specified.' });
   const pending = await f.advance(draft, 'ask', draft.goal);
   assert.equal(pending.status, 'needs-clarification', JSON.stringify(pending.diagnostics));
   assert.equal(pending.questions[0].question, 'How long should the workflow retain the records?');
-  assert.deepEqual(pending.questions[0].options.map(option => option.value), ['keep-draft', 'provide-details']);
+  assert.deepEqual(pending.questions[0].options, []);
+  assert.equal(pending.questions[0].clarification.basis, 'proposed');
   assert.equal(pending.questions[0].customAllowed, true);
   assert.deepEqual(f.seen.map(call => call.stage), ['intent']);
-  const ready = await f.advance(pending, 'answer', 'Retain the records for 13 months.');
+  const ready = await f.advance(pending, 'answer', 'Retain the records for 13 months.', replyTo(pending));
   assert.equal(ready.id, draft.id);
   assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
   assert.deepEqual(ready.questions, []);
+  assert.equal(ready.clarificationResults[0].status, 'resolved');
   assert.deepEqual(f.seen.find(call => call.stage === 'proposal').input.authorizedRequest.draftInputs,
     [draft.goal, 'Retain the records for 13 months.']);
+});
+
+test('IR-05-R2: an unbound generic question for a supplied value remains a diagnosis', async t => {
+  const goal = 'Retain the records for 13 months.';
+  const f = await clarificationFixture(t, (result, input) => {
+    assert.equal(input.input, goal);
+    const { clarification: _unbound, ...issue } = retentionQuestion('missing', [{ root: 'input', pointer: '' }]);
+    result.issues = [{ ...issue, message: 'Some details may be unclear.',
+      questions: [{ key: 'generic', question: 'Could you clarify?', optionKeys: [] }] }];
+  });
+  const draft = await f.start({ goal });
+  const result = await f.advance(draft, 'unbound', goal);
+  assert.equal(result.status, 'needs-revision');
+  assert.deepEqual(result.questions, []);
+  assert.equal(result.intentObservation.coverage, 'partial');
+  assert.deepEqual(result.intentObservation.unresolved, ['Some details may be unclear.']);
+  assert.equal(result.intentObservation.issues[0].questions[0].question, 'Could you clarify?');
+  assert.equal(result.intentObservation.issues[0].clarification, undefined);
+  assert.deepEqual(f.seen.map(call => call.stage), ['intent']);
 });
 
 test('IR-04-R1 / IR-05-R1: an open revision question preserves the candidate and a separate unresolved material gap', async t => {
@@ -487,9 +523,10 @@ test('IR-04-R1 / IR-05-R1: an open revision question preserves the candidate and
     if (phase === 'answered') {
       assert.match(input.input, /Retain the records for 13 months\./);
       result.issues = [historicalGap];
+      interpretedAnswer(result, input);
     }
     if (phase === 'material') {
-      assert.match(input.input, /Retain the records for 13 months\./);
+      assert.ok(input.context.priorInputs.includes('Retain the records for 13 months.'));
       assert.match(input.input, /Use the supplied archive policy/);
     }
   }, { rejectFirst: true });
@@ -511,17 +548,18 @@ test('IR-04-R1 / IR-05-R1: an open revision question preserves the candidate and
   assert.equal(waiting.status, 'needs-clarification', JSON.stringify(waiting.diagnostics));
   assert.equal(waiting.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
   assert.deepEqual(waiting.questions.map(question => question.question), ['How long should the workflow retain the records?']);
-  assert.deepEqual(waiting.questions[0].options.map(option => option.value), ['keep-draft', 'provide-details']);
+  assert.deepEqual(waiting.questions[0].options, []);
   assert.deepEqual(waiting.candidate, candidate);
   assert.deepEqual(waiting.plan, plan);
   assert.deepEqual(waiting.reviewRejection, reviewRejection);
   assert.deepEqual(stored().intentBaseline, baseline);
   assert(!JSON.stringify(stored()).includes(historicalGap.message));
   phase = 'answered';
-  const blocked = await f.advance(waiting, 'answered', 'Retain the records for 13 months.', { candidateHash: candidate.hash });
+  const blocked = await f.advance(waiting, 'answered', 'Retain the records for 13 months.', { candidateHash: candidate.hash, ...replyTo(waiting) });
   assert.equal(blocked.status, 'needs-revision');
   assert.equal(blocked.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
   assert.deepEqual(blocked.questions, []);
+  assert.equal(blocked.clarificationResults[0].status, 'resolved');
   assert.deepEqual(stored().intentBaseline, baseline);
   assert.deepEqual(blocked.candidate, candidate);
   assert.deepEqual(f.seen.slice(firstRevision).map(call => call.stage), ['intent', 'intent', 'intent']);
@@ -539,12 +577,13 @@ test('IR-04-R1 / IR-05-R1: an open revision question preserves the candidate and
   assert.deepEqual(planned.baselineEvidence.plan, plan);
 });
 
-test('IR-05-R1: a missing issue with a bad finite choice or a vague prompt stays blocked', async t => {
+test('Unbound finite, blank and conflict diagnostics stay blocked', async t => {
   let kind = 'single';
   const f = await clarificationFixture(t, result => {
     const issue = retentionQuestion(kind === 'conflict' ? 'conflict' : 'missing', [{ root: 'input', pointer: '' }],
       kind === 'single' ? ['6-months'] : []);
     if (kind === 'blank') issue.questions[0].question = ' ';
+    delete issue.clarification;
     result.issues = [issue];
   });
   for (kind of ['single', 'blank', 'conflict']) {
@@ -590,7 +629,8 @@ test('IR-04-R1: mixed Host contracts and document summaries need a scoped contex
     result.effective.coverage = 'partial';
     result.effective.unresolved = ['Retention period is pending.'];
     result.issues = [{ id: 'retention', category: 'missing', message: result.effective.unresolved[0],
-      sourceRefs: [{ root: 'context', pointer }], questions: [{ question: 'How long should records be retained?' }] }];
+      code: 'RETENTION_POLICY', sourceRefs: [{ root: 'context', pointer }], questions: [{ question: 'How long should records be retained?' }],
+      clarification: { questionIndex: 0, basis: 'proposed', target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Retention period' } } }];
     return result;
   };
   for (const [source, status] of [['', 'needs-revision'], ['/suppliedContext/evidence/0/rules/0', 'needs-clarification']]) {
@@ -614,11 +654,13 @@ test('IR-03 to IR-05: SDK receives bound revision evidence and only complete int
   const decision = sources => ({ key: 'release-choice', ownerKey: null, fieldTarget: null, code: 'DELIVERY',
     category: 'conflict', message: 'Release delivery is undecided.', sources,
     candidates: ['preview', 'queue'].map(key => ({ key, description: key, intentKey: null, sources })),
-    questions: [{ question: 'Where should the workflow deliver the result?', optionKeys: ['preview', 'queue'] }] });
+    questions: [{ key: 'destination', question: 'Where should the workflow deliver the result?', optionKeys: ['preview', 'queue'] }],
+    clarification: { questionKey: 'destination', target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Release destination' } } });
   const inputSource = [{ root: 'input', pointer: '' }];
   const gap = { ...decision(inputSource),
     key: 'missing-history', code: 'MATERIAL_GAP', category: 'context', message: 'Required historical material is unresolved.',
     candidates: [], questions: [] };
+  delete gap.clarification;
   let phase = 'initial';
   const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture',
     async fetcher(_url, { body }) {
@@ -633,7 +675,10 @@ test('IR-03 to IR-05: SDK receives bound revision evidence and only complete int
         result = inspectIntentCandidate();
         if (phase === 'initial-gap') result.issues = [gap];
         if (phase === 'initial-mixed') result.issues = [gap, decision(inputSource)];
-        if (phase === 'initial-unverified') result.issues = [{ ...decision(inputSource), candidates: [], questions: [] }];
+        if (phase === 'initial-unverified') {
+          const { clarification: _unbound, ...unverified } = decision(inputSource);
+          result.issues = [{ ...unverified, candidates: [], questions: [] }];
+        }
         if (input.baseline) {
           result.kind = 'amendment';
           result.usedHistory = true;
@@ -643,10 +688,8 @@ test('IR-03 to IR-05: SDK receives bound revision evidence and only complete int
           if (phase === 'host-source') {
             result.issues = [decision([{ root: 'context', pointer: '/currentDraft/revisionEvidence' }])];
           }
-          if (phase === 'mixed' || phase === 'answered') {
-            result.issues = [decision([{ root: 'context', pointer: '/suppliedContext/release' }])];
-            if (phase === 'mixed') result.issues.push(gap);
-          }
+          if (phase === 'mixed') result.issues = [decision([{ root: 'context', pointer: '/suppliedContext/release' }]), gap];
+          if (phase === 'answered') { result.issues = [gap]; interpretedAnswer(result, input, 'preview'); }
           if (phase === 'complete') {
             result.priorTargets = [{ key: 'retired', kind: 'intent', priorRef: result.nodes[0].priorRef }];
             result.nodes[0].priorRef = null;
@@ -700,7 +743,8 @@ test('IR-03 to IR-05: SDK receives bound revision evidence and only complete int
   assert.deepEqual(material.context.suppliedContext, contextSnapshot);
   const baseline = f.host.createMcpOptions().store.authorTransaction(state => state.readDraft(start.id)).intentBaseline;
   assert.deepEqual(material.baseline, baseline);
-  assert.equal(material.input, `Initial workflow request:\n${start.goal}\n\nUser follow-up 1:\n${revisionInput}`);
+  assert.equal(material.input, revisionInput);
+  assert.deepEqual(material.context.priorInputs, [start.goal]);
   assert.equal(evidence.candidateHash, candidateHash);
   assert.equal(evidence.planHash, rejected.plan.planHash);
   assert.equal(evidence.programHash, rejected.candidate.manifest.artifactHash);
@@ -732,7 +776,7 @@ test('IR-03 to IR-05: SDK receives bound revision evidence and only complete int
   assert.deepEqual(waiting.plan, rejected.plan);
 
   phase = 'answered';
-  const answered = await advance(waiting, 'answered', 'preview', { candidateHash });
+  const answered = await advance(waiting, 'answered', 'preview', { candidateHash, ...replyTo(waiting) });
   assert.equal(answered.status, 'needs-revision', JSON.stringify(answered.diagnostics));
   assert.deepEqual(answered.questions, []);
   assert.deepEqual(seen.slice(turns).map(call => call.stage), ['intent', 'intent', 'intent', 'intent']);
@@ -946,7 +990,7 @@ test('S1 explicit token exhaustion cannot dispatch document Plan fallback', asyn
     };
     f.options.execution.createSession = async ports => {
       const adapter = createApiAgentAdapter({ scope: 'fallback', model: 'fixture', request: ports.request, limits: { maxTotalTokens: 15 } });
-      return { intentRuntime: { parse: request => ports.request({ stage: 'intent', request }) },
+      return { intentRuntime: { parse: async request => textIntent(await ports.request({ stage: 'intent', request }), request) },
         runtime: { validateResult: () => [], runAgentTask: adapter.runAgentTask } };
     };
     const draft = await f.start();

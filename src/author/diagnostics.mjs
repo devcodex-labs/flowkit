@@ -1,7 +1,7 @@
 import { types } from 'node:util';
 import { authorDtoLimit, modelSizeDiagnostic } from '../shared/contracts.mjs';
 
-// CandidateViolationCode in @devcodex/intent-runtime 2.0.4.
+// CandidateViolationCode in @devcodex/intent-runtime 3.0.
 const intentViolationRules = new Set(['STRUCTURE', 'MISSING_REQUIRED', 'TYPE_MISMATCH', 'UNKNOWN_KEY', 'DUPLICATE_ID',
   'REFERENCE_NOT_FOUND', 'SOURCE_INVALID', 'FIELD_OWNERSHIP', 'SEMANTIC_INVARIANT']);
 const intentViolationCollections = new Set(['relatedKeys', 'nodes', 'constraints', 'references', 'relations', 'priorTargets',

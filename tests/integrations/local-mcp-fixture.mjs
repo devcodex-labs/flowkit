@@ -22,10 +22,12 @@ const structured=[
 
 export function monthlyTimesheetModel({interactive=false}={}) {
   const reviewRequests = new Set();
-  const intent = { effective: { intents: [{ id: 'timesheet', goal: '月度工时', children: [], constraints: [] }],
+  const intent = { schemaVersion: '3.0', status: 'complete',
+    effective: { schemaVersion: '3.0', scope: 'current_request', intents: [{ id: 'timesheet', goal: '月度工时', children: [], constraints: [] }],
     constraints: [{ id: 'verify-copy', text: interactive?'输入与任一复核分支均通过才结束。':'输入或副本校验失败时结束。',
       kind: 'requirement', scope: { type: 'global' } }],
-    relations: [], coverage: 'complete', unresolved: [] }, turn: { changes: [], facts: {} }, issues: [], inferences: [], evidence: [] };
+    relations: [], coverage: 'complete', unresolved: [] }, turn: { kind: 'request', changes: [], facts: {}, clarificationResults: [] },
+    issues: [], inferences: [], evidence: [], fieldResults: [] };
   const nodes=interactive?structured:definition;
   const proposalInput = {
     entryNodeId: nodes[0].id, nodes,
@@ -37,7 +39,8 @@ export function monthlyTimesheetModel({interactive=false}={}) {
   return {
     execution: {
       async request({ prepared, flowkitIntent }) {
-        if (flowkitIntent) return intent;
+        if (flowkitIntent) return { ...intent, input: flowkitIntent.input,
+          turn: { ...intent.turn, normalizedInput: flowkitIntent.input } };
         const id = prepared.task.node.id;
         if (interactive && id === 'proposal') {
           const proposal = { ...proposalInput, edges: [

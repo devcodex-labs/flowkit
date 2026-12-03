@@ -33,7 +33,8 @@ test('字段、类型和目录边界固定且不可改写', async () => {
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.engines.node, '>=22.13.0');
   assert.deepEqual(Object.keys(pkg.exports), ['.', './dsl', './capability-graph', './interactive', './mcp', './host', './package.json']);
-  assert.deepEqual(pkg.dependencies, { '@modelcontextprotocol/node': '2.1.2', '@modelcontextprotocol/server': '2.4.0', acorn: '8.19.0', zod: '4.6.7' });
+  assert.deepEqual(pkg.dependencies, { '@devcodex/intent-runtime': '3.0.0',
+    '@modelcontextprotocol/node': '2.1.2', '@modelcontextprotocol/server': '2.4.0', acorn: '8.19.0', zod: '4.6.7' });
 });
 
 test('Author storage and MCP project all nine SDK rules with the same bounded redaction', () => {

@@ -488,7 +488,8 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   } })).content[0].text);
   fixture.controls.intentIssue = { id: 'publication-destination', code: 'DESTINATION_UNSPECIFIED', category: 'missing',
     message: 'A destination has not been specified.', sourceRefs: [{ root: 'input', pointer: '' }],
-    questions: [{ question: 'Where should the workflow deliver its result?' }] };
+    questions: [{ question: 'Where should the workflow deliver its result?' }],
+    clarification: { basis: 'proposed', questionIndex: 0, target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Delivery destination' } } };
   const response = await client.callTool({ name: 'flowkit_prepare_workflow', arguments: {
     collectionId: 'test-collection', inputRef: 'fixture-input-' + unclear.id
   } });
@@ -498,11 +499,12 @@ test('real HTTP MCP authenticates requests and returns R-03 S03 clarification be
   assert.equal(pending.status, 'needs-clarification');
   assert.equal(pending.candidate, null);
   assert.equal(pending.choices.executionMode, 'standard');
-  assert.deepEqual(pending.questions.map(({ id }) => id), ['intent:publication-destination']);
+  assert.equal(pending.questions.length, 1);
+  assert.equal(pending.questions[0].clarification.binding.issue.code, 'DESTINATION_UNSPECIFIED');
   assert.equal(pending.questions[0].recommended, 'keep-draft');
   assert.equal(pending.questions[0].customAllowed, true);
   assert.equal(pending.questions[0].question, 'Where should the workflow deliver its result?');
-  assert.deepEqual(pending.questions[0].options.map(({ value }) => value), ['keep-draft', 'provide-details']);
+  assert.deepEqual(pending.questions[0].clarification.binding.answerForm, { kind: 'open' });
   assert.deepEqual(fixture.calls.map(call => Boolean(call.intent)), [true]);
   assert.equal(fixture.calls[0].intent.input, unclear.goal);
   const ungroundedStart = await client.callTool({ name: 'flowkit_start_workflow', arguments: {

@@ -3,6 +3,7 @@ import { artifactDigest } from '../shared/artifact-identity.mjs';
 import { validateSkillName } from './skill-document.mjs';
 import { workflowExecutionModes } from '../interactive/protocol.mjs';
 import { authorIdentity } from './host-target.mjs';
+import { intentResultForRequest } from './intent-clarification.mjs';
 
 // Terminal lifecycle does not imply that the associated physical turn has settled.
 export const terminalDraftStatuses = Object.freeze(['discarded', 'abandoned', 'saved', 'expired']);
@@ -70,15 +71,17 @@ export function readIntentForPlan(result, { baselineId, confirmedConstraintIds =
     constraints: [...effective.constraints.map((item, index) => constraint(item, `/effective/constraints/${index}`)),
       ...nodes.flatMap(({ node, pointer }) => node.constraints.map((item, index) => constraint(item, `${pointer}/constraints/${index}`)))],
     relations: effective.relations, coverage: effective.coverage, unresolved: effective.unresolved,
-    changes: turn.changes, issues, inferences, evidence, fieldResults, facts: turn.facts };
+    changes: turn.changes, issues, inferences, evidence, fieldResults, facts: turn.facts,
+    clarificationResults: turn.clarificationResults };
 }
 
 /** The Host supplies its configured Intent Runtime instance and explicit current-turn materials. */
 export async function analyzeAuthorDraft(draft, intentRuntime, { input = draft.goal, baseline, baselineId,
-  context, confirmedConstraintIds, signal } = {}) {
+  context, clarification, confirmedConstraintIds, signal } = {}) {
   if ((baseline === undefined) !== (baselineId === undefined)) throw new TypeError('Intent baseline and ID must be supplied together');
-  const result = await intentRuntime.parse({ input, ...(context == null ? {} : { context }),
-    baseline, output: { evidence: true, suggestions: false } }, { signal });
+  const result = intentResultForRequest(await intentRuntime.parse({ input, ...(context == null ? {} : { context }),
+    ...(clarification ? { clarification } : {}), ...(baseline === undefined ? {} : { baseline }),
+    output: { evidence: true, suggestions: false } }, { signal }), input, clarification);
   return readIntentForPlan(result, { baselineId, confirmedConstraintIds, priorConstraints: draft.intent?.constraints });
 }
 

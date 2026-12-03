@@ -40,11 +40,26 @@ const intentInput = [{ root: 'input', pointer: '' }];
 function deliveryDecision(result) {
   result.effective.coverage = 'partial';
   result.effective.unresolved = ['Choose a publication destination.'];
-  result.issues = [{ id: 'publication-destination', category: 'missing', message: result.effective.unresolved[0],
+  result.issues = [{ id: 'publication-destination', code: 'DELIVERY', category: 'missing', message: result.effective.unresolved[0],
     sourceRefs: intentInput, candidates: [
       { id: 'review', description: 'Internal review queue', sourceRefs: intentInput },
       { id: 'preview', description: 'Local preview', sourceRefs: intentInput }
-    ], questions: [{ question: 'Where should the workflow deliver or publish its result?', optionIds: ['review', 'preview'] }] }];
+    ], questions: [{ question: 'Where should the workflow deliver or publish its result?', optionIds: ['review', 'preview'] }],
+    clarification: { basis: 'proposed', questionIndex: 0,
+      target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Publication destination' } } }];
+  return result;
+}
+
+function textReply(draft) {
+  const { scopeRef, binding: { ref, revision } } = draft.questions.find(question => question.clarification).clarification;
+  return { clarification: { scopeRef, responses: [{ ref, revision, kind: 'input' }] } };
+}
+
+function resolvedReply(result, input, selectedOptionId) {
+  const { scopeRef, responses } = input.request.clarification ?? {};
+  result.turn.clarificationResults = (responses ?? []).map(({ ref, revision }) => ({
+    answerRef: { kind: 'answer', scopeRef, ref, revision }, status: 'resolved', selectedOptionId
+  }));
   return result;
 }
 
@@ -105,7 +120,7 @@ test('R-03 S03: unresolved publication offers a draft recommendation and custom 
     if (input.stage === 'intent' && input.request.input.startsWith('Prepare')) {
       deliveryDecision(result);
     }
-    return result;
+    return input.stage === 'intent' ? resolvedReply(result, input, 'review') : result;
   };
   const draft = await f.start({ goal: 'Prepare a delivery workflow' });
   assert.equal(draft.questions[0].id, 'execution-mode');
@@ -114,12 +129,12 @@ test('R-03 S03: unresolved publication offers a draft recommendation and custom 
   assert.equal(pending.choices.executionMode, 'standard');
   assert.equal(pending.candidate, null);
   assert.deepEqual(f.calls.map(call => call.stage), ['intent']);
-  assert.deepEqual(pending.questions.map(question => question.id), ['intent:publication-destination']);
+  assert.deepEqual(pending.questions.map(question => question.clarification.binding.issue.code), ['DELIVERY']);
   const [question] = pending.questions;
-  assert.deepEqual(question.options.map(({ value }) => value), ['keep-draft', 'review', 'preview', 'provide-details']);
+  assert.deepEqual(question.options.map(({ value }) => value), ['review', 'preview']);
   assert.equal(question.recommended, 'keep-draft');
   assert.equal(question.customAllowed, true);
-  const ready = await advance(f, pending, { input: 'Deliver the result to our approved internal review queue' });
+  const ready = await advance(f, pending, { input: 'Deliver the result to our approved internal review queue', ...textReply(pending) });
   assert.equal(ready.status, 'candidate-ready');
   assert.deepEqual(ready.questions, []);
   assert.equal(ready.savedReceipt, undefined);
@@ -281,9 +296,10 @@ test('Revising a rejected candidate preserves authorized dialogue and treats the
       return agentResult({ passed: false, findings: [finding] });
     }
     if (input.stage === 'intent' && phase === 'revise') {
-      assert.equal(input.request.baseline, undefined);
+      assert.deepEqual(input.request.baseline, intent.effective);
       assert.equal(input.request.context.currentDraft.draftId, draft.id);
-      assert(input.request.input.includes(goal) && input.request.input.includes(answer) && input.request.input.includes(revision));
+      assert.equal(input.request.input, revision);
+      assert.deepEqual(input.request.context.priorInputs, [goal, answer]);
       assert(!input.request.input.includes(finding) && !input.request.input.includes('review evidence only'));
     }
     if (input.prepared?.task.node.id === 'proposal' && phase === 'revise') {
@@ -296,12 +312,12 @@ test('Revising a rejected candidate preserves authorized dialogue and treats the
     if (input.stage === 'intent' && phase === 'initial') {
       deliveryDecision(result);
     }
-    return result;
+    return input.stage === 'intent' && phase === 'answer' ? resolvedReply(result, input, 'preview') : result;
   };
   const draft = await f.start({ goal });
   const pending = await advance(f, draft, { input: goal });
   phase = 'answer';
-  const rejected = await advance(f, pending, { input: answer, contextSnapshot: { binding: 'read-only' } });
+  const rejected = await advance(f, pending, { input: answer, contextSnapshot: { binding: 'read-only' }, ...textReply(pending) });
   assert.equal(rejected.status, 'needs-revision');
   assert.deepEqual(rejected.reviewRejection.findings, [{ message: finding, nodeIds: [] }]);
   const retained = await advance(f, rejected, { ...rejected.reviewRejection.actions[0], input: 'review evidence only' });
@@ -813,8 +829,9 @@ test('A one-sentence draft asks only the unresolved business decision and contin
   let answered = false;
   f.options.execution.request = async input => {
     if (input.stage === 'intent' && answered) {
-      assert.equal(input.request.baseline, undefined, 'A provisional model snapshot is not a user baseline');
-      assert.match(input.request.input, /Initial workflow request:\nReconcile inventory\n\nUser clarification 1:\nPut discrepancies in a local preview/);
+      assert.deepEqual(input.request.baseline, intent.effective);
+      assert.equal(input.request.input, 'Put discrepancies in a local preview');
+      assert.deepEqual(input.request.context.priorInputs, ['Reconcile inventory']);
       assert.deepEqual(input.request.context.currentDraft, { draftId: draft.id, operation: 'create', goal: 'Reconcile inventory' });
     }
     const task = input.prepared?.task;
@@ -888,12 +905,12 @@ test('A clarification with invalid Intent output resumes after restart using bot
       f.calls.push(input);
       throw error;
     }
-    return request(input);
+    return resolvedReply(await request(input), input, 'preview');
   };
   const draft = await f.start({ goal });
   const waiting = await advance(f, draft, { input: goal, turnId: 'z-initial' });
   assert.equal(waiting.status, 'needs-clarification');
-  const pending = await advance(f, waiting, { input: answer, contextSnapshot, turnId: 'a-answer' });
+  const pending = await advance(f, waiting, { input: answer, contextSnapshot, turnId: 'a-answer', ...textReply(waiting) });
   assert.equal(pending.status, 'needs-revision', JSON.stringify({ diagnostics: pending.diagnostics, dispatches: attempts.length }));
   assert.equal(pending.diagnostics[0].code, 'MODEL_OUTPUT_INVALID');
   assert.deepEqual(pending.diagnostics[0].intentViolations, expected);
@@ -909,16 +926,16 @@ test('A clarification with invalid Intent output resumes after restart using bot
     }
   } finally { db.close(); }
   assert.equal(pending.candidate, null);
-  assert.deepEqual(pending.questions, []);
+  assert.deepEqual(pending.questions, waiting.questions);
   assert.equal(attempts.length, 3);
-  assert.deepEqual(attempts[1], attempts[2]);
+  assert.deepEqual(attempts[1].clarification, attempts[2].clarification);
   assert.equal(attempts[1].baseline, undefined);
   await f.host.close({ mode: 'cancel' });
   const reopened = await createWorkflowAuthorHost(f.options);
   try {
     const now = await reopened.readDraft({ draftId: draft.id }, context);
     const ready = await reopened.advanceTurn({ draftId: draft.id, expectedStateVersion: now.stateVersion,
-      turnId: 'resume', input: 'Continue with my saved answer.' }, context);
+      turnId: 'resume', input: 'Continue with my saved answer.', ...textReply(now) }, context);
     const observed = attempts.at(-1);
     assert.equal(ready.status, 'candidate-ready', JSON.stringify(ready.diagnostics));
     assert.equal(ready.id, draft.id);
@@ -927,7 +944,8 @@ test('A clarification with invalid Intent output resumes after restart using bot
     assert.equal(observed.baseline, undefined);
     assert.deepEqual(observed.context.suppliedContext, contextSnapshot);
     assert.equal(observed.context.currentDraft.draftId, draft.id);
-    assert(observed.input.includes(goal) && observed.input.includes(answer));
+    assert.equal(observed.input, 'Continue with my saved answer.');
+    assert.deepEqual(observed.context.priorInputs, [goal, answer]);
     assert(!ready.approvalReceipt);
   } finally { await reopened.close({ mode: 'cancel' }); }
 });
@@ -986,11 +1004,11 @@ test('Malformed Plan output can exhaust repair and accept the exact same answer 
       f.calls.push(input);
       return agentResult({ rawText: JSON.stringify({ ...executableProposal, assumptions: ['Known Host fact'] }) });
     }
-    return request(input);
+    return input.stage === 'intent' ? resolvedReply(await request(input), input, 'preview') : request(input);
   };
   const draft = await f.start({ goal });
   const waiting = await advance(f, draft, { input: goal });
-  const pending = await advance(f, waiting, { input: answer });
+  const pending = await advance(f, waiting, { input: answer, ...textReply(waiting) });
   assert.equal(pending.status, 'needs-revision');
   assert.match(pending.diagnostics[0].message, /Plan assumptions must declare/);
   assert.equal(f.calls.filter(call => call.prepared?.task.node.id === 'plan-repair').length, 2);
@@ -1000,11 +1018,11 @@ test('Malformed Plan output can exhaust repair and accept the exact same answer 
   assert.equal(ready.status, 'candidate-ready');
   assert.equal(ready.id, draft.id);
   const intentCall = f.calls.filter(call => call.stage === 'intent').at(-1);
-  assert.equal(intentCall.request.baseline, undefined);
-  assert.equal(intentCall.request.input, `Initial workflow request:\n${goal}\n\nUser clarification 1:\n${answer}`);
+  assert.equal(intentCall.request.input, answer);
+  assert.deepEqual(intentCall.request.context.priorInputs, [goal]);
 });
 
-test('Clarification rechecks a grounded issue with missing options and asks for a concrete decision', async t => {
+test('An unbound diagnostic requires new evidence before a valid formal clarification can be asked', async t => {
   const f = await setup(t);
   const request = f.options.execution.request;
   const goal = 'Reconcile inventory';
@@ -1020,27 +1038,34 @@ test('Clarification rechecks a grounded issue with missing options and asks for 
       result.effective.unresolved = [result.issues[0].message];
       result.effective.coverage = 'partial';
     } else if (pass === 2) {
-      assert.deepEqual(input.request.context.recognitionFeedback, { businessQuestionUnverified: true });
-      assert.deepEqual(input.request.context.suppliedContext.suppliedContext, { 'unit/kind': 'items or boxes' });
-      const refs = [{ root: 'context', pointer: '/suppliedContext/suppliedContext/unit~1kind' }];
-      result.issues = [{ id: 'missing-units', category: 'missing', message: 'Units are unresolved.', sourceRefs: refs,
+      assert.equal(input.request.context.recognitionFeedback, undefined);
+      assert.deepEqual(input.request.context.suppliedContext, { 'unit/kind': 'items or boxes' });
+      const refs = [{ root: 'context', pointer: '/suppliedContext/unit~1kind' }];
+      result.issues = [{ id: 'missing-units', code: 'MISSING_UNITS', category: 'missing', message: 'Units are unresolved.', sourceRefs: refs,
         candidates: [{ id: 'items', description: 'Count individual items', sourceRefs: refs },
           { id: 'boxes', description: 'Count sealed boxes', sourceRefs: refs }],
-        questions: [{ question: 'Which unit should the workflow compare?', optionIds: ['items', 'boxes'] }] }];
+        questions: [{ question: 'Which unit should the workflow compare?', optionIds: ['items', 'boxes'] }],
+        clarification: { basis: 'proposed', questionIndex: 0,
+          target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Inventory unit' } } }];
       result.effective.unresolved = [result.issues[0].message];
       result.effective.coverage = 'partial';
     }
-    return result;
+    return resolvedReply(result, input, pass > 2 ? 'items' : 'preview');
   };
   const draft = await f.start({ goal });
   const waiting = await advance(f, draft, { input: goal });
-  const missing = await advance(f, waiting, { input: answer, contextSnapshot: { 'unit/kind': 'items or boxes' } });
+  const unbound = await advance(f, waiting, { input: answer, ...textReply(waiting) });
+  assert.equal(pass, 1);
+  assert.equal(unbound.status, 'needs-revision');
+  assert.deepEqual(unbound.questions, []);
+  assert.deepEqual(unbound.intentObservation.unresolved, ['Units are unresolved.']);
+  const missing = await advance(f, unbound, { input: 'The inventory may use two units.', contextSnapshot: { 'unit/kind': 'items or boxes' } });
   assert.equal(pass, 2);
   assert.equal(missing.status, 'needs-clarification');
-  assert.deepEqual(missing.questions.map(question => [question.id, question.question]),
-    [['intent:missing-units', 'Which unit should the workflow compare?']]);
+  assert.deepEqual(missing.questions.map(question => [question.clarification.binding.issue.code, question.question]),
+    [['MISSING_UNITS', 'Which unit should the workflow compare?']]);
   assert(missing.questions[0].options.some(option => option.value === 'items'));
-  const ready = await advance(f, missing, { input: 'items' });
+  const ready = await advance(f, missing, { input: 'items', ...textReply(missing) });
   assert.equal(ready.status, 'candidate-ready');
   assert.equal(ready.id, draft.id);
 });
@@ -1089,15 +1114,15 @@ test('Clarifying a creation with a caller-supplied Intent baseline keeps the ame
       assert.deepEqual(input.request.baseline, intent.effective);
       return provisional;
     }
-    assert.deepEqual(input.request.baseline, provisional.effective);
+    assert.deepEqual(input.request.baseline, intent.effective);
     assert.equal(input.request.input, 'Deliver to the approved local preview');
     assert.equal(input.request.context?.currentDraft, undefined);
-    return result;
+    return resolvedReply(result, input, 'preview');
   };
   const draft = await f.start();
   const waiting = await advance(f, draft, { baseline: intent.effective, baselineId: 'supplied-by-host' });
   assert.equal(waiting.status, 'needs-clarification');
-  const ready = await advance(f, waiting, { input: 'Deliver to the approved local preview' });
+  const ready = await advance(f, waiting, { input: 'Deliver to the approved local preview', ...textReply(waiting) });
   assert.equal(ready.id, draft.id);
   assert.equal(ready.status, 'candidate-ready');
   assert.equal(ready.plan.sourceHash, undefined);

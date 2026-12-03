@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fixture, context, intent, proposal, source } from './author-host-fixture.mjs';
+import { fixture, context, intent, proposal, source, textIntent } from './author-host-fixture.mjs';
 import { createApiAgentAdapter, createWorkflowAuthorHost } from '../../dist/host.mjs';
 import { createTurnPorts, newTurnBudget, budgetPolicy, jsonBytes } from '../../src/author/host-budget.mjs';
 import { authorInput } from '../../src/author/host-target.mjs';
@@ -101,7 +101,7 @@ test('I4 S45/S93/S94/S97: actual API adapter 429 retries charge each real guarde
   f.options.execution.createSession = async ports => {
     const adapter = createApiAgentAdapter({ scope: 'test', model: 'controlled-protocol-fixture', request: ports.request,
       retryDelaysMs: [0], limits: { maxTotalTokens: 100 } });
-    return { intentRuntime: { parse: input => ports.request({ stage: 'intent', input }) }, runtime: { validateResult: () => [],
+    return { intentRuntime: { parse: async input => textIntent(await ports.request({ stage: 'intent', input }), input) }, runtime: { validateResult: () => [],
       async runAgentTask(prepared, hostContext) { const result = await adapter.runAgentTask(prepared, hostContext);
         if (result.status === 'succeeded') observed.add(prepared.task.execution.requestId); return result; } } };
   };

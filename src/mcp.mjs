@@ -194,15 +194,24 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
         ...(executionMode ? { executionMode } : {}), ...(workflowUi ? { includeSource: false } :
           includeSource === undefined ? {} : { includeSource }) } }, requestContext, ctx.signal));
   });
+  const answerIdentity = { ref: id, revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) };
+  const reply = z.object({ scopeRef: id, responses: z.array(z.discriminatedUnion('kind', [
+    z.object({ ...answerIdentity, kind: z.literal('input') }).strict(),
+    z.object({ ...answerIdentity, kind: z.literal('choice'), optionId: id }).strict(),
+    z.object({ ...answerIdentity, kind: z.literal('value'), value: z.json() }).strict(),
+    z.object({ ...answerIdentity, kind: z.literal('decline') }).strict()
+  ])).min(1) }).strict();
   const turn = z.object({
-    draftId: id, turnId: id, expectedStateVersion: z.number().int().positive(), input: z.string().min(1).max(maxBytes),
+    draftId: id, turnId: id, expectedStateVersion: z.number().int().positive(), input: z.string().min(1).max(maxBytes).regex(/\S/u).optional(),
     kind: z.enum(['authoring', 'review-only', 'retry']).optional(), retryRef: id.optional(),
     candidateHash: hash.optional(), confirmedPlanHash: hash.optional(),
-    reconfirmIntentBaseline: z.boolean().optional(),
+    clarification: reply.optional(),
     useCapabilityGraph: z.boolean().optional().describe('Request authorized capability discovery before planning when the task needs it.'),
     choices: z.object({ executionMode: z.enum(workflowExecutionModes).optional() }).strict().optional(),
     target: z.object({ name: id.optional(), version: id.optional() }).strict().optional()
-  }).strict().refine(value => (value.kind === 'retry') === Boolean(value.retryRef), 'A retry requires its exact retryRef');
+  }).strict().refine(value => (value.kind === 'retry') === Boolean(value.retryRef), 'A retry requires its exact retryRef')
+    .refine(value => value.input !== undefined || value.clarification?.responses.every(response => response.kind !== 'input'),
+      'Provide real input or a structured clarification reply');
   const material = z.object({ id, title: z.string().trim().min(1).max(160), content: z.string().min(1).max(12000) });
   const materialSources = z.array(z.discriminatedUnion('kind', [
     material.extend({ kind: z.literal('text') }).strict(),
@@ -210,7 +219,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     z.object({ kind: z.literal('design'), ref: id, sha256: hash, groupId: id.optional() }).strict()
   ])).min(1).max(6);
   const sourceOptions = workflowUi?.authoringMaterials ? { sources: materialSources.optional() } : {};
-  tool('flowkit_prepare_workflow', 'Prepare a reviewable Workflow Skill candidate. An accepted turn can be read by draft ID after disconnect.',
+  tool('flowkit_prepare_workflow', 'Prepare a reviewable Workflow Skill candidate or settle an exact clarification reply. A structured reply without input settles locally and does not prepare a candidate. An accepted turn can be read by draft ID after disconnect.',
     { collectionId: id, ...(workflowUi ? { inputRef: id.optional(), turn: turn.optional() } : { inputRef: id }), ...sourceOptions },
     async ({ collectionId, inputRef, turn, sources }, { signal }) => {
       signal.throwIfAborted();

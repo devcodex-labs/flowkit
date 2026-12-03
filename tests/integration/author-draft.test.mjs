@@ -25,9 +25,10 @@ test('Intent bridge retains explicit baseline, effective constraints, unresolved
   const old = { id: 'keep-api', kind: 'prohibition', text: 'Do not change the API', scope: { type: 'global' } };
   const context = { project: 'team/repo' };
   const baseline = { intents: [], constraints: [old] };
-  const intended = { effective: { intents: [{ id: 'workflow', goal: 'Deliver login', understanding: 'clear',
+  const intended = { schemaVersion: '3.0', status: 'partial', input: draft.goal,
+    effective: { schemaVersion: '3.0', intents: [{ id: 'workflow', goal: 'Deliver login', understanding: 'clear',
     constraints: [], children: [] }], constraints: [old], relations: [], unresolved: ['delivery-target'], coverage: 'partial' },
-  turn: { facts: {}, changes: [{ effect: 'conditional', operation: 'withdraw', conditionId: 'condition',
+  turn: { kind: 'amendment', normalizedInput: draft.goal, clarificationResults: [], facts: {}, changes: [{ effect: 'conditional', operation: 'withdraw', conditionId: 'condition',
     target: { kind: 'constraint', id: 'keep-api' }, sourceRefs: [source] }] },
   issues: [{ id: 'delivery-target' }], fieldResults: [], inferences: [{ target: 'mode', candidate: 'standard' }],
   evidence: [{ target: '/effective/constraints/0', sourceRefs: [source] }] };

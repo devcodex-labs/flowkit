@@ -7,8 +7,10 @@ const context = { namespace: 'installed', principalId: 'user', sessionId: 'local
 const hash = 'sha256:' + 'a'.repeat(64);
 const plan = { entryNodeId: 'done', nodes: [{ id: 'done', kind: 'terminal' }], edges: [],
   coverage: [{ intentId: 'goal', status: 'covered', coveredBy: ['done'] }] };
-const intent = { effective: { intents: [{ id: 'goal', goal: 'Done', children: [], constraints: [] }],
-  constraints: [], coverage: 'complete', relations: [], unresolved: [] }, turn: { changes: [], facts: {} }, issues: [], inferences: [] };
+const intent = { schemaVersion: '3.0', status: 'complete', input: 'Done',
+  effective: { schemaVersion: '3.0', scope: 'current_request', intents: [{ id: 'goal', goal: 'Done', children: [], constraints: [] }],
+    constraints: [], coverage: 'complete', relations: [], unresolved: [] },
+  turn: { kind: 'request', normalizedInput: 'Done', changes: [], facts: {}, clarificationResults: [] }, issues: [], inferences: [], fieldResults: [] };
 const host = await createWorkflowAuthorHost({ namespace: 'installed', storageFile: 'installed-author.sqlite', collectionIds: ['team'],
   capacity: { maxPhysicalExecutions: 2, maxDrafts: 16, maxDraftBytes: 1048576, maxRetainedDraftBytes: 8388608, maxReceiptBytes: 8388608, maxTurnsPerDraft: 32 },
   hostProfile: { id: 'controlled-installed-fixture', digest: hash }, defaults: { executionMode: 'standard' },

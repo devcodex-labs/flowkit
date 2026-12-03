@@ -29,9 +29,11 @@ export default defineWorkflow({id:'demo',version:'1.0.0',name:'Demo',nodes:[acti
       if (input.prepared && controls.barrier) await controls.barrier;
       if (input.intent) {
         const unresolved = controls.intentIssue?.message ?? controls.intentGap;
-        return { effective: { intents: [{ id: 'inspect', goal: 'Inspect', children: [], constraints: [] }],
+        return { schemaVersion: '3.0', status: 'complete', input: input.intent.input,
+        effective: { schemaVersion: '3.0', scope: 'current_request', intents: [{ id: 'inspect', goal: 'Inspect', children: [], constraints: [] }],
           constraints: [], relations: [], coverage: unresolved ? 'partial' : 'complete', unresolved: unresolved ? [unresolved] : [] },
-        turn: { changes: [], facts: {} }, issues: controls.intentIssue ? [controls.intentIssue] : [], inferences: [] };
+        turn: { kind: 'request', normalizedInput: input.intent.input, changes: [], facts: {}, clarificationResults: [] },
+        issues: controls.intentIssue ? [controls.intentIssue] : [], inferences: [], fieldResults: [] };
       }
       const id = input.prepared.task.node.id;
       const proposal = { entryNodeId:'work', nodes:[{id:'work',kind:'action'},{id:'done',kind:'terminal'}],

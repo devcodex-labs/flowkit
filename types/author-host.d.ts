@@ -1,6 +1,10 @@
+/// <reference types="node" />
+
 import type { AgentExecutionResult, Diagnostic, ModelSizeDiagnostic, PreparedAgentTask, HostPreparationContext, Runtime } from './index.js';
 import type { FlowkitMcpOptions } from './mcp.js';
 import type { DescriptionRef, JsonSchemaObject, JsonValue, ObjectSchema } from './dsl.js';
+import type { Basis, Binding, ClarificationResult, EffectiveIntentSnapshot, FieldResult, IntentIssue, IntentParseRequest,
+  IntentResult, JsonObject, LocalAnswerResult, Response as IntentResponse, StructuredResponse } from '@devcodex/intent-runtime';
 
 /** Host-authenticated request grants. Namespace, principal and workspace are stable operation identity;
  * session and authorization snapshot identify the current connection/grants, not a new operation. */
@@ -71,7 +75,11 @@ type AuthorIntentViolationRule = 'STRUCTURE' | 'MISSING_REQUIRED' | 'TYPE_MISMAT
   'REFERENCE_NOT_FOUND' | 'SOURCE_INVALID' | 'FIELD_OWNERSHIP' | 'SEMANTIC_INVARIANT';
 export interface AuthorDraftView {
   id: string; namespace: string; storeId: string; collectionId: string; stateVersion: number; contentRevision: number; contentHash: string;
-  status: string; goal: string; choices: AuthorChoices; questions: Array<{ id: string; question: string; options: unknown[]; recommended: string; customAllowed?: boolean }>;
+  status: string; goal: string; choices: AuthorChoices; questions: Array<{ id: string; question: string; options: unknown[]; recommended: string; customAllowed?: boolean;
+    clarification?: { scopeRef: string; binding: Binding; basis: Basis; questionIndex: number } }>;
+  clarificationResults?: ClarificationResult[];
+  intentObservation?: { coverage: EffectiveIntentSnapshot['coverage']; unresolved: string[]; issues: IntentIssue[] };
+  localAnswer?: { status: 'complete' | 'partial'; effective: EffectiveIntentSnapshot; fieldResults: FieldResult[]; issues: IntentIssue[]; facts: JsonObject };
   candidate?: AuthorCandidate | null; previousHash: string | null;
   reviewReceipt?: { qualified: boolean; reviewRef: string; candidateHash: string; [key: string]: unknown } | null;
   reviewRejection?: AuthorReviewRejection;
@@ -148,7 +156,8 @@ export interface AuthorHostOptions {
     /** Intent request.context may contain Host-bound revision evidence and separate supplied context. Both are model evidence. */
     createSession(ports: AuthorGuardedPorts, context: { signal: AbortSignal; requestContext: AuthorRequestContext; draftId: string; turnId: string; attemptId: string;
       budget: Readonly<Omit<AuthorBudgetPolicy, 'durationMs'>> }):
-      Promise<{ intentRuntime: { parse(input: unknown, options?: { signal?: AbortSignal }): Promise<unknown> };
+      Promise<{ intentRuntime: { parse(input: IntentParseRequest, options?: { signal?: AbortSignal }):
+          Promise<IntentResult | { kind: 'local_result'; result: LocalAnswerResult }> };
         runtime: Pick<Runtime, 'validateResult'> & { runAgentTask(task: PreparedAgentTask, context: HostPreparationContext): Promise<AgentExecutionResult>; [key: string]: unknown } }>;
   };
   authorization: {
@@ -218,16 +227,22 @@ export interface AuthorTargetRef { collectionId: string; skillId: string; baseAr
 export interface AuthorStartInput { collectionId: string; requestId: string; goal: string; choices?: AuthorChoices;
   /** Workflow Skill metadata. An omitted description is derived for creation or read from the verified Skill for updates and imports. */
   target?: Partial<AuthorTarget>; operation?: 'create' | 'update' | 'import'; targetRef?: AuthorTargetRef; importSource?: { sourceRef: string; mode: 'new-collection' | 'migration' } }
-export interface AuthorTurnInput {
-  draftId: string; expectedStateVersion: number; turnId: string; input: string; kind?: 'authoring' | 'review-only' | 'retry';
+interface AuthorTurnIdentity {
+  draftId: string; expectedStateVersion: number; turnId: string;
   candidateHash?: string;
-  choices?: AuthorChoices; contextSnapshot?: unknown; baseline?: unknown; baselineId?: string; confirmedConstraintIds?: string[];
-  safetyPolicies?: Array<{ nodeId: string; policyRef: string }>; retryRef?: string;
-  confirmedPlanHash?: string;
-  reconfirmIntentBaseline?: boolean;
-  useCapabilityGraph?: boolean;
-  target?: Partial<AuthorTarget>;
+  contextSnapshot?: unknown;
+  retryRef?: string;
 }
+export type AuthorTurnInput = AuthorTurnIdentity & ({
+  input: string; kind?: 'authoring' | 'review-only' | 'retry';
+  clarification?: { scopeRef: string; responses: [IntentResponse, ...IntentResponse[]] };
+  choices?: AuthorChoices; baseline?: EffectiveIntentSnapshot; baselineId?: string; confirmedConstraintIds?: string[];
+  safetyPolicies?: Array<{ nodeId: string; policyRef: string }>; confirmedPlanHash?: string;
+  useCapabilityGraph?: boolean; target?: Partial<AuthorTarget>;
+} | {
+  input?: never; kind?: 'authoring' | 'retry';
+  clarification: { scopeRef: string; responses: [StructuredResponse, ...StructuredResponse[]] };
+});
 export interface AuthorCandidateIdentity { draftId: string; candidateHash: string; previousHash: string | null }
 export interface AuthorApprovalInput extends AuthorCandidateIdentity { expectedStateVersion: number; reviewRef: string; approvalRef: string }
 export interface AuthorPublicationInput extends AuthorApprovalInput { publicationId: string }

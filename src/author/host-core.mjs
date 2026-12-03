@@ -18,6 +18,7 @@ import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
+import { intentQuestion, intentResultForRequest, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
 function userIntentSource({ root, pointer }, context, suppliedPath, pureUserContext) {
@@ -33,43 +34,6 @@ function userIntentSource({ root, pointer }, context, suppliedPath, pureUserCont
     value = value[key];
   }
   return value != null;
-}
-
-function clarificationQuestions(draft, issues, answered) {
-  const questions = draft.questions.filter(({ id }) =>
-    id === 'execution-mode' && !draft.choices.executionMode ||
-    id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
-  const shown = new Set();
-  for (const issue of issues) {
-    const questionId = `intent:${issue.id}`;
-    if (answered.has(questionId)) continue;
-    for (const { question, optionIds } of issue.questions ?? []) {
-      if (typeof question !== 'string' || !question.trim() || shown.has(question.trim())) continue;
-      // The official SDK omits optionIds for an open question.
-      const open = issue.category === 'missing' &&
-        (optionIds === undefined || Array.isArray(optionIds) && optionIds.length === 0) &&
-        (issue.candidates === undefined || Array.isArray(issue.candidates) && issue.candidates.length === 0);
-      if (!open && !Array.isArray(optionIds)) continue;
-      const options = (optionIds ?? []).map(value => {
-        const candidate = issue.candidates?.find(item => item.id === value);
-        return candidate && typeof value === 'string' && value.trim() &&
-          !['keep-draft', 'provide-details', 'clarify', 'revise'].includes(value) &&
-          typeof candidate.description === 'string' && candidate.description.trim() &&
-          { value, label: candidate.description, reason: 'Use this option for the current decision.' };
-      });
-      if (!open && (options.length < 2 || options.some(option => !option) ||
-        new Set(options.map(option => option.value)).size !== options.length ||
-        new Set(options.map(option => option.label.trim())).size !== options.length)) continue;
-      shown.add(question.trim());
-      questions.push({ id: questionId, question, options: [
-        { value: 'keep-draft', label: 'Keep this as a draft', reason: 'Wait for this decision before generating the workflow.' },
-        ...options,
-        { value: 'provide-details', label: 'Specify the expected behavior', reason: 'Use the details you provide in the next turn.' }
-      ], recommended: 'keep-draft', customAllowed: true });
-      break;
-    }
-  }
-  return questions;
 }
 
 function revisionIntentEvidence(draft, turn) {
@@ -143,11 +107,29 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   }
   const execution = options.execution;
   if (typeof execution?.createSession !== 'function') throw authorError('author-executor', 'An independently responsive Host execution session is required');
-  const session = await execution.createSession(Object.freeze({ request: ports.request, tool: ports.tool, io: ports.io }),
+  const localAnswer = turn.request.input === undefined;
+  const noDispatch = () => { throw authorError('FKA_INTENT_RESULT_INVALID', 'Local clarification cannot dispatch Host work'); };
+  const session = await execution.createSession(Object.freeze(localAnswer ?
+    { request: noDispatch, tool: noDispatch, io: noDispatch } : { request: ports.request, tool: ports.tool, io: ports.io }),
     { signal, requestContext, draftId: draft.id, turnId: turn.turnId, attemptId: turn.attemptId,
       budget: Object.freeze({ ...turn.budget.limits }) });
   if (!session?.intentRuntime?.parse || !session.runtime?.runAgentTask || !session.runtime?.validateResult) {
     throw authorError('author-executor', 'Session requires Intent Runtime, TaskV2 execution and result validation');
+  }
+  if (localAnswer) {
+    const clarification = turn.intentClarification;
+    const baseline = draft.intentBaseline;
+    const context = turn.request.contextSnapshot;
+    const pending = Promise.resolve().then(() => session.intentRuntime.parse({ clarification,
+      ...(baseline === undefined ? {} : { baseline }), ...(context == null ? {} : { context }),
+      output: { evidence: true, suggestions: false } }, { signal }));
+    track(pending);
+    const result = intentResultForRequest(await during(signal, () => pending), undefined, clarification);
+    const receipts = result.turn.clarificationResults;
+    const questions = unansweredIntentQuestions(draft.questions, receipts);
+    return { outcome: questions.length ? 'needs-clarification' : 'needs-revision', coreIdentity: options.coreIdentity,
+      intentBaseline: result.effective, state: { questions, clarificationResults: receipts,
+        localAnswer: { status: result.status, fieldResults: result.fieldResults, issues: result.issues, facts: result.turn.facts } } };
   }
   let graphBinding;
   function boundGraph() {
@@ -170,7 +152,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   }
   let intentBaseline = resume?.intentBaseline ?? draft.intentBaseline;
   const author = createWorkflowAuthor({ intentRuntime: { async parse(...args) {
-    const result = await session.intentRuntime.parse(...args);
+    const result = intentResultForRequest(await session.intentRuntime.parse(...args), args[0].input, args[0].clarification);
     intentBaseline = JSON.parse(JSON.stringify(result.effective));
     return result;
   } }, capabilityGraph: graph,
@@ -212,7 +194,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
   const deadlineMs = turn.budget.deadlineMs === undefined ? policy.deadlineMs :
     Math.min(policy.deadlineMs ?? turn.budget.deadlineMs, turn.budget.deadlineMs);
   const supportsNodeOptions = ['standard', 'interactive-p0-b', 'interactive-p1', 'interactive-p2'].includes(draft.choices.executionMode);
-  const answered = new Set(turn.answeredQuestionIds);
+  const answeredPlanQuestions = new Set(turn.answeredPlanQuestionIds);
   const question = (id, text, values = ['clarify', 'revise']) => ({ id, question: text,
     options: values.map(value => ({ value, label: String(value) })), recommended: values[0], customAllowed: true });
   const clarify = (message, questions, code = 'author-resource') => Object.assign(authorError(code, message), { outcome: 'needs-clarification', questions });
@@ -401,12 +383,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     },
     async parseIntent(ctx) {
       const authorization = { ...turn.reviewAuthorization, ...turn.request };
-      const reconfirmBaseline = turn.request.reconfirmIntentBaseline === true;
-      if (reconfirmBaseline) {
-        delete authorization.baseline;
-        delete authorization.baselineId;
-      }
-      if ((reconfirmBaseline || Object.hasOwn(turn.request, 'baseline')) && !Object.hasOwn(turn.request, 'confirmedConstraintIds')) {
+      if (Object.hasOwn(turn.request, 'baseline') && !Object.hasOwn(turn.request, 'confirmedConstraintIds')) {
         delete authorization.confirmedConstraintIds;
       }
       ctx.state.authorizedRequest = structuredClone(authorization);
@@ -419,7 +396,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       if (supportsNodeOptions && options.useNodeOptionsForNewDrafts && draft.operation !== 'import' && !draft.candidate) {
         ctx.state.authorizedRequest.planSource = 'node-options';
       }
-      let input = turn.request.input;
+      const input = turn.request.input;
       let context = turn.request.contextSnapshot;
       if (context === null && draft.documentWork) {
         documentFailure = Object.assign(authorError('FKA_MATERIAL_UNAVAILABLE', 'Reauthorize the exact document before continuing this draft'),
@@ -428,14 +405,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       }
       let draftContext;
       if (continuation) {
-        const previous = draft.authorizedRequest;
-        // Old in-flight turns have the continuation flag but no saved dialogue.
-        const draftInputs = turn.draftInputs ?? [...(previous.draftInputs ??
-          (draft.goal === previous.input ? [draft.goal] : [draft.goal, previous.input])), input];
-        const followUp = turn.reviewRevision ? 'User follow-up ' : 'User clarification ';
-        input = draftInputs.map((value, index) => `${index === 0 ? 'Initial workflow request' : followUp + index}:\n${value}`).join('\n\n');
-        context ??= turn.draftContextSnapshot ?? previous?.contextSnapshot;
-        ctx.state.authorizedRequest.draftInputs = draftInputs;
+        context ??= turn.draftContextSnapshot;
+        ctx.state.authorizedRequest.draftInputs = turn.draftInputs;
         ctx.state.authorizedRequest.contextSnapshot = context ?? null;
         draftContext = { draftId: draft.id, operation: draft.operation, goal: draft.goal };
         ctx.state.authorizedRequest.currentDraft = draftContext;
@@ -452,28 +423,29 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         Object.assign(ctx.state, { effectiveIntent, intentChanges, baselineEvidence, questions });
         return;
       }
-      let baseline = Object.hasOwn(authorization, 'baseline') ? authorization.baseline : draft.intentBaseline;
-      if (reconfirmBaseline || (continuation && !session.intentRuntime.usesOfficialIntent && !Object.hasOwn(authorization, 'baseline'))) {
-        baseline = undefined;
-      }
+      // Root proposals have a binding and user history, but no established baseline owner.
+      // Retaining a provisional baseline here would make its previous coverage a floor for every text answer.
+      const bindings = turn.intentClarification?.bindings ?? [];
+      const rootReplies = turn.intentClarification?.responses.length && bindings.every(({ target }) =>
+        target.kind === 'proposedValue' && target.owner.kind === 'root');
+      const baseline = Object.hasOwn(authorization, 'baseline') ? authorization.baseline :
+        rootReplies && draft.intentBaseline?.coverage !== 'complete' ? draft.authorizedRequest?.baseline : draft.intentBaseline;
       const suppliedContext = context;
       let suppliedPath = '';
-      if (reconfirmBaseline) {
-        context = { suppliedContext: context, priorIntentInterpretation: draft.intentBaselineReview?.baseline ?? draft.intentBaseline,
-          initialRequest: draft.goal };
-        suppliedPath += '/suppliedContext';
-      }
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
       const revisionEvidence = revisionIntentEvidence(draft, turn);
       const intentContext = draftContext || context != null ? {
         ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
+        ...(draftContext && turn.draftInputs.length > 1 ? { priorInputs: turn.draftInputs.slice(0, -1) } : {}),
         suppliedContext: context ?? null
       } : context;
       if (intentContext != null) suppliedPath = '/suppliedContext' + suppliedPath;
       if (trustedContracts.length) suppliedPath = '/suppliedContext' + suppliedPath;
       const request = { input,
         context: trustedContracts.length ? { suppliedContext: intentContext ?? null, hostExecutionContracts: trustedContracts } : intentContext,
-        baseline, baselineId: baseline === undefined ? undefined : authorization.baselineId ?? authorIdentity(baseline),
+        clarification: turn.intentClarification,
+        baseline, baselineId: baseline === undefined ? undefined : authorization.baselineId ??
+          (baseline === draft.authorizedRequest?.baseline ? draft.authorizedRequest.baselineId : authorIdentity(baseline)),
         confirmedConstraintIds: authorization.confirmedConstraintIds, signal };
       for (let attempt = 0; attempt <= 1; attempt++) {
         try {
@@ -481,17 +453,26 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           // A root reference is equivalent only when the Host envelope contains user material alone.
           const pureUserContext = !documentWork && suppliedContext != null && suppliedPath === '/suppliedContext' &&
             request.context.suppliedContext === suppliedContext && Object.keys(request.context).length === 1;
-          const businessIssues = intent.issues.filter(issue => typeof issue.id === 'string' && issue.id.trim() &&
-            ['ambiguity', 'missing', 'conflict'].includes(issue.category) &&
-            issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext)));
-          const questions = clarificationQuestions(draft, businessIssues, answered);
-          const complete = intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length;
+          const receipts = intent.clarificationResults;
+          const questions = unansweredIntentQuestions(draft.questions, receipts).filter(({ id, clarification }) =>
+            clarification || id === 'execution-mode' && !draft.choices.executionMode ||
+            id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
+          for (const issue of intent.issues) {
+            if (!issue.clarification || issue.category === 'context' ||
+              !issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext))) continue;
+            const question = intentQuestion(issue, draft.id);
+            if (question) questions.push(question);
+          }
+          const complete = intent.coverage === 'complete' && !intent.issues.length && !intent.unresolved.length &&
+            !questions.some(question => question.clarification) && receipts.every(receipt => receipt.status === 'resolved');
           const contextIssue = intent.issues.some(issue => issue.category === 'context');
+          const intentObservation = { coverage: intent.coverage, unresolved: intent.unresolved, issues: intent.issues };
+          const blocked = { ...(revisionEvidence ? {} : { intentObservation }), clarificationResults: receipts, questions };
           if (questions.length && revisionEvidence) {
             // A question during revision must retain the rejected candidate and its original Plan.
-            throw clarify(contextIssue ? 'A business decision and an unverified Intent context issue remain.' :
+            throw Object.assign(clarify(contextIssue ? 'A business decision and an unverified Intent context issue remain.' :
               'A decision is required before revising the candidate.', questions,
-            contextIssue ? 'FKA_INTENT_CONTEXT_UNVERIFIED' : 'FKA_INTENT_DECISION_REQUIRED');
+            contextIssue ? 'FKA_INTENT_CONTEXT_UNVERIFIED' : 'FKA_INTENT_DECISION_REQUIRED'), blocked);
           }
           if (questions.length || complete) {
             ctx.state.effectiveIntent = intent;
@@ -500,34 +481,20 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
           }
           if (contextIssue) throw Object.assign(authorError('FKA_INTENT_CONTEXT_UNVERIFIED',
             'Intent reported a context gap without a verified business question. The available materials did not establish complete intent.'),
-          { outcome: 'needs-revision' });
-          if (continuation && !attempt && businessIssues.some(issue => !answered.has(`intent:${issue.id}`))) {
-            ports.retryIntentOutput();
-            request.context = { suppliedContext: request.context ?? null, recognitionFeedback: { businessQuestionUnverified: true } };
-            suppliedPath = '/suppliedContext' + suppliedPath;
-            continue;
-          }
+          { outcome: 'needs-revision', ...blocked });
           throw Object.assign(authorError('FKA_INTENT_CLARIFICATION_UNVERIFIED',
             'Intent is incomplete and no unanswered business decision could be verified from the supplied evidence.'),
-          { outcome: 'needs-revision' });
+          { outcome: 'needs-revision', ...blocked });
         } catch (error) {
-          if (baseline !== undefined && session.intentRuntime.usesOfficialIntent &&
+          if (baseline !== undefined &&
               error.code === 'INPUT_INVALID' && error.stage === 'input' && error.details?.path === '/baseline') {
-            if (Object.hasOwn(turn.request, 'baseline')) {
-              throw Object.assign(authorError('FKA_INTENT_BASELINE_INVALID',
-                'Submit a valid Intent baseline and ID together, or omit both to use the draft baseline.'), {
-                outcome: 'needs-revision', cause: error
-              });
-            }
-            throw Object.assign(authorError('FKA_INTENT_BASELINE_REVIEW_REQUIRED',
-              'This draft has an older Intent baseline. Start a new authoring turn with reconfirmIntentBaseline after reviewing the original request.'), {
-              outcome: 'needs-revision', pendingIntentBaseline: baseline, cause: error
-            });
+            throw Object.assign(authorError('FKA_INTENT_BASELINE_INVALID', 'The supplied or retained Intent baseline is invalid for the current contract.'),
+              { outcome: 'needs-revision', cause: error });
           }
           if (!mayRepairIntentOutput || !isIntentModelOutputError(error)) throw error;
           ports.retryIntentOutput(error);
           if (!attempt) {
-            if (session.intentRuntime.usesOfficialIntent && Array.isArray(error.details?.violations)) {
+            if (Array.isArray(error.details?.violations)) {
               request.context = { suppliedContext: request.context ?? null, recognitionFeedback: error.details.violations };
               suppliedPath = '/suppliedContext' + suppliedPath;
             }
@@ -669,7 +636,7 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
         const declaredDecisions = (proposal.unresolvedIssues ?? []).filter(item => item.blocking);
         const assumedDecision = (proposal.assumptions ?? []).some(item => item.requiresConfirmation);
         if (continuation && !ctx.state.confirmedPlan &&
-          (assumedDecision || declaredDecisions.some(issue => answered.has(issue.id) || !concretePlanDecision(issue)))) {
+          (assumedDecision || declaredDecisions.some(issue => answeredPlanQuestions.has(issue.id) || !concretePlanDecision(issue)))) {
           ctx.state.planDiagnostics = [{ code: 'FKA_PLAN_DECISION_UNVERIFIED',
             message: 'Use known choices and Host facts. For a still-missing business decision, supply a distinct question, concrete options with reasons, and a recommendation. Keep already-answered decisions out of blocking issues.' }];
           return;
@@ -926,6 +893,8 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     async runVerification(name, _label, { state: value }) {
       ports.check();
       const ready = { intentReady: () => value.effectiveIntent.coverage === 'complete' && !value.effectiveIntent.issues.length &&
+          !value.questions.some(question => question.clarification) &&
+          value.effectiveIntent.clarificationResults.every(receipt => receipt.status === 'resolved') &&
           !value.effectiveIntent.unresolved.length && !!draft.choices.executionMode &&
           !(draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version),
         planValid: () => !!value.currentPlan && !value.planDiagnostics.length, planReady: () => value.currentPlan.status === 'ready-for-dsl',
@@ -946,7 +915,12 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
     // terminal. Preserve the explicit technical recovery state in the Host.
     if (documentFailure) throw documentFailure;
     if (result.error?.size || ['needs-clarification', 'needs-revision'].includes(result.error?.outcome) ||
-        resume && result.error) throw result.error;
+        resume && result.error) {
+      if (result.state?.effectiveIntent?.clarificationResults.length && !result.error.clarificationResults) {
+        result.error.clarificationResults = result.state.effectiveIntent.clarificationResults;
+      }
+      throw result.error;
+    }
     ports.check(result.error);
     if (documentWork) {
       result.state.documentSource = documentWork.manifest;

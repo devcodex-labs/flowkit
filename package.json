@@ -78,6 +78,7 @@
     "docs:private-package": "node scripts/docs/check-public-package.mjs"
   },
   "dependencies": {
+    "@devcodex/intent-runtime": "3.0.0",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.4.0",
     "acorn": "8.19.0",
@@ -85,8 +86,8 @@
   },
   "devDependencies": {
     "@devcodex/capability-graph": "2.2.0",
-    "@devcodex/intent-runtime": "2.0.4",
     "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "22.13.0",
     "playwright": "1.65.1",
     "schema-dsl": "3.0.4",
     "tar": "8.0.4",

@@ -13,8 +13,11 @@ export async function runAuthorExample() {
     authorizedCollections: ['team'], authorizationSnapshotRef: 'fixture-only-policy' };
   const plan = { entryNodeId: 'inspect', nodes: [{ id: 'inspect', kind: 'action' }, { id: 'done', kind: 'terminal' }],
     edges: [{ from: 'inspect', to: 'done', kind: 'control' }], coverage: [{ intentId: 'goal', status: 'covered', coveredBy: ['inspect'] }] };
-  const intent = { effective: { intents: [{ id: 'goal', goal: 'Inspect', understanding: 'clear', children: [], constraints: [] }],
-    constraints: [], relations: [], coverage: 'complete', unresolved: [] }, turn: { changes: [], facts: {} }, issues: [], inferences: [], evidence: [] };
+  const intent = { schemaVersion: '3.0', status: 'complete', input: 'Inspect',
+    effective: { schemaVersion: '3.0', scope: 'current_request', intents: [{ id: 'goal', goal: 'Inspect', understanding: 'clear', children: [], constraints: [] }],
+      constraints: [], relations: [], coverage: 'complete', unresolved: [] },
+    turn: { kind: 'request', normalizedInput: 'Inspect', changes: [], facts: {}, clarificationResults: [] },
+    issues: [], inferences: [], evidence: [], fieldResults: [] };
   const source = `import {defineWorkflow,action,terminal} from '@devcodex-labs/flowkit/dsl';
 export default defineWorkflow({id:'example',version:'1.0.0',name:'Inspect',nodes:[
 action('inspect',{name:'Inspect',action:'inspect',next:'done'}),terminal('done',{name:'Done',status:'succeeded'})]});`;

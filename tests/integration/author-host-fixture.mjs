@@ -11,8 +11,13 @@ export const executableProposal = { ...proposal, edges: [], nodes: [
   { id: 'work', kind: 'action', name: 'Work', options: { action: 'inspect', next: 'done' } },
   { id: 'done', kind: 'terminal', name: 'Done', options: { status: 'succeeded' } }
 ] };
-export const intent = { effective: { intents: [{ id: 'goal', goal: 'Inspect', understanding: 'clear', children: [], constraints: [] }],
-  constraints: [], relations: [], coverage: 'complete', unresolved: [] }, turn: { changes: [], facts: {} }, issues: [], inferences: [], evidence: [] };
+export const intent = { schemaVersion: '3.0', status: 'complete',
+  effective: { schemaVersion: '3.0', scope: 'current_request', intents: [{ id: 'goal', goal: 'Inspect', understanding: 'clear', children: [], constraints: [] }],
+    constraints: [], relations: [], coverage: 'complete', unresolved: [] },
+  turn: { kind: 'request', changes: [], facts: {}, intentIds: ['goal'], clarificationResults: [] },
+  issues: [], inferences: [], evidence: [], fieldResults: [] };
+export const textIntent = (result, request) => ({ ...result, input: request.input,
+  turn: { ...result.turn, normalizedInput: request.input } });
 export const context = { namespace: 'test', principalId: 'user', sessionId: 'host-session', workspaceId: 'project', authorizedCollections: ['team'], authorizationSnapshotRef: 'controlled-permissions-v1' };
 
 /** Controlled execution tests infrastructure, never real model quality or native Host discovery. */
@@ -40,7 +45,7 @@ export async function fixture(file, overrides = {}) {
         return { status: 'succeeded', result, events: [] };
       },
       async createSession(ports) {
-        return { intentRuntime: { parse: request => ports.request({ stage: 'intent', request }) },
+        return { intentRuntime: { parse: async request => textIntent(await ports.request({ stage: 'intent', request }), request) },
           runtime: { validateResult: () => [], runAgentTask: prepared => ports.request({ stage: 'agent', prepared }) } };
       }
     },

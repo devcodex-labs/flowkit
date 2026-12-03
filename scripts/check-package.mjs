@@ -50,7 +50,8 @@ export async function validatePackage(root, packedPaths) {
   const lock = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'));
   assert.equal(pkg.name, '@devcodex-labs/flowkit'); assert.equal(typeof pkg.private, 'boolean'); assert.equal(pkg.type, 'module');
   assert.equal(pkg.engines.node, '>=22.13.0');
-  assert.deepEqual(pkg.dependencies, { '@modelcontextprotocol/node': '2.1.2', '@modelcontextprotocol/server': '2.4.0', acorn: '8.19.0', zod: '4.6.7' });
+  assert.deepEqual(pkg.dependencies, { '@devcodex/intent-runtime': '3.0.0',
+    '@modelcontextprotocol/node': '2.1.2', '@modelcontextprotocol/server': '2.4.0', acorn: '8.19.0', zod: '4.6.7' });
   assert.deepEqual(pkg.bin, { flowkit: './dist/cli.mjs' });
   assert.deepEqual(Object.keys(lock.packages[''].bin), ['flowkit']);
   assert.ok(['./dist/cli.mjs', 'dist/cli.mjs'].includes(lock.packages[''].bin.flowkit), 'Lockfile bin must identify the same CLI');
