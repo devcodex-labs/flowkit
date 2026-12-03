@@ -75,7 +75,9 @@ bearer_token_env_var = "FLOWKIT_MCP_TOKEN"
 
 默认 Author 使用正式 Intent Runtime SDK，模型传输仍由本机 Host 控制。使用 OpenAI Responses 时，将服务配置中的 `authorProvider` 改为 `openai`，在服务环境中提供 `OPENAI_API_KEY` 和 `FLOWKIT_AUTHOR_MODEL`。操作仍使用同一个 MCP 入口。已有编译工作流由 SDK 或 Host 提供运行模型和授权。宿主角色、数据、业务回调、Task V2 资源预算及授权目录随 Host 配置传入。
 
-草稿若收到 `FKA_INTENT_BASELINE_REVIEW_REQUIRED`，请核对原请求与现有约束，再用新 turn ID 和 `reconfirmIntentBaseline: true` 提交复核后的输入。重确认时遇到模型失败或服务重启，可以继续使用新 turn ID 重确认。调用 Author SDK 时若收到 `FKA_INTENT_BASELINE_INVALID`，提供有效的 `baseline` 与 `baselineId`，或省略整对并使用草稿基线。约束在身份和语义一致时保留确认，实质变化后须重新确认。历史解释保留为参考，已批准的 Workflow Skill 和 Run 回执按原身份读取。
+Author 使用 Intent Runtime 3.0 的当前契约。收到 `FKA_INTENT_BASELINE_INVALID` 时核对当前基线；旧契约草稿及回执保留供只读核对。调用方显式指定基线时须同时提供当前格式的 `baseline` 与 `baselineId`。约束在身份和语义一致时保留确认，实质变化后须根据本轮真实输入重新确认。
+
+收到 Intent 待答时，使用 `questions[].clarification` 给出的 `scopeRef`、`binding.ref`、`binding.revision` 和 `answerForm`。在本机 MCP 的 `turn.clarification` 提交 `{ scopeRef, responses }`。文本补答保留本轮真实 `input` 并使用 `{ ref, revision, kind: "input" }`。结构化答复可省略 `input`，提交 `value`、`choice` 或 `decline`；有限选择按绑定的选项 ID 提交。通过 `clarificationResults` 查看答复收据，`localAnswer` 给出局部结算。后续规划仍须另外通过真实文本识别、覆盖和授权检查。
 
 原生模式保留工作区中普通 `SKILL.md` 的字节及可移植文本资源。专业节点优先复用已验证的候选：批准库与获授权的外部原生目录分别提供元数据，FlowKit 自身目录投影不重复作为候选。只读取实际匹配的正文，沿用现有 Host 预算，不以固定正文份数代替预算；正匹配不代表全库唯一。只有所有相关来源完成核对且无匹配、名称和逻辑 ID 均未占用才可起草新 Skill；目录故障、空短名单或预算不足不能证明不存在。明确选择必须核对精确来源、ID、版本和摘要，撤权不能改走另一来源。复审读取精确正文作为证据，重开复审时重新检查授权和摘要。普通描述节点直接编排。`codexSkillsWorkspace` 启用时，原生目录由 Codex 负责发现；同一服务的独立获授权 MCP 客户端仍可使用标准 Resources 或协商的 Skills 扩展读取 FlowKit 批准库中的主入口和业务 Skill，不提供重复的自定义集合分页工具。仅支持 Tools 的 Host 需提供已授权的准确目标引用。
 
