@@ -56,6 +56,26 @@ export function unansweredIntentQuestions(questions, receipts) {
   });
 }
 
+export function settledChoiceEvidence(turns, scopeRef, throughVersion) {
+  const evidence = [];
+  const committed = turns.filter(turn => turn.draftId === scopeRef && turn.intentContract === INTENT_CONTRACT_VERSION &&
+    turn.intentClarification?.scopeRef === scopeRef && turn.result?.id === scopeRef && turn.result.stateVersion <= throughVersion);
+  committed.sort((left, right) => left.result.stateVersion - right.result.stateVersion);
+  for (const { intentClarification: { bindings, responses }, result } of committed) {
+    for (const receipt of result.clarificationResults ?? []) {
+      const { answerRef, status, selectedOptionId } = receipt;
+      if (status !== 'resolved' || answerRef?.kind !== 'answer' || answerRef.scopeRef !== scopeRef || !selectedOptionId) continue;
+      const matches = item => item.ref === answerRef.ref && item.revision === answerRef.revision;
+      const binding = bindings.find(matches);
+      if (binding?.target.kind === 'field' || binding?.answerForm.kind !== 'choice' ||
+          !responses.some(item => matches(item) && item.kind === 'choice' && item.optionId === selectedOptionId)) continue;
+      const option = binding.answerForm.options.find(item => item.id === selectedOptionId);
+      if (option) evidence.push({ target: binding.target, option, receipt });
+    }
+  }
+  return evidence;
+}
+
 // Only these target coordinates are exclusive in the Intent 3.0 binding contract.
 // A proposed label is never an identity, even when its owner and wording match.
 function exclusiveTarget(target) {
@@ -80,9 +100,14 @@ export function intentQuestion(issue, draftId, pending) {
     const { description } = issue.candidates.find(candidate => candidate.id === id);
     return { id, description };
   });
+  const field = target.kind === 'field';
+  const nested = field && target.location.path !== fieldPath(target.location.field);
+  // Intent issue candidates provide labels and IDs, without the values required by structured field choices.
+  const choiceOptions = field ? [] : choices;
+  const hints = field && choices.length ? ` Suggested text replies include ${choices.map(({ description }) => description).join(', ')}.` : '';
   const binding = {
     target, issue: { category: issue.category, code: issue.code },
-    origin: 'issued', state: 'pending', answerForm: choices.length ? { kind: 'choice', options: choices } : { kind: 'open' }
+    origin: 'issued', state: 'pending', answerForm: choiceOptions.length ? { kind: 'choice', options: choiceOptions } : { kind: 'open' }
   };
   const key = exclusiveTarget(target);
   const match = key && pending.find(item => exclusiveTarget(item.clarification?.binding.target) === key);
@@ -91,8 +116,8 @@ export function intentQuestion(issue, draftId, pending) {
     return { conflict: scopeRef !== draftId || issuedBasis !== basis || !isDeepStrictEqual(issued, binding) };
   }
   Object.assign(binding, { ref: randomUUID(), revision: 1 });
-  return { question: { id: 'intent:' + binding.ref, question,
-    options: choices.map(({ id, description }) => ({ value: id, label: description })),
+  return { question: { id: 'intent:' + binding.ref, question: question + hints + (nested ? ' Answer this field in text.' : ''),
+    options: choiceOptions.map(({ id, description }) => ({ value: id, label: description })),
     recommended: 'keep-draft', customAllowed: true,
     clarification: { scopeRef: draftId, binding, basis, questionIndex } } };
 }

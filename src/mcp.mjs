@@ -219,7 +219,7 @@ export function createFlowkitMcpServer({ namespace, collectionIds, defaultCollec
     z.object({ kind: z.literal('design'), ref: id, sha256: hash, groupId: id.optional() }).strict()
   ])).min(1).max(6);
   const sourceOptions = workflowUi?.authoringMaterials ? { sources: materialSources.optional() } : {};
-  tool('flowkit_prepare_workflow', 'Prepare a reviewable Workflow Skill candidate or settle an exact clarification reply. A structured reply without input settles locally and does not prepare a candidate. An accepted turn can be read by draft ID after disconnect.',
+  tool('flowkit_prepare_workflow', 'Prepare a reviewable Workflow Skill candidate or settle an exact clarification reply. Use the real text reply for nested fields. Field suggestions do not provide structured choice IDs. A structured reply without input settles locally and does not prepare a candidate. An accepted turn can be read by draft ID after disconnect.',
     { collectionId: id, ...(workflowUi ? { inputRef: id.optional(), turn: turn.optional() } : { inputRef: id }), ...sourceOptions },
     async ({ collectionId, inputRef, turn, sources }, { signal }) => {
       signal.throwIfAborted();

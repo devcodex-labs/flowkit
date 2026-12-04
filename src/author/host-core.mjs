@@ -97,7 +97,7 @@ export function rejectedReview(candidate, findings = [], limit = 8) {
 }
 
 /** Real domain operations for the compiled fixed core. Semantic failures never enter syntax repair. */
-export async function executeAuthorCore({ draft, turn, options, ports, signal, requestContext, observeReview, track, documentSteps, saveStage }) {
+export async function executeAuthorCore({ draft, turn, choiceEvidence, options, ports, signal, requestContext, observeReview, track, documentSteps, saveStage }) {
   const resume = turn.validatedStage?.value;
   const planToConfirm = resume?.currentPlan ?? draft.plan;
   if (resume?.candidate) {
@@ -441,10 +441,11 @@ export async function executeAuthorCore({ draft, turn, options, ports, signal, r
       const revisionEvidence = revisionIntentEvidence(draft, turn);
       const factHistory = rootFactAnswers.length ? rootFactHistory(rootFactAnswers) : undefined;
       let factHistoryPath = (trustedContracts.length ? '/suppliedContext' : '') + '/settledRootFacts/facts';
-      const intentContext = draftContext || context != null || rootFactAnswers.length ? {
+      const intentContext = draftContext || context != null || rootFactAnswers.length || choiceEvidence?.length ? {
         ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
         ...(draftContext && turn.draftInputs.length > 1 ? { priorInputs: turn.draftInputs.slice(0, -1) } : {}),
         ...(factHistory ? { settledRootFacts: factHistory } : {}),
+        ...(choiceEvidence?.length ? { settledChoices: choiceEvidence } : {}),
         suppliedContext: context ?? null
       } : context;
       if (intentContext != null) suppliedPath = '/suppliedContext' + suppliedPath;

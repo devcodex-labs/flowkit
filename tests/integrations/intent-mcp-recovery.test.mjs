@@ -12,7 +12,7 @@ import { startLocalMcp } from '../../scripts/run-local-mcp.mjs';
 import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 import { fixture, context, executableProposal } from '../integration/author-host-fixture.mjs';
-import { intentQuestion, reconcileRootFactAnswers } from '../../src/author/intent-clarification.mjs';
+import { intentQuestion, reconcileRootFactAnswers, settledChoiceEvidence } from '../../src/author/intent-clarification.mjs';
 
 const source = { root: 'input', pointer: '' };
 const text = 'Inspect inventory without writing it.';
@@ -48,7 +48,7 @@ test('B4-R1 issues only equivalent exclusive bindings and preserves distinct coo
   const make = (target, basis = 'formal') => ({ category: 'data', code: 'FIELD_REQUIRED_MISSING',
     questions: [{ question: 'Which period?', optionIds: ['one'] }], candidates: [{ id: 'one', description: 'One month' }],
     clarification: { target, basis, questionIndex: 0 } });
-  const target = { kind: 'field', location };
+  const target = { kind: 'reference', intentId: 'one', referenceId: 'period' };
   const issue = make(target);
   const { question } = intentQuestion(issue, 'draft', []);
   assert.deepEqual(intentQuestion(issue, 'draft', [question]), { conflict: false });
@@ -59,8 +59,10 @@ test('B4-R1 issues only equivalent exclusive bindings and preserves distinct coo
   const witnessed = structuredClone(question);
   witnessed.clarification.binding.knownValueRef = { root: 'baseline', pointer: '/intents/0/inputs/period' };
   assert.deepEqual(intentQuestion(issue, 'draft', [witnessed]), { conflict: true });
+  const fieldQuestion = intentQuestion(make({ kind: 'field', location }), 'draft', []).question;
+  assert.deepEqual(fieldQuestion.clarification.binding.answerForm, { kind: 'open' });
   for (const different of [{ ...location, intentId: 'two' }, { ...location, field: 'other', path: '/other' }]) {
-    assert(intentQuestion(make({ kind: 'field', location: different }), 'draft', [question]).question);
+    assert(intentQuestion(make({ kind: 'field', location: different }), 'draft', [fieldQuestion]).question);
   }
   const dynamic = make({ kind: 'proposedValue', owner: { kind: 'root' }, label: 'Period' }, 'proposed');
   dynamic.category = 'missing';
@@ -80,6 +82,77 @@ test('B4-R1 retires only an exact root fact after verified replacement or invali
     { retained: [answers[1]], conflict: false });
   assert.deepEqual(reconcile({ ...root, status: 'invalidated', trigger: 'invalidation' }, {}),
     { retained: [answers[1]], conflict: false });
+});
+
+test('R1 C01: project only the exact resolved choice from a mixed SDK settlement', async () => {
+  const scopeRef = 'mixed-draft';
+  const option = { id: 'detail', description: 'Detailed inventory' };
+  const bindings = ['view', 'audience', 'format'].map(ref => ({ ref, revision: 1,
+    target: { kind: 'proposedValue', owner: { kind: 'root' }, label: ref },
+    issue: { category: 'missing', code: 'DECISION' }, origin: 'issued', state: 'pending',
+    answerForm: ref === 'view' ? { kind: 'choice', options: [option] } : { kind: 'open' } }));
+  const responses = [
+    { ref: 'view', revision: 1, kind: 'choice', optionId: 'detail' },
+    { ref: 'audience', revision: 1, kind: 'value', value: 'operator' },
+    { ref: 'format', revision: 1, kind: 'decline' }
+  ];
+  const clarification = { scopeRef, bindings, responses };
+  const sdk = new Intent({ executor: { id: 'choice-evidence-fixture', generate: () => assert.fail('Unexpected local dispatch') } });
+  try {
+    const local = await sdk.parse({ clarification });
+    const receipts = local.turn.clarificationResults;
+    assert.deepEqual(receipts.map(({ status }) => status), ['resolved', 'unresolved', 'declined']);
+    const turn = { draftId: scopeRef, intentContract: local.schemaVersion, intentClarification: clarification,
+      result: { id: scopeRef, stateVersion: 8, clarificationResults: receipts } };
+    assert.deepEqual(settledChoiceEvidence([turn], scopeRef, 8), [{ target: bindings[0].target, option, receipt: receipts[0] }]);
+    assert.deepEqual(settledChoiceEvidence([turn], scopeRef, 7), []);
+    assert.deepEqual(settledChoiceEvidence([turn], 'other-draft', 8), []);
+    const invalid = structuredClone(turn);
+    invalid.result.clarificationResults[0].selectedOptionId = 'unknown';
+    assert.deepEqual(settledChoiceEvidence([invalid], scopeRef, 8), []);
+  } finally { await sdk.dispose(); }
+});
+
+test('R1 C02: a nested field suggestion accepts current text without inventing a structured value', async () => {
+  const fieldTarget = { container: 'facts', field: 'policy', path: '/policy/months' };
+  const schema = { type: 'object', properties: { policy: {
+    type: 'object', properties: { months: { type: 'integer', minimum: 1 } }, required: ['months']
+  } } };
+  let calls = 0;
+  const sdk = new Intent({ schema, executor: { id: 'nested-field-fixture', generate({ input: { request } }) {
+    calls++;
+    const wire = { ...candidate, normalizedInput: request.input, nodes: [], relatedKeys: [], changes: [] };
+    if (!request.clarification) {
+      wire.issues = [{ ...missingFact('policy', ['Thirteen months']), fieldTarget, code: 'FIELD_VALUE_INVALID' }];
+      wire.observations = [observedFact('policy', {}, source)];
+    } else {
+      const { scopeRef, responses: [{ ref, revision }] } = request.clarification;
+      wire.observations = [observedFact('policy', { months: 13 }, source)];
+      wire.answers = [{ answerRef: { kind: 'answer', scopeRef, ref, revision },
+        interpretation: { explanation: 'The user gave thirteen months.', sources: [source] },
+        field: { container: 'facts', ownerKey: null, field: 'policy' } }];
+    }
+    return { outcome: 'complete', text: JSON.stringify(wire) };
+  } } });
+  try {
+    const identified = await sdk.parse({ input: 'Record the retention policy.', fields: 'all' });
+    const issue = identified.issues.find(item => item.clarification?.target.location?.path === fieldTarget.path);
+    assert.ok(issue, JSON.stringify(identified.issues));
+    const { question } = intentQuestion(issue, 'policy-draft', []);
+    const { scopeRef, binding } = question.clarification;
+    assert.deepEqual(binding.answerForm, { kind: 'open' });
+    assert.deepEqual(question.options, []);
+    assert.match(question.question, /Thirteen months.*Answer this field in text/);
+    const reply = response => ({ scopeRef, bindings: [binding], responses: [{ ref: binding.ref, revision: binding.revision, ...response }] });
+    await assert.rejects(sdk.parse({ fields: 'all', clarification: reply({ kind: 'value', value: 13 }) }),
+      error => error.code === 'INPUT_INVALID' && error.details.path === '/clarification/responses/0/ref');
+    assert.equal(calls, 1);
+    const answered = await sdk.parse({ input: 'The retention period is thirteen months.', fields: 'all',
+      clarification: reply({ kind: 'input' }) });
+    assert.deepEqual(answered.turn.facts, { policy: { months: 13 } });
+    assert.equal(answered.turn.clarificationResults[0].status, 'resolved');
+    assert.equal(calls, 2);
+  } finally { await sdk.dispose(); }
 });
 
 test('B4-R2 retires rejected facts only with the exact Host history and field report', () => {
@@ -113,8 +186,9 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
   const location = { container: 'facts', field: 'retentionMonths', path: '/retentionMonths' };
   const wire = { ...candidate, normalizedInput: goal, nodes: [], relatedKeys: [], changes: [], issues: [{
     key: 'duration', ownerKey: null, fieldTarget: location, category: 'data', code: 'FIELD_REQUIRED_MISSING',
-    message: 'The retention period is required.', sources: [source], candidates: [],
-    questions: [{ key: 'duration', question: 'How many months?', optionKeys: [] }],
+    message: 'The retention period is required.', sources: [source],
+    candidates: [{ key: 'thirteen', description: 'Thirteen months', intentKey: null, sources: [source] }],
+    questions: [{ key: 'duration', question: 'How many months?', optionKeys: ['thirteen'] }],
     clarification: { questionKey: 'duration', target: { kind: 'field' } }
   }] };
   const requests = [];
@@ -155,6 +229,9 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
     const { scopeRef, basis, binding } = ask.questions[0].clarification;
     assert.equal(basis, 'formal');
     assert.deepEqual(binding.target, { kind: 'field', location: { ...location, intentId: null } });
+    assert.deepEqual(binding.answerForm, { kind: 'open' });
+    assert.deepEqual(ask.questions[0].options, []);
+    assert.match(ask.questions[0].question, /Thirteen months/);
     const reply = value => ({ clarification: { scopeRef, responses: [{ ref: binding.ref, revision: binding.revision, kind: 'value', value }] } });
     const invalid = await advance(ask, 'invalid', reply(0));
     assert.equal(invalid.status, 'needs-clarification');
@@ -339,8 +416,11 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
   let client, service, phase = 'reject';
   const stages = [];
   const factRequests = [];
+  const intentRequests = [];
+  const revisedIntents = [];
   const intent = localModel({ provider: 'openai', model: 'controlled', apiKey: 'fixture', async fetcher(_url, { body }) {
     const { request } = JSON.parse(JSON.parse(body).input[1].content);
+    intentRequests.push(request);
     stages.push('intent');
     const wire = structuredClone(candidate);
     if (request.baseline) {
@@ -349,7 +429,11 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
       wire.nodes[0].priorRef = { root: 'baseline', pointer: '/intents/0' };
       wire.changes[0].operation = 'modify';
     }
-    if (phase === 'ask' || phase === 'open') wire.issues = [{ key: 'mode', ownerKey: null, fieldTarget: null, code: 'VIEW_SCOPE',
+    if (phase === 'choice-followup' || phase === 'choice-current-text') {
+      wire.nodes[0].goal = request.input;
+      wire.normalizedInput = request.input;
+    }
+    if (phase === 'ask' || phase === 'open' || phase === 'choice-followup') wire.issues = [{ key: 'mode', ownerKey: null, fieldTarget: null, code: 'VIEW_SCOPE',
       category: phase === 'open' ? 'missing' : 'conflict', message: 'Choose the inventory view.', sources: [source],
       candidates: phase === 'open' ? [] : ['summary','detail'].map(key => ({ key, description: key, intentKey: null, sources: [source] })),
       questions: [{ key: 'view', question: 'Which view should the workflow deliver?',
@@ -383,7 +467,11 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
         try { return await sdk.parse({ ...input, fields }, options); }
         finally { await sdk.dispose(); }
       }
-      if (transport !== 'intent-mcp' || input.input !== undefined) return binding.parse(input, options);
+      if (transport !== 'intent-mcp' || input.input !== undefined) {
+        const result = await binding.parse(input, options);
+        if (phase === 'choice-current-text') revisedIntents.push(result);
+        return result;
+      }
       const result = await session.callTool(prepareName, { instance: 'main', ...input, ...(facts ? { fields } : {}) }, options);
       assert.equal(result.isError, false, JSON.stringify(result));
       const local = result.structuredContent ?? JSON.parse(result.content[0].text);
@@ -508,13 +596,13 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
     assert.deepEqual(after.plan, before.plan);
     assert.deepEqual(after.reviewRejection, before.reviewRejection);
     assert.equal(after.approvalReceipt, null);
-    persisted(db => {
-      const turn = JSON.parse(db.prepare("SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id='local'").get(draft.id).payload);
-      assert.equal(turn.budget.used.requests, 0);
-      assert.equal(turn.validatedStage, undefined);
-      assert.equal(Object.hasOwn(turn.request, 'input'), false);
-      assert.equal(turn.result.clarificationResults[0].selectedOptionId, 'detail');
-    });
+    const readLocalTurn = () => persisted(db => db.prepare("SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id='local'").get(draft.id).payload);
+    const originalLocalTurn = readLocalTurn();
+    const settledTurn = JSON.parse(originalLocalTurn);
+    assert.equal(settledTurn.budget.used.requests, 0);
+    assert.equal(settledTurn.validatedStage, undefined);
+    assert.equal(Object.hasOwn(settledTurn.request, 'input'), false);
+    assert.equal(settledTurn.result.clarificationResults[0].selectedOptionId, 'detail');
     assert.equal(stages.length, calls);
     await close();
     await connect();
@@ -525,6 +613,31 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
     assert.equal((await prepare(pending, 'local', undefined, changed)).error, true);
     assert.equal((await prepare(current, 'duplicated', undefined, reply)).error, true);
     assert.equal(stages.length, calls);
+    phase = 'choice-followup';
+    const choiceFollowup = 'Continue using the chosen view.';
+    const next = await prepare(current, 'choice-followup', choiceFollowup, { candidateHash });
+    assert.equal(next.error, undefined, JSON.stringify(next.body));
+    const choiceMaterial = intentRequests.at(-1);
+    assert.equal(choiceMaterial.input, choiceFollowup);
+    assert.deepEqual(choiceMaterial.context?.settledChoices?.[0], { target: binding.target,
+      option: binding.answerForm.options.find(option => option.id === 'detail'), receipt: final.clarificationResults[0] });
+    assert.equal(choiceMaterial.context.settledChoices.length, 1);
+    assert(!choiceMaterial.clarification?.bindings.some(item => item.ref === binding.ref));
+    assert.deepEqual(stages.slice(calls), ['intent']);
+    assert.equal((await prepare(current, 'choice-followup', choiceFollowup, { candidateHash })).error, undefined);
+    let latest = next.body;
+    phase = 'choice-current-text';
+    for (const [turnId, input] of [['replace-choice', 'Use a summary view instead.'], ['withdraw-choice', 'Drop the view preference.']]) {
+      const revision = await prepare(latest, turnId, input, { candidateHash });
+      assert.equal(revision.error, undefined, JSON.stringify(revision.body));
+      assert.equal(revisedIntents.at(-1).effective.intents[0].goal, input);
+      assert.equal(revisedIntents.at(-1).turn.changes[0].operation, 'modify');
+      assert.deepEqual(intentRequests.at(-1).context.settledChoices, choiceMaterial.context.settledChoices);
+      latest = revision.body;
+    }
+    const afterChoice = stages.length;
+    assert.deepEqual(stages.slice(calls), ['intent', 'intent', 'intent']);
+    assert.equal(readLocalTurn(), originalLocalTurn);
     if (transport === 'native') {
       await close();
       // Remove the contract marker from a synthetic completed turn to represent an old credential.
@@ -537,12 +650,13 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
       } finally { db.close(); }
       await connect();
       assert.equal((await prepare(pending, 'local', undefined, { ...reply, kind: 'retry', retryRef: 'old-credential' })).error, true);
-      assert.equal(stages.length, calls);
-      assert.deepEqual((await tool('flowkit_get_workflow_draft', { draftId: draft.id })).body.clarificationResults, final.clarificationResults);
+      assert.equal((await prepare(current, 'choice-followup', choiceFollowup, { candidateHash })).error, true);
+      assert.equal(stages.length, afterChoice);
 
       phase = 'open';
       const openDraft = (await tool('flowkit_start_workflow', { operation: 'create', requestId: 'inventory-text', goal: text })).body;
       const open = (await prepare(openDraft, 'open', text, { target: { name: 'inventory-text' } })).body;
+      assert.equal(intentRequests.at(-1).context?.settledChoices, undefined);
       assert.equal(open.status, 'needs-clarification');
       const openBinding = open.questions[0].clarification;
       assert.equal(openBinding.binding.answerForm.kind, 'open');
@@ -554,7 +668,7 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
       })).body;
       assert.equal(continued.status, 'candidate-ready', JSON.stringify(continued.diagnostics));
       assert.equal(continued.clarificationResults[0].status, 'resolved');
-      assert.deepEqual(stages.slice(calls), ['intent', 'intent', 'proposal', 'semantic-review']);
+      assert.deepEqual(stages.slice(afterChoice), ['intent', 'intent', 'proposal', 'semantic-review']);
     }
 
     phase = 'facts-ask';
@@ -562,6 +676,7 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
     const policy = (await tool('flowkit_start_workflow', { operation: 'create', requestId: 'policy-facts',
       goal: policyGoal })).body;
     const first = (await prepare(policy, 'facts-ask', policyGoal)).body;
+    assert.equal(factRequests.at(-1).context?.settledChoices, undefined);
     assert.equal(first.status, 'needs-clarification', JSON.stringify(first));
     const byField = Object.fromEntries(first.questions.map(({ clarification }) => [clarification.binding.target.location.field, clarification]));
     assert.deepEqual(Object.keys(byField).sort(), [...rootFields].sort());
@@ -570,8 +685,7 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
     assert.deepEqual(again.questions, first.questions);
     phase = 'facts-conflict';
     const conflict = (await prepare(again, 'facts-conflict', 'Consider an alternate duration menu.')).body;
-    assert.equal(conflict.status, 'needs-revision', JSON.stringify(conflict));
-    assert.equal(conflict.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_CONFLICT');
+    assert.equal(conflict.status, 'needs-clarification', JSON.stringify(conflict));
     assert.deepEqual(conflict.questions, first.questions);
     assert.equal(factRequests.at(-1).clarification.bindings.length, 3);
 

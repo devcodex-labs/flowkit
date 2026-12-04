@@ -16,7 +16,7 @@ import { checkProfessionalSkill } from './professional-skills.mjs';
 import { discoverPublication, cleanupPublicationGeneration } from './host-discovery.mjs';
 import { authorError, budgetPolicy, newTurnBudget, positive, createTurnPorts, jsonBytes } from './host-budget.mjs';
 import { hasLongAuthorMaterials } from './document-work.mjs';
-import { INTENT_CONTRACT_VERSION, intentClarification, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
+import { INTENT_CONTRACT_VERSION, intentClarification, settledChoiceEvidence, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 const clone = value => structuredClone(value);
 const select = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -560,9 +560,10 @@ export async function createWorkflowAuthorHost(supplied) {
       const priorTurn = input.kind === 'retry' ? store.authorTransaction(state => state.readTurn(input.draftId, input.turnId)) : null;
       const turnMaterial = { request, choices: input.choices ?? {}, kind: priorTurn?.kind ?? input.kind ?? 'authoring',
         operation: initial.operation, target: { ...initial.target, ...input.target }, previousHash: initial.previousHash, hostProfile: options.hostProfile, coreIdentity: options.coreIdentity };
-      const fingerprintFor = (bindings, rootFactAnswers) => hash({ ...turnMaterial, intentContract: INTENT_CONTRACT_VERSION,
-        intentClarification: bindings, rootFactAnswers, operationScope: operationScope(currentRequestContext, initial.collectionId) });
-      let turn, replay, retryExpired;
+      const fingerprintFor = (bindings, rootFactAnswers, choices) => hash({ ...turnMaterial, intentContract: INTENT_CONTRACT_VERSION,
+        intentClarification: bindings, rootFactAnswers, ...(choices?.length ? { settledChoices: choices } : {}),
+        operationScope: operationScope(currentRequestContext, initial.collectionId) });
+      let turn, replay, retryExpired, choiceEvidence;
       store.authorTransaction(state => {
         beforeAdmission?.throwIfAborted();
         if (closing || closed) throw authorError('author-closed', 'Author service is closing');
@@ -574,7 +575,10 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         if (turn) {
           if (turn.status === 'expired') throw authorError('author-expired', 'Turn ID is expired and cannot be replayed as a new execution');
-          if (turn.intentContract !== INTENT_CONTRACT_VERSION || turn.fingerprint !== fingerprintFor(turn.intentClarification, turn.rootFactAnswers)) {
+          if (turn.choiceHistoryVersion !== undefined) {
+            choiceEvidence = settledChoiceEvidence(state.turns(draft.id, capacity.maxTurnsPerDraft + 1), draft.id, turn.choiceHistoryVersion);
+          }
+          if (turn.intentContract !== INTENT_CONTRACT_VERSION || turn.fingerprint !== fingerprintFor(turn.intentClarification, turn.rootFactAnswers, choiceEvidence)) {
             throw authorError('author-conflict', 'Turn ID has different bound material or belongs to a different Intent contract');
           }
           if (input.kind !== 'retry' || turn.consumedRetryRefs && Object.hasOwn(turn.consumedRetryRefs, input.retryRef)) { replay = turn.result ?? view(draft, state); return; }
@@ -623,14 +627,15 @@ export async function createWorkflowAuthorHost(supplied) {
         }
         const clarification = input.kind === 'review-only' ? undefined : intentClarification(draft, request.clarification, currentRequestContext);
         const rootFactAnswers = input.kind !== 'review-only' && draft.rootFactAnswers?.length ? draft.rootFactAnswers : undefined;
-        if (rootFactAnswers && (draft.ownerScope.principalId !== currentRequestContext.principalId ||
-            draft.ownerScope.workspaceId !== currentRequestContext.workspaceId)) {
-          throw authorError('author-conflict', 'Root fact history belongs to a different draft owner scope');
-        }
-        const fingerprint = fingerprintFor(clarification, rootFactAnswers);
-        const matchesTurn = stored => stored === fingerprint;
         const ownTurns = state.turns(draft.id, capacity.maxTurnsPerDraft + 1);
         if (ownTurns.length >= capacity.maxTurnsPerDraft) throw authorError('author-capacity', 'Retained turn receipt capacity reached');
+        if (!localAnswer && input.kind !== 'review-only') choiceEvidence = settledChoiceEvidence(ownTurns, draft.id, draft.stateVersion);
+        if ((rootFactAnswers || choiceEvidence?.length) && (draft.ownerScope.principalId !== currentRequestContext.principalId ||
+            draft.ownerScope.workspaceId !== currentRequestContext.workspaceId)) {
+          throw authorError('author-conflict', 'Intent answer history belongs to a different draft owner scope');
+        }
+        const fingerprint = fingerprintFor(clarification, rootFactAnswers, choiceEvidence);
+        const matchesTurn = stored => stored === fingerprint;
         if (physicalSlotUnavailable(state, draft) ||
           ownTurns.some(item => item.reconciliationRequired && !item.settlement)) {
           draft.pendingInputs ??= {};
@@ -690,6 +695,8 @@ export async function createWorkflowAuthorHost(supplied) {
         turn = { draftId: draft.id, turnId: input.turnId, intentContract: INTENT_CONTRACT_VERSION,
           ...(clarification ? { intentClarification: clarification } : {}),
           ...(rootFactAnswers ? { rootFactAnswers } : {}),
+          // Reconstruct the admitted snapshot from committed receipts on retry.
+          ...(choiceEvidence?.length ? { choiceHistoryVersion: draft.stateVersion } : {}),
           kind: input.kind ?? 'authoring', attemptId: randomUUID(), executionToken: randomUUID(),
           ownerId, baseContentHash: draft.contentHash, clarifyingDraft,
           ...(input.kind === 'review-only' ? {} : { useCapabilityGraph: request.useCapabilityGraph ?? lastTurn?.useCapabilityGraph ??
@@ -790,7 +797,7 @@ export async function createWorkflowAuthorHost(supplied) {
       };
       try {
         if (admitted) admitted(view(read(input.draftId)));
-        const core = executeAuthorCore({ draft: read(input.draftId), turn, options, ports,
+        const core = executeAuthorCore({ draft: read(input.draftId), turn, choiceEvidence, options, ports,
           signal: combined, requestContext: currentRequestContext, observeReview: options.authorization.observeReview ?? (() => null), track, documentSteps,
           saveStage(stage, snapshot) {
             mutate(input.draftId, undefined, (draft, state) => {
@@ -1141,7 +1148,7 @@ export async function createWorkflowAuthorHost(supplied) {
           for (const turn of turns) {
             delete turn.request; delete turn.result; delete turn.preparedResult; delete turn.priorReview; delete turn.priorApproval;
             delete turn.draftInputs; delete turn.draftContextSnapshot; delete turn.answeredPlanQuestionIds; delete turn.intentClarification;
-            delete turn.rootFactAnswers;
+            delete turn.rootFactAnswers; delete turn.choiceHistoryVersion;
             delete turn.reviewRevision; delete turn.reviewAuthorization;
             delete turn.validatedStage;
             turn.status = 'expired'; turn.retryRef = null; turn.executionToken = null; state.writeTurn(turn);
