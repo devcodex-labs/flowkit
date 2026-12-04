@@ -291,6 +291,17 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
       || cp.lastTransitionId!==(tail.transition_id.startsWith('sha256:')?tail.transition_id:digest(['store-cas',tail.transition_id]))) {
       throw failure('FK_I_STORE_CORRUPT', 'journal does not match latest checkpoint');
     }
+    const accepted=cp.receivedSubmission;
+    if (accepted && accepted.acceptedRevision<cp.revision) {
+      // Pause control advances the checkpoint without accepting the receipt again.
+      const saved=readReceipt.get(namespace,cp.runId,accepted.requestId);
+      if (!saved || saved.accepted_revision!==accepted.acceptedRevision || saved.digest!==accepted.canonicalDigest
+        || saved.node_id!==cp.candidate.nodeId || saved.attempt!==accepted.attempt) {
+        throw failure('FK_I_STORE_CORRUPT','paused submission differs from its original receipt');
+      }
+      receiptProof(cp.runId,{requestId:accepted.requestId,nodeId:saved.node_id,attempt:saved.attempt,
+        digest:saved.digest,acceptedRevision:saved.accepted_revision,entryHash:saved.entry_hash});
+    }
     return cp;
   }
   function receiptProof(runId, record) {
@@ -747,7 +758,7 @@ export function createSqliteCheckpointStore(file, {namespace} = {}) {
           if (pending?.preparedTask?.task.execution.deadlineMs<=Date.now()) {
             throw failure('FK_I_RUN_DEADLINE','Task deadline expired before acceptance');
           }
-          if (current.status!=='waiting' || (next.phase!=='validate'&&laneReceipt?.acceptedRevision!==next.revision)
+          if (current.status!=='waiting' || accepted?.acceptedRevision!==next.revision
             || candidate?.requestId!==journal.requestId
             || candidate?.nodeId!==journal.nodeId || candidate?.attempt!==journal.attempt
             || accepted?.canonicalDigest!==journal.digest || accepted.kind!==pending?.kind

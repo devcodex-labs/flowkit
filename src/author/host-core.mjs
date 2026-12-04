@@ -18,7 +18,7 @@ import { authorIdentity } from './host-target.mjs';
 import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
-import { intentQuestion, intentResultForRequest, localRootFactAnswers, reconcileRootFactAnswers,
+import { intentQuestion, intentResultForRequest, rootFactAnswerWrites, reconcileRootFactAnswers,
   reportsMissingRootFact, rootFactHistory, intentSettlementOnBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
@@ -132,7 +132,8 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
     const result = intentResultForRequest(await during(signal, () => pending), undefined, clarification);
     const receipts = result.turn.clarificationResults;
     const questions = unansweredIntentQuestions(draft.questions, receipts);
-    retainedRootFactAnswers = localRootFactAnswers(rootFactAnswers, result, clarification);
+    const writes = rootFactAnswerWrites({ ...result.turn, fieldResults: result.fieldResults }, clarification);
+    if (writes.size) retainedRootFactAnswers = [...new Map([...rootFactAnswers.map(item => [item.field, item]), ...writes]).values()];
     return { outcome: questions.length ? 'needs-clarification' : 'needs-revision', coreIdentity: options.coreIdentity,
       intentBaseline: result.effective, retainedRootFactAnswers, state: { questions, clarificationResults: receipts,
         localAnswer: { status: result.status, fieldResults: result.fieldResults, issues: result.issues, facts: result.turn.facts } } };
@@ -468,9 +469,12 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
           const questions = unansweredIntentQuestions(draft.questions, receipts).filter(({ id, clarification }) =>
             clarification || id === 'execution-mode' && !draft.choices.executionMode ||
             id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
-          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent, factHistory,
+          const writes = rootFactAnswerWrites(intent, turn.intentClarification);
+          const earlierFacts = rootFactAnswers.filter(({ field }) => !writes.has(field));
+          const { retained, conflict: factConflict } = reconcileRootFactAnswers(earlierFacts, intent, factHistory,
             historyPath + '/settledRootFacts/facts');
-          if (retained.length !== rootFactAnswers.length) retainedRootFactAnswers = retained;
+          const settledFacts = [...retained, ...writes.values()];
+          if (writes.size || retained.length !== rootFactAnswers.length) retainedRootFactAnswers = settledFacts;
           // Only the selected option's identity and description are evidence for a related decision.
           const selectedSources = new Set(choiceEvidence?.flatMap(({ option }, index) =>
             ['id', 'description'].filter(key => typeof option[key] === 'string').map(key =>
@@ -479,7 +483,7 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
             ref.root === 'context' && selectedSources.has(ref.pointer);
           let bindingConflict = false;
           for (const issue of intent.issues) {
-            if (!issue.clarification || issue.category === 'context' || reportsMissingRootFact(issue, retained) ||
+            if (!issue.clarification || issue.category === 'context' || reportsMissingRootFact(issue, settledFacts) ||
               !issue.sourceRefs?.some(decisionSource)) continue;
             const { question, conflict } = intentQuestion(issue, draft.id, questions);
             bindingConflict ||= conflict === true;

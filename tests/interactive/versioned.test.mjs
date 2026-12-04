@@ -581,6 +581,91 @@ terminal('done',{name:'Done',status:'succeeded'})
   } finally {reopened.close();}
 });
 
+
+test('R5 B02 resumes a single accepted receipt after a pause readback race', async t => {
+  const f = await fixture(t);
+  const file = path.join(f.dir, 'late.workflow.js');
+  await writeFile(file, "import {defineWorkflow,action,terminal} from '@devcodex-labs/flowkit/dsl';\n" +
+    "export default defineWorkflow({id:'late',name:'Late',version:'1.0.0',nodes:[" +
+    "action('write',{name:'Write',action:'controlled-write',effect:'write',reads:[],writes:['value'],next:'done'})," +
+    "terminal('done',{name:'Done',status:'succeeded'})]});");
+  const auth = context({ subjectId: 'r5-operator', authorizeTask: () => true });
+  const cfg = { ...f.options, auth, policy: { ...policy, capabilityStage: 'P2', bindingManifest: {} } };
+  const { runId, revision, pending: [task] } = await start(file, {}, {}, cfg);
+  const inputHash = sha256Bytes(canonicalBytes(task.task));
+  const claim = { runId, requestId: task.requestId, operationKey: task.task.operationKey, inputHash, businessKey: inputHash };
+  assert.equal((await cfg.operationController.claim(claim, auth)).claimed, true);
+  const body = { kind: 'action', runId, requestId: claim.requestId, operationKey: claim.operationKey,
+    outcome: 'succeeded', result: { set: { value: 'controlled-receipt' } } };
+  const sdkUrl = new URL('../../src/interactive/index.mjs', import.meta.url).href;
+  const settleInSecondConnection = [
+    "import assert from 'node:assert/strict';",
+    "const { sdkUrl, file, ns, policy, claim, body, revision, subjectId } = JSON.parse(process.argv[1]);",
+    "const { createSqliteInteractivePersistence, createInteractiveHostContext, complete, resume } = await import(sdkUrl);",
+    "const persistence = createSqliteInteractivePersistence(file, { namespace: ns });",
+    "try {",
+    "  const auth = createInteractiveHostContext({ namespace: ns, subjectId, authorize: () => true, authorizeTask: () => true });",
+    "  const cfg = { ...persistence, policy, auth };",
+    "  const paused = await resume(body.runId, {}, cfg);",
+    "  assert.equal(paused.userPauseRevision, revision + 1);",
+    "  await cfg.operationController.settle({ runId: body.runId, operationKey: claim.operationKey, inputHash: claim.inputHash,",
+    "    evidenceHash: claim.inputHash, effect: 'applied', result: body.result }, auth);",
+    "  const late = await complete(body, {}, cfg);",
+    "  const receipt = await cfg.store.loadReceipt(body.runId, body.requestId);",
+    "  console.log(JSON.stringify({ paused, late, receipt }));",
+    "} finally { persistence.close(); }"
+  ].join('\n');
+  const exec = DatabaseSync.prototype.exec;
+  let writer, child;
+  // Hold the caller at the real COMMIT boundary while another process uses the public SQLite APIs.
+  const intercept = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    const result = exec.call(this, sql);
+    if (!writer && sql === 'BEGIN IMMEDIATE') writer = this;
+    if (!child && this === writer && sql === 'COMMIT') {
+      child = spawnSync(process.execPath, ['--input-type=module', '-e', settleInSecondConnection, JSON.stringify({
+        sdkUrl, file: f.file, ns, policy: cfg.policy, claim, body, revision, subjectId: auth.subjectId
+      })], { encoding: 'utf8', timeout: 15000 });
+    }
+    return result;
+  });
+  try {
+    await assert.rejects(pauseInteractiveRun(runId, revision, cfg), { code: 'FK_I_STORE_UNCERTAIN' });
+  } finally { intercept.mock.restore(); }
+  assert.equal(child?.status, 0, child?.stderr || String(child?.error));
+  const { paused, late, receipt } = JSON.parse(child.stdout);
+  const token = paused.userPauseRevision;
+  assert.equal(token, revision + 1);
+  assert.equal(late.revision, token + 1);
+  assert.equal(late.status, 'paused');
+  assert.equal(late.pauseReason, 'user-requested');
+  assert.equal(late.userPauseRevision, token);
+  assert.deepEqual(late.pending, []);
+  assert.deepEqual(late.acknowledgement, { requestId: claim.requestId, acceptedRevision: late.revision, repeated: false });
+  assert.equal(receipt.requestId, claim.requestId);
+  assert.equal(receipt.acceptedRevision, late.revision);
+  assert.deepEqual(await cfg.store.loadReceipt(runId, claim.requestId), receipt);
+  const journal = f.raw.listJournal(runId);
+  const recovered = await resume(runId, {}, cfg);
+  assert.deepEqual(recovered, await pauseInteractiveRun(runId, revision, cfg));
+  assert.equal(recovered.revision, late.revision);
+  assert.equal(recovered.userPauseRevision, token);
+  assert.deepEqual(recovered.pending, []);
+  assert.equal((await complete(body, {}, cfg)).acknowledgement.repeated, true);
+  assert.deepEqual(f.raw.listJournal(runId), journal);
+  await assert.rejects(cfg.operationController.claim(claim, auth), { code: 'FK_I_STALE_RECEIPT' });
+  const denied = context({ subjectId: 'other', authorize: () => false });
+  await assert.rejects(resume(runId, {}, { ...cfg, auth: denied }), { code: 'FK_I_HOST_DENIED' });
+  await assert.rejects(resumePausedInteractiveRun(runId, token, {}, { ...cfg, auth: denied }), { code: 'FK_I_HOST_DENIED' });
+  await assert.rejects(resumePausedInteractiveRun(runId, late.revision, {}, cfg), { code: 'FK_I_CAS_CONFLICT' });
+  const done = await resumePausedInteractiveRun(runId, token, {}, cfg);
+  assert.equal(done.status, 'succeeded');
+  assert.equal((await auth.readTerminalResult(done.resultRef, cfg)).state.value, 'controlled-receipt');
+  assert.equal((await cfg.operationController.list({ runId }, auth)).length, 1);
+  assert.deepEqual(await cfg.store.loadReceipt(runId, claim.requestId), receipt);
+  t.diagnostic(JSON.stringify({ revision, token, acceptedRevision: receipt.acceptedRevision,
+    receiptId: receipt.requestId, claims: 1, duplicateAcknowledgement: true, terminalRevision: done.revision }));
+});
+
 test('P1 publishes independent Pending and commits all patches only after the last success',async t=>{
   const f=await fixture(t);
   const file=path.join(f.dir,'parallel-success.workflow.js');

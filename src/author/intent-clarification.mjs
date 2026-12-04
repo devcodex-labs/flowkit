@@ -138,29 +138,29 @@ const rootField = item => item?.container === 'facts' && item.intentId === null 
 const present = (report, value) => value === null ? report.status === 'explicit_null' : report.status === 'present';
 
 /** Project only verified root writes from the admitted structured reply and its SDK receipt. */
-export function localRootFactAnswers(prior, result, clarification) {
-  let facts;
-  for (const { answerRef, status, fieldEffect } of result.turn.clarificationResults) {
+export function rootFactAnswerWrites({ clarificationResults, fieldResults, facts }, clarification) {
+  const writes = new Map();
+  for (const { answerRef, status, fieldEffect } of clarificationResults) {
     if (status !== 'resolved' || !fieldEffect) continue;
     const sameBinding = item => item.ref === answerRef.ref && item.revision === answerRef.revision;
     const binding = clarification.bindings.find(sameBinding);
     if (binding?.target.kind !== 'field' || !rootField(binding.target.location)) continue;
     const { field, path } = binding.target.location;
     const response = clarification.responses.find(sameBinding);
-    const supplied = response.kind === 'value' ? response : response.kind === 'choice' &&
+    if (response?.kind !== 'value' && response?.kind !== 'choice') continue;
+    const supplied = response.kind === 'value' ? response :
       binding.answerForm.options?.find(option => option.id === response.optionId);
     const index = /^\/fieldResults\/(0|[1-9][0-9]*)$/u.exec(fieldEffect.fieldResultPointer)?.[1];
-    const report = result.fieldResults[index];
-    const value = result.turn.facts[field];
-    if (!supplied || !Object.hasOwn(supplied, 'value') || !Object.hasOwn(result.turn.facts, field) ||
+    const report = fieldResults[index];
+    const value = facts[field];
+    if (!supplied || !Object.hasOwn(supplied, 'value') || !Object.hasOwn(facts, field) ||
       !isDeepStrictEqual(value, supplied.value) || fieldEffect.valuePointer !== '/turn/facts' + path ||
       !rootField(report) || report.field !== field || report.trigger !== 'selection' || !present(report, value)) {
       throw authorError('FKA_INTENT_RESULT_INVALID', 'Root fact effect does not match the admitted answer and verified field');
     }
-    facts ??= new Map(prior.map(item => [item.field, item]));
-    facts.set(field, { field, value, answerRef, fieldEffect });
+    writes.set(field, { field, value, answerRef, fieldEffect });
   }
-  return facts && [...facts.values()];
+  return writes;
 }
 
 export function rootFactHistory(answers) {

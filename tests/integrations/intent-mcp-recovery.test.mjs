@@ -12,7 +12,7 @@ import { startLocalMcp } from '../../scripts/run-local-mcp.mjs';
 import { localModel } from '../../scripts/local-mcp-model.mjs';
 import { monthlyTimesheetModel } from './local-mcp-fixture.mjs';
 import { fixture, context, executableProposal } from '../integration/author-host-fixture.mjs';
-import { intentQuestion, reconcileRootFactAnswers, settledChoiceEvidence } from '../../src/author/intent-clarification.mjs';
+import { intentQuestion, reconcileRootFactAnswers, rootFactAnswerWrites, settledChoiceEvidence } from '../../src/author/intent-clarification.mjs';
 
 const source = { root: 'input', pointer: '' };
 const text = 'Inspect inventory without writing it.';
@@ -390,6 +390,133 @@ test('R1 C02: a nested field suggestion accepts current text without inventing a
     assert.deepEqual(answered.turn.facts, { policy: { months: 13 } });
     assert.equal(answered.turn.clarificationResults[0].status, 'resolved');
     assert.equal(calls, 2);
+  } finally { await sdk.dispose(); }
+});
+
+
+test('R5 C03 preserves exact structured root and choice receipts from a text turn', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'flowkit-r5-text-answer-'));
+  const file = path.join(dir, 'author.sqlite');
+  const schema = { type: 'object', properties: { period: { type: 'integer', minimum: 1 } }, required: ['period'] };
+  const requests = [], results = [];
+  let host;
+  const setup = () => fixture(file, { execution: {
+    request({ material: { request } }) {
+      requests.push(request);
+      const wire = { ...candidate, normalizedInput: request.input, nodes: [], relatedKeys: [], changes: [] };
+      if (!request.baseline) {
+        wire.historyCoverage = 'partial';
+        wire.issues = [missingFact('period'), proposedDecision('view', 'View', 'Which view is required?', source, ['summary', 'detail'])];
+      } else {
+        wire.kind = 'amendment';
+        wire.usedHistory = true;
+        const answer = request.clarification?.responses.find(item => item.kind === 'value');
+        if (answer) {
+          const { ref, revision } = answer;
+          wire.answers = [{ answerRef: { kind: 'answer', scopeRef: request.clarification.scopeRef, ref, revision },
+            field: { container: 'facts', ownerKey: null, field: 'period' } }];
+        } else {
+          const history = request.context?.settledRootFacts;
+          if (history) wire.observations = [observedFact('period', history.facts.period,
+            { root: 'context', pointer: '/settledRootFacts/facts/period' })];
+        }
+      }
+      return { outcome: 'complete', text: JSON.stringify(wire) };
+    },
+    async createSession(ports) {
+      return { intentRuntime: { async parse(request, options) {
+        const sdk = new Intent({ schema, executor: { id: 'text-structured-answers', generate: ({ input: material, signal }) =>
+          ports.request({ stage: 'intent', material }, { signal }) } });
+        try {
+          const result = await sdk.parse({ ...request, fields: 'all' }, options);
+          results.push(result);
+          return result;
+        } finally { await sdk.dispose(); }
+      } }, runtime: { validateResult: () => [], runAgentTask: () => assert.fail('A provisional baseline must not reach Proposal') } };
+    }
+  } });
+  const advance = (draft, turnId, material) => host.advanceTurn({ draftId: draft.id,
+    expectedStateVersion: draft.stateVersion, turnId, ...material }, context);
+  try {
+    const f = await setup(); host = f.host;
+    const draft = await f.start({ goal: 'Record the period and preferred view.' });
+    const ask = await advance(draft, 'ask', { input: draft.goal });
+    assert.equal(ask.status, 'needs-clarification', JSON.stringify(ask.diagnostics));
+    assert.equal(results[0].effective.coverage, 'partial');
+    const bindings = ask.questions.map(item => item.clarification.binding);
+    const root = bindings.find(item => item.target.kind === 'field');
+    const choice = bindings.find(item => item.answerForm.kind === 'choice');
+    const location = { container: 'facts', intentId: null, field: 'period', path: '/period' };
+    assert.deepEqual(root.target.location, location);
+    const input = 'Record the answers for the summary.';
+    const scopeRef = ask.id;
+    const settled = await advance(ask, 'mixed', { input, clarification: { scopeRef, responses: [
+      { ref: root.ref, revision: root.revision, kind: 'value', value: 13 },
+      { ref: choice.ref, revision: choice.revision, kind: 'choice', optionId: 'detail' }
+    ] } });
+    assert.equal(requests[1].input, input);
+    assert.equal(requests[1].context.settledRootFacts, undefined);
+    assert.equal(requests[1].baseline.coverage, 'partial');
+    assert.equal(settled.status, 'needs-revision');
+    assert.deepEqual(settled.questions, []);
+    const [factReceipt, choiceReceipt] = results[1].turn.clarificationResults;
+    const identity = ({ ref, revision }) => ({ kind: 'answer', scopeRef, ref, revision });
+    assert.deepEqual(factReceipt, { answerRef: identity(root), status: 'resolved',
+      fieldEffect: { fieldResultPointer: '/fieldResults/0', valuePointer: '/turn/facts/period' } });
+    assert.deepEqual(choiceReceipt, { answerRef: identity(choice), status: 'resolved', selectedOptionId: 'detail' });
+    assert.deepEqual(results[1].turn.facts, { period: 13 });
+    assert.deepEqual(results[1].fieldResults[0], { ...location, status: 'present', trigger: 'selection' });
+    assert.deepEqual(settled.clarificationResults, [factReceipt, choiceReceipt]);
+    await host.close(); host = undefined;
+    host = (await setup()).host;
+    const reopened = await host.readDraft({ draftId: draft.id }, context);
+    assert.deepEqual(reopened.clarificationResults, [factReceipt, choiceReceipt]);
+    await advance(reopened, 'followup', { input: 'Use the recorded answers.' });
+    assert.equal(requests.length, 3);
+    const material = requests[2];
+    assert.equal(material.input, 'Use the recorded answers.');
+    assert.equal(material.baseline.coverage, 'partial');
+    assert.deepEqual(material.context.settledRootFacts, { facts: { period: 13 }, provenance: [
+      { field: 'period', answerRef: factReceipt.answerRef, fieldEffect: factReceipt.fieldEffect }
+    ] });
+    assert.deepEqual(material.context.settledChoices, [{ target: choice.target,
+      option: choice.answerForm.options.find(item => item.id === 'detail'), receipt: choiceReceipt }]);
+    assert.equal(material.clarification, undefined);
+  } finally { await host?.close({ mode: 'cancel' }); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('R5 C03 leaves a root reply unresolved when a same-named owned field settles', async () => {
+  const schema = { type: 'object', properties: { period: { type: 'integer', minimum: 1 } }, required: ['period'] };
+  const sdk = new Intent({ schema, executor: { id: 'owned-field-scope', generate({ input: { request } }) {
+    const fact = missingFact('period');
+    const wire = { ...candidate, normalizedInput: request.input, issues: [{
+      ...fact, ownerKey: 'inspect', fieldTarget: { ...fact.fieldTarget, container: 'inputs' }
+    }] };
+    if (request.input === 'Record a root fact.') Object.assign(wire, { nodes: [], relatedKeys: [], changes: [], issues: [fact] });
+    return { outcome: 'complete', text: JSON.stringify(wire) };
+  } } });
+  try {
+    const scopeRef = 'scope';
+    const root = await sdk.parse({ input: 'Record a root fact.', fields: 'all' });
+    const owned = await sdk.parse({ input: text, fields: 'all' });
+    const bindingFor = (value, container) => intentQuestion(value.issues.find(issue =>
+      issue.clarification?.target.location.container === container), scopeRef, []).question.clarification.binding;
+    const bindings = [bindingFor(root, 'facts'), bindingFor(owned, 'inputs')];
+    const [rootBinding, ownedBinding] = bindings;
+    assert.equal(rootBinding.target.location.intentId, null);
+    assert.equal(ownedBinding.target.location.intentId, owned.effective.intents[0].id);
+    const responses = bindings.map(({ ref, revision }, i) => ({ ref, revision, kind: 'value', value: i ? 41 : 13 }));
+    const result = await sdk.parse({ baseline: owned.effective, fields: 'all', clarification: { scopeRef, bindings, responses } });
+    const makeRef = ({ ref, revision }) => ({ kind: 'answer', scopeRef, ref, revision });
+    assert.deepEqual(result.turn.facts, {});
+    assert.equal(result.effective.intents[0].inputs.period, 41);
+    assert.deepEqual(result.turn.clarificationResults, [
+      { answerRef: makeRef(rootBinding), status: 'unresolved' },
+      { answerRef: makeRef(ownedBinding), status: 'resolved',
+        fieldEffect: { fieldResultPointer: '/fieldResults/0', valuePointer: '/effective/intents/0/inputs/period' } }
+    ]);
+    assert.equal(result.fieldResults[0].intentId, ownedBinding.target.location.intentId);
+    assert.equal(rootFactAnswerWrites({ ...result.turn, fieldResults: result.fieldResults }, { scopeRef, bindings, responses }).size, 0);
   } finally { await sdk.dispose(); }
 });
 

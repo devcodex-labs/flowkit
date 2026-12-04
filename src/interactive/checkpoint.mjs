@@ -211,7 +211,8 @@ export function decodeCheckpoint(cp) {
     if (!keys(accepted,['requestId','kind','activation','attempt','canonicalDigest','acceptedRevision','payload','receivedAt'],['humanProof'])
       || !text(accepted.requestId) || !text(accepted.receivedAt) || !hasStepFrame(accepted.kind) || accepted.kind!==frame?.kind
       || accepted.activation!==frame?.activation || accepted.attempt!==frame?.attempt
-      || accepted.acceptedRevision!==revision || !object(accepted.payload)
+      || !count(accepted.acceptedRevision) || accepted.acceptedRevision<1 || accepted.acceptedRevision>revision
+      || (accepted.acceptedRevision!==revision && !execution.userPause) || !object(accepted.payload)
       || (accepted.kind==='human' ? !isHumanProof(accepted.humanProof) : accepted.humanProof!==undefined)) throw invalid();
     assertSHA256(accepted.canonicalDigest);
     const payload=accepted.payload;
