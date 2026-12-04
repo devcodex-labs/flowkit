@@ -393,7 +393,7 @@ function inspectIntentCandidate() {
   };
 }
 
-async function clarificationFixture(t, intentFor, { rejectFirst = false, ...overrides } = {}) {
+async function clarificationFixture(t, intentFor, { rejectFirst = false, proposal = executableProposal, ...overrides } = {}) {
   const seen = [];
   const model = localModel({ provider: 'openai', model: 'fixture', apiKey: 'fixture', async fetcher(_url, { body }) {
     const text = JSON.parse(body).input.at(-1).content;
@@ -416,7 +416,7 @@ async function clarificationFixture(t, intentFor, { rejectFirst = false, ...over
       const rejected = rejectFirst && seen.filter(call => call.stage === stage).length === 1;
       result = { passed: !rejected, findings: rejected ? ['Verify the retention period.'] : [] };
     } else {
-      const plan = structuredClone(executableProposal);
+      const plan = structuredClone(proposal);
       plan.coverage[0].intentId = input.effectiveIntent.goals[0].id;
       result = { rawText: JSON.stringify(plan) };
     }
@@ -451,6 +451,49 @@ function interpretedAnswer(result, input, optionId) {
     interpretation: { explanation: 'The current reply states the requested answer.', sources: [{ root: 'input', pointer: '' }],
       ...(optionId ? { optionId } : {}) } }];
 }
+
+test('R2 C04: a single-goal Standard Plan asks only about an undecided control', async t => {
+  const contract = { input: { type: 'object', properties: { score: { type: 'integer' } },
+    required: ['score'], additionalProperties: false } };
+  const accepted = { id: 'accepted', kind: 'terminal', name: 'Accepted', options: { status: 'succeeded' } };
+  const branches = [{ when: 'score >= 80', next: 'accepted' }, { when: 'true', next: 'below-threshold' }];
+  const threshold = { id: 'threshold', kind: 'business-decision', blocking: true, description: 'What minimum score qualifies?',
+    options: [{ value: '80', label: '80', reason: 'Accept scores of 80 or higher' },
+      { value: '90', label: '90', reason: 'Require scores of 90 or higher' }], recommended: '80' };
+  for (const missing of [false, true]) {
+    const nodes = missing ? [accepted] : [
+      { id: 'classify', kind: 'condition', name: 'Classify score', options: { branches } },
+      accepted, { id: 'below-threshold', kind: 'terminal', name: 'Below threshold', options: { status: 'failed' } }
+    ];
+    const goal = 'Read the required integer score. ' + (missing ?
+      'Succeed at or above the threshold and otherwise fail. The qualifying score is undecided.' :
+      'Succeed at 80 or higher and fail below 80. Return terminal status only. Do not write anything.');
+    const proposal = { entryNodeId: nodes[0].id, nodes, edges: [], contract,
+      ...(missing ? { unresolvedIssues: [threshold] } : {}),
+      coverage: [{ intentId: 'goal', status: 'covered', coveredBy: nodes.map(node => node.id) }] };
+    const f = await clarificationFixture(t, result => {
+      result.normalizedInput = result.nodes[0].goal = result.changes[0].description = goal;
+    }, { proposal });
+    const result = await f.advance(await f.start({ goal }), 'score', goal);
+    assert.deepEqual(f.seen.map(({ stage }) => stage), missing ? ['intent', 'proposal'] : ['intent', 'proposal', 'semantic-review']);
+    const intent = f.seen[1].input.effectiveIntent;
+    assert.equal(intent.goals.length, 1);
+    assert.deepEqual(intent.constraints, []);
+    assert.equal(intent.relations?.length ?? 0, 0);
+    if (missing) {
+      assert.equal(result.status, 'needs-clarification');
+      assert.deepEqual(result.questions.map(({ id, recommended }) => [id, recommended]), [['threshold', '80']]);
+      assert.equal(result.candidate, null);
+    } else {
+      assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+      assert.deepEqual(f.seen[2].input.candidateDiff.compilerEvidence.conditions, [{ nodeId: 'classify', firstMatch: branches }]);
+      assert.deepEqual(result.questions, []);
+      assert.equal(result.reviewReceipt.qualified, true);
+      assert.equal(result.reviewReceipt.candidateHash, result.candidate.hash);
+      assert.equal(result.approvalReceipt, null);
+    }
+  }
+});
 
 test('IR-04-R1: the formal SDK can ground a finite conflict in the pure user context root', async t => {
   let pointer = '';

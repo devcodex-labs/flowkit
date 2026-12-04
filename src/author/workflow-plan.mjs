@@ -266,18 +266,6 @@ export function createWorkflowPlan(draft, intent, proposal, previous, sourceHash
   for (const assumption of assumptions) {
     if (assumption.requiresConfirmation) issues.push(issue(`assumption-${assumption.id}`, assumption.statement));
   }
-  const onlyGoal = intent.goals.length === 1 && intent.constraints.length === 0 && !intent.relations?.length;
-  const introducesControls = nodes.some(node => ['condition', 'verification', 'parallel', 'loop', 'human'].includes(node.kind));
-  if (draft.operation === 'create' && mode === 'standard' && onlyGoal && introducesControls && !issues.some(item => item.blocking)) {
-    issues.push({
-      ...issue('workflow-control-policy', 'Which rules should govern the proposed branches, failure paths, or approvals?'),
-      options: [
-        { value: 'provide-rules', label: 'Specify the decision rules', reason: 'Use the actual branch, failure, or approval rules before building.' },
-        { value: 'keep-draft', label: 'Keep this as a draft', reason: 'Wait until the intended behavior is decided.' }
-      ],
-      recommended: 'provide-rules'
-    });
-  }
   for (const item of [...intent.goals, ...intent.constraints]) {
     if (!coverage.some(entry => entry.intentId === item.id && entry.status === 'covered' &&
       Array.isArray(entry.coveredBy) && entry.coveredBy.length > 0 && entry.coveredBy.every(nodeId => ids.has(nodeId)))) {

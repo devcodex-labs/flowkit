@@ -177,9 +177,13 @@ test('Human repair diagnostics reach the Author task, persisted draft and author
     assert.equal(failed.candidate, undefined);
     assert.deepEqual(observed.map(task => task.node.id), ['proposal', 'plan-repair', 'plan-repair']);
     for (const task of observed) {
-      assert.match(task.task.description, /A Condition branch to the failed Terminal is invalid/);
-      assert.match(task.input.catalogSnapshot.generalDocumentation.text, /Human 审批与 Plan 修订/);
+      assert.match(task.task.description, /Apply the bundled Author guide’s Human approval and Plan repair rules/);
+      assert.doesNotMatch(task.task.description, /Three-result repair permits only/);
+      const guide = task.input.catalogSnapshot.generalDocumentation.text;
+      assert.match(guide, /Human 审批与 Plan 修订/);
+      assert.match(guide, /第二条 Condition 边不能直接走 `blocked`/);
     }
+    assert.match(observed[1].task.description, /repair\.ownerHumanId, repair\.rule and repair\.edge\.optionPath/);
 
     const expected = { from: 'fix', to: 'blocked', role: 'condition-branch', optionPath: '/branches/1/next' };
     const fromRepair = observed[1].input.planDiagnostics.find(diagnostic => diagnostic.code === 'FK_C061');
