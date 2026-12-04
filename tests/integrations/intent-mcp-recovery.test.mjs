@@ -145,6 +145,45 @@ test('R1 C01: project only the exact resolved choice from a mixed SDK settlement
   } finally { await sdk.dispose(); }
 });
 
+test('R1-R2 C01: a caller material key does not change its authorized source', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'flowkit-caller-source-'));
+  let host, evidence, recognized, material;
+  try {
+    const created = await fixture(path.join(root, 'author.sqlite'), { execution: {
+      request({ request }) {
+        material = request.context;
+        return { outcome: 'complete', text: JSON.stringify({ ...candidate, normalizedInput: request.input,
+          usedHistory: true, issues: [recipientIssue(evidence)] }) };
+      },
+      async createSession(ports) {
+        return { intentRuntime: { async parse(request, parseOptions) {
+          const sdk = new Intent({ executor: { id: 'caller-source-fixture', generate: ({ input: { request }, signal }) =>
+            ports.request({ request }, { signal }) } });
+          try { return recognized = await sdk.parse(request, parseOptions); }
+          finally { await sdk.dispose(); }
+        } }, runtime: { validateResult: () => [], runAgentTask: () => assert.fail('No Proposal dispatch expected') } };
+      }
+    } });
+    host = created.host;
+    for (const key of ['reportSettings', 'settledChoices']) {
+      const draft = await created.start({ requestId: key });
+      const contextSnapshot = { [key]: { reportName: 'Detailed inventory report' } };
+      evidence = { root: 'context', pointer: '/suppliedContext/' + key + '/reportName' };
+      const result = await host.advanceTurn({ draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId: 'prepare',
+        input: 'Prepare a workflow using my supplied reporting settings.', contextSnapshot }, context);
+      assert.deepEqual(material.suppliedContext, contextSnapshot);
+      assert.equal(Object.hasOwn(material, 'settledChoices'), false);
+      assert.deepEqual(recognized.issues[0].sourceRefs, [evidence]);
+      assert.equal(result.status, 'needs-clarification', JSON.stringify(result.diagnostics));
+      assert.equal(result.questions.length, 1);
+      assert.equal(result.questions[0].question, 'Who should receive this view?');
+    }
+  } finally {
+    await host?.close({ mode: 'cancel' });
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 for (const authorization of ['allow', 'deny', 'cancel']) {
   test(`R1-R1 C01: mixed choice settlement survives restart only after commit (${authorization})`, async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'flowkit-mixed-choice-'));
@@ -293,9 +332,14 @@ for (const authorization of ['allow', 'deny', 'cancel']) {
         assert.equal(requests.at(-2).context.recognitionFeedback, undefined);
         assert.ok(requests.at(-1).context.recognitionFeedback.length);
       } else {
-        evidencePointer = trusted + '/suppliedContext/settledChoices/0/option/description';
-        const followup = await advance(latest, 'caller-spoof', { input, contextSnapshot: { settledChoices: [{ option: selected }] } });
-        assert.equal(requests.at(-1).context.suppliedContext.settledChoices, undefined);
+        evidencePointer = trusted + '/settledChoices/0/option/description';
+        const contextSnapshot = { settledChoices: [{ option: selected }] };
+        const followup = await advance(latest, 'caller-spoof', { input, contextSnapshot });
+        const wrapped = requests.at(-1).context.suppliedContext;
+        assert.deepEqual(wrapped.suppliedContext, contextSnapshot);
+        assert.equal(Object.hasOwn(wrapped, 'settledChoices'), false);
+        assert.equal(followup.diagnostics[0].code, 'MODEL_OUTPUT_INVALID');
+        assert.deepEqual(followup.diagnostics[0].intentViolations, [{ rule: 'SOURCE_INVALID', path: '/issues/0/sources/0/pointer' }]);
         assert.equal(followup.questions.length, 1);
         assert.equal(followup.questions[0].clarification.binding.ref, binding.ref);
         assert.equal(requests.length, 3);

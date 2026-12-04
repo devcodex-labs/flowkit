@@ -30,8 +30,6 @@ function userIntentSource({ root, pointer }, context, suppliedPath, pureUserCont
   let value = context;
   if (pointer === suppliedPath) return value != null;
   const parts = pointer.slice(suppliedPath.length + 1).split('/');
-  // This top-level history name is reserved for the projection from committed Turns.
-  if (parts[0] === 'settledChoices') return false;
   for (const part of parts) {
     if (/~(?![01])/u.test(part)) return false;
     const key = part.replaceAll('~1', '/').replaceAll('~0', '~');
