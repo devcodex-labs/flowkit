@@ -124,9 +124,9 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
   const currentSchema = { ...schema, properties: { retentionMonths: { type: 'integer', minimum: 20 } } };
   const previousValue = { root: 'context', pointer: '/settledRootFacts/facts/retentionMonths' };
   let host;
-  function receiptPayload(id) {
+  function turnPayload(id, turnId) {
     const db = new DatabaseSync(file, { readOnly: true });
-    try { return db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(id, 'valid').payload; }
+    try { return db.prepare('SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id=?').get(id, turnId).payload; }
     finally { db.close(); }
   }
   try {
@@ -177,19 +177,33 @@ test('B4 C20: Native structured fields persist the actual value and exact receip
     await assert.rejects(host.advanceTurn({ draftId: draft.id, expectedStateVersion: read.stateVersion,
       turnId: 'foreign-history', input: 'Show the recorded policy.' }, { ...context, principalId: 'another-owner' }), /owner scope/);
     assert.equal(requests.length, 1);
-    const receiptBefore = receiptPayload(draft.id);
+    const receiptBefore = turnPayload(draft.id, 'valid');
     revalidate = true;
     const rejected = await advance(read, 'review-rule', { input: 'Check the recorded period against the current policy.' });
     assert.deepEqual(requests[1].context.settledRootFacts.facts, { retentionMonths: 13 });
     assert.equal(rejected.status, 'needs-revision');
     assert.equal(rejected.intentObservation.issues[0].code, 'FIELD_VALUE_INVALID');
     assert.deepEqual(rejected.intentObservation.issues[0].sourceRefs, [previousValue]);
+    const attempt = JSON.parse(turnPayload(draft.id, 'review-rule'));
+    const settledWithoutEffect = await host.settleTurn({ draftId: draft.id, turnId: 'review-rule',
+      expectedStateVersion: rejected.stateVersion, evidenceRef: 'policy-review-no-effect', decision: 'confirm-no-effect' }, context);
+    const recorded = JSON.parse(turnPayload(draft.id, 'review-rule'));
+    assert.equal(settledWithoutEffect.retryRef, null);
+    assert.equal(recorded.retryRef, null);
+    assert.equal(recorded.attemptId, attempt.attemptId);
+    assert.deepEqual(recorded.attemptHistory, attempt.attemptHistory);
+    assert.deepEqual(recorded.budget, attempt.budget);
+    assert.equal(recorded.settlement.decision, 'confirm-no-effect');
+    assert.equal(recorded.settlement.observation.attemptId, attempt.attemptId);
+    assert.equal(recorded.settlement.observation.noEffect, true);
+    assert.equal(requests.length, 2);
     revalidate = false;
-    const needsAnswer = await advance(rejected, 'read-again', { input: 'Use the valid retention period.' });
+    const needsAnswer = await advance({ ...rejected, stateVersion: settledWithoutEffect.stateVersion }, 'read-again',
+      { input: 'Use the valid retention period.' });
     assert.equal(requests[2].context.settledRootFacts, undefined);
     assert.equal(needsAnswer.status, 'needs-clarification');
     assert.equal(needsAnswer.questions[0].clarification.binding.target.location.field, 'retentionMonths');
-    assert.equal(receiptPayload(draft.id), receiptBefore);
+    assert.equal(turnPayload(draft.id, 'valid'), receiptBefore);
   } finally {
     await host?.close({ mode: 'cancel' });
     await rm(root, { force: true, recursive: true });
@@ -286,17 +300,26 @@ for (const requestCap of [false, true]) test(requestCap ?
       stopped = await host.readDraft({ draftId: draft.id }, context);
     }
     assert.deepEqual(stopped.physicalOutstanding, []);
-    const settled = await host.settleTurn({ draftId: draft.id, turnId: 'withdraw', expectedStateVersion: stopped.stateVersion,
+    const settleAt = stateVersion => host.settleTurn({ draftId: draft.id, turnId: 'withdraw', expectedStateVersion: stateVersion,
       evidenceRef: 'fixture-no-effect', decision: 'confirm-no-effect' }, context);
+    const settled = await settleAt(stopped.stateVersion);
     assert.ok(settled.retryRef);
     const retry = { input, kind: 'retry', retryRef: settled.retryRef };
     const state = { ...stopped, stateVersion: settled.stateVersion };
     rows(draft.id, stored => { stored.rootFactAnswers[0].value = 14; });
     await assert.rejects(advance(state, 'withdraw', retry), /Root fact history changed/);
     assert.equal(rows(draft.id).turn.retryRef, settled.retryRef);
+    const revoked = await settleAt(settled.stateVersion);
+    assert.equal(revoked.retryRef, null);
+    assert.equal(rows(draft.id).turn.retryRef, null);
     assert.deepEqual(dispatch, ['intent', 'intent', 'proposal']);
     rows(draft.id, stored => { stored.rootFactAnswers = admitted.draft.rootFactAnswers; });
-    const completed = await advance(state, 'withdraw', retry);
+    const restored = await settleAt(revoked.stateVersion);
+    assert.ok(restored.retryRef);
+    assert.notEqual(restored.retryRef, settled.retryRef);
+    const latest = { ...state, stateVersion: restored.stateVersion };
+    await assert.rejects(advance(latest, 'withdraw', retry), /unconsumed, current no-effect settlement/);
+    const completed = await advance(latest, 'withdraw', { ...retry, retryRef: restored.retryRef });
     assert.equal(completed.status, 'candidate-ready', JSON.stringify(completed.diagnostics));
     assert.deepEqual(rows(draft.id).draft.rootFactAnswers, []);
     assert.equal(rows(draft.id).turn.budget.used.requests, dispatch.length - 1);

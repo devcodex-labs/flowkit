@@ -47,6 +47,8 @@ const countsPendingCandidate = draft => !!draft && !isTerminalDraft(draft) && !d
   (!!draft.candidate || !!draft.stageRecovery?.candidateHash) && !draft.savedReceipt;
 const turnDeadlineExpired = turn => turn.deadlineExpired === true || turn.failure?.code === 'FKA_DEADLINE' ||
   (turn.budget.deadlineMs !== undefined && Date.now() >= turn.budget.deadlineMs);
+const retryRootFactsMatch = (draft, turn) => turn.kind === 'review-only' ||
+  hash(draft.rootFactAnswers ?? []) === hash(turn.rootFactAnswers ?? []);
 
 function activeReviewRejection(draft) {
   if (!draft.candidate) return;
@@ -584,8 +586,7 @@ export async function createWorkflowAuthorHost(supplied) {
           const saved = turn.validatedStage;
           if (saved && (draft.stageRecovery?.turnId !== turn.turnId || saved.binding !== hash([stagePolicy, turn.fingerprint, draft.contentHash]) ||
               saved.digest !== hash(saved.value))) throw authorError('author-conflict', 'Validated stage does not match current content or Host policy');
-          if (turn.kind !== 'review-only' &&
-              hash(draft.rootFactAnswers ?? []) !== hash(turn.rootFactAnswers ?? [])) {
+          if (!retryRootFactsMatch(draft, turn)) {
             throw authorError('author-conflict', 'Root fact history changed after this turn was admitted');
           }
           if (turnDeadlineExpired(turn)) {
@@ -1074,7 +1075,8 @@ export async function createWorkflowAuthorHost(supplied) {
           if (turnDeadlineExpired(turn)) turn.deadlineExpired = true;
           const remaining = !turn.deadlineExpired && budget.used.requests < budget.limits.maxRequests &&
             budget.used.toolCalls < budget.limits.maxToolCalls && budget.used.ioCalls < budget.limits.maxIoCalls && budget.used.bytes < budget.limits.maxBytes;
-          turn.retryRef = remaining && !abandoned ? turn.retryRef ?? randomUUID() : null; turn.retryStateVersion = current.stateVersion + 1;
+          turn.retryRef = remaining && !abandoned && retryRootFactsMatch(current, turn) ? turn.retryRef ?? randomUUID() : null;
+          turn.retryStateVersion = current.stateVersion + 1;
           turn.status = abandoned ? 'abandoned' : 'failed'; turn.reconciliationRequired = false; current.reconciliationRequired = false;
           if (!abandoned && ['running', 'reconciliation-required'].includes(current.status)) current.status = 'failed';
           for (const receipt of Object.values(budget.reservations)) if (receipt.sideEffectStatus === 'unknown') {
