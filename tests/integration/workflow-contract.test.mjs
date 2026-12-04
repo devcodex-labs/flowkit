@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {compileArtifact,evalWhen,run,runArtifact,isControlSignal} from '../../src/index.mjs';
+import {compileArtifact,compileSource,evalWhen,run,runArtifact,isControlSignal} from '../../src/index.mjs';
 import {cancelInteractiveRun,compileInteractive,complete,createInteractiveHostContext,createSqliteInteractivePersistence,loadInteractiveProgram,resume,start} from '../../src/interactive/index.mjs';
 import {canonicalBytes,sha256Bytes} from '../../src/interactive/canonical.mjs';
 
@@ -12,6 +12,33 @@ export default defineWorkflow({id:'job',name:'Job',version:'1.0.0',contract:{
   input:{type:'object',properties:{intent:{type:'string',minLength:1}},required:['intent']},
   output:{type:'object',properties:{receipt:{type:'string',minLength:1}},required:['receipt']}
 },nodes:[terminal('done',{name:'Done',status:'succeeded'})]});`;
+
+test('Standard dataflow recognizes only guaranteed root input keys before a declared write',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'flowkit-standard-dataflow-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const property={type:'string'};
+  const required={type:'object',properties:{topic:property},required:['topic']};
+  const optional={type:'object',properties:{topic:property}};
+  const nested={type:'object',properties:{request:required},required:['request']};
+  const cases=[
+    ['required',required,'later',false],['optional',optional,'later',true],['undeclared',undefined,'later',true],
+    ['nested only',nested,'later',true],['no writer',undefined,'none',false],['earlier writer',optional,'earlier',false]
+  ];
+  for(const [name,input,order,warn] of cases){
+    const reader=`node('read',{name:'Read topic', description:'Read the workflow topic.',inputs:['topic'],
+      output:{type:'object',properties:{}},next:'${order==='later'?'write':'done'}'})`;
+    const writer=`action('write',{name:'Write topic',action:'write',writes:['topic'],next:'${order==='earlier'?'read':'done'}'})`;
+    const nodes=order==='earlier'?[writer,reader]:order==='later'?[reader,writer]:[reader];
+    nodes.push("terminal('done',{name:'Done',status:'succeeded'})");
+    const result=await compileSource(`import {defineWorkflow,node,action,terminal} from '@devcodex-labs/flowkit/dsl';
+      export default defineWorkflow({id:'topics',name:'Topics',version:'1.0.0',
+      ${input?'contract:'+JSON.stringify({input})+',':''}nodes:[${nodes.join(',')}]});`,
+    {filename:path.join(dir,'topics.workflow.js'),projectRoot:dir,skillCheck:false});
+    assert.ok(result.code,name);
+    assert.deepEqual(result.diagnostics.map(({code,severity,nodeId})=>({code,severity,nodeId})),
+      warn?[{code:'FK_C053',severity:'warning',nodeId:'read'}]:[],name);
+  }
+});
 
 test('the same root contract validates Standard source, exact artifact bytes and a persisted Interactive run',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'flowkit-root-contract-'));

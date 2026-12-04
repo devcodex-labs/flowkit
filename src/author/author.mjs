@@ -15,7 +15,6 @@ export function createWorkflowAuthor({ intentRuntime, capabilityGraph, publicati
       const result=await readAuthorDocument(capabilityGraph,pin,readDocumentUrl);
       const key=documentKey(result.evidence);readDocuments.delete(key);
       readDocuments.set(key,{pin:structuredClone(pin),evidence:structuredClone(result.evidence)});
-      if(readDocuments.size>64)readDocuments.delete(readDocuments.keys().next().value);
       return result;
     },
     async plan(draft, intent, proposal, { previous, graphContext, sourceHash } = {}) {

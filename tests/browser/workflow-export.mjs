@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
+import { checkCandidate, prepareStandardSkill } from '../../src/author/standard-artifact.mjs';
 import { artifactDigest } from '../../src/shared/artifact-identity.mjs';
 import { exportTrust, newExportKey, publicDelivery, readPortableExport } from '../../scripts/local-mcp-artifacts.mjs';
-import { readWorkflowPageData, workflowPage } from '../../scripts/workflow-viewer.mjs';
+import { defaultLayout, readWorkflowPageData, workflowPage } from '../../scripts/workflow-viewer.mjs';
+import { v45ViewLayout } from '../../examples/v45/view-layout.mjs';
 
 async function movingDots(page, selector) {
   await page.waitForFunction(target=>document.querySelector(target)?.hasAttribute('cx'),selector,{timeout:5000});
@@ -35,7 +36,7 @@ test('a signed V4.5 export works offline at four widths and two motion settings'
   };
   const {candidate}=await prepareStandardSkill(candidateOptions);
   assert.ok(candidate);
-  const key=newExportKey(), files=publicDelivery(candidate,key);
+  const key=newExportKey(), files=publicDelivery(candidate,key,v45ViewLayout(checkCandidate(candidate)));
   assert.deepEqual(Object.keys(files).sort(),['workflow.html','workflow.js','workflow.mmd']);
   assert.equal(readPortableExport(files,exportTrust([key.publicKey])).candidate.hash,candidate.hash);
   await Promise.all(Object.entries(files).map(([name,body])=>writeFile(path.join(temporary,name),body)));
@@ -46,6 +47,8 @@ test('a signed V4.5 export works offline at four widths and two motion settings'
   assert.equal(graph.artifactHash,artifactDigest(files['workflow.js']));
   assert.equal(graph.nodes.length,140);
   assert.equal(layout.nodes.length,142);
+  const generic=readWorkflowPageData(publicDelivery(candidate,key)['workflow.html']);
+  assert.deepEqual(generic.layout.phases,defaultLayout(graph).phases);
   const reauthoredFile=path.join(temporary,'reauthored.workflow.js');
   const originalSource=await readFile(candidateOptions.file,'utf8');
   await writeFile(reauthoredFile,'\n'+originalSource);
@@ -53,7 +56,8 @@ test('a signed V4.5 export works offline at four widths and two motion settings'
   const regenerated=readWorkflowPageData(publicDelivery(reauthored,key)['workflow.html']);
   assert.notEqual(regenerated.graph.artifactHash,graph.artifactHash);
   assert.notEqual(regenerated.graph.graphDigest,graph.graphDigest);
-  assert.deepEqual(regenerated.layout,layout);
+  assert.deepEqual(regenerated.layout.phases,defaultLayout(regenerated.graph).phases);
+  assert.throws(()=>v45ViewLayout(regenerated.graph),/exact example graph digest/);
   await writeFile(reauthoredFile,originalSource.replace("intent.status === 'ready'", "intent.status === 'other'"));
   const {candidate:changedPredicate}=await prepareStandardSkill({...candidateOptions,file:reauthoredFile});
   const changedLayout=readWorkflowPageData(publicDelivery(changedPredicate,key)['workflow.html']).layout;

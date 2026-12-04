@@ -2,11 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { artifactDigest } from '../src/shared/artifact-identity.mjs';
 import { checkCandidate } from '../src/author/standard-artifact.mjs';
-import { graphContentHash } from '../src/compiler/graph-snapshot.mjs';
 
 const resource = name => readFileSync(new URL('./workflow-viewer/' + name, import.meta.url), 'utf8');
 const template = resource('viewer.html').replace(/\r\n/g, '\n');
-const reference = JSON.parse(resource('v45-layout.json'));
 const embeddedData = '@@FLOWKIT_WORKFLOW_DATA@@';
 const controlsSlot = '<!-- FLOWKIT_HOST_CONTROLS -->';
 const dataStart = '<script id="workflow-data" type="application/json">';
@@ -16,7 +14,7 @@ if (!viewerScript || template.split(embeddedData).length !== 2 || template.split
 }
 const scriptHash = createHash('sha256').update(viewerScript).digest('base64');
 const shell = template.replace(/script-src 'sha256-[^']+'/, "script-src 'sha256-" + scriptHash + "'");
-export const viewerHash = artifactDigest(JSON.stringify([1, shell, reference]));
+export const viewerHash = artifactDigest(JSON.stringify([1, shell]));
 
 const edgeStyles = new Map([
   ['condition-branch', ['branch', '条件分支']],
@@ -29,29 +27,6 @@ const edgeStyles = new Map([
   ['parallel-member', ['parallel', '进入并行分支']],
   ['parallel-join', ['parallel', '汇合']],
 ]);
-
-/** Curated placements bind to the projected topology, independent of Program bytes and source locations. */
-export function viewerTopologyDigest(graph) {
-  const ordered = (rows, key) => rows.sort((left, right) => left[key] < right[key] ? -1 : left[key] > right[key] ? 1 : 0);
-  const edges = rows => ordered(rows.map(({ sourcePath: _path, ...edge }) => edge), 'edgeId');
-  return graphContentHash({
-    mode: graph.mode, workflowId: graph.workflowId, entryNodeId: graph.entryNodeId,
-    contractDigest: graph.contract?.digest ?? null,
-    nodes: ordered(graph.nodes.map(({ sourcePath: _path, line: _line, column: _column, ...node }) => node), 'id'),
-    regions: ordered([...graph.regions], 'ownerId'),
-    referenceEdges: edges(graph.referenceEdges), executionEdges: edges(graph.executionEdges)
-  });
-}
-
-function layoutFor(graph, definition) {
-  if (graph.graphDigest === reference.graphDigest ||
-    graph.workflowId === 'v45-software-delivery' && graph.mode === 'interactive-p2' &&
-    viewerTopologyDigest(graph) === reference.topologyDigest &&
-    // GraphSnapshot redacts predicate literals. Curated descriptions also depend on the exact predicates.
-    definition && graphContentHash(definition.nodes.filter(node => node.type === 'condition')
-      .map(({ id, branches }) => [id, branches]).sort()) === reference.conditionDigest) return reference.layout;
-  return defaultLayout(graph);
-}
 
 export function defaultLayout(graph) {
   const placements = new Map();
@@ -100,8 +75,8 @@ function scriptData(value) {
     '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-function annotatedLayout(graph,manifest,definition,viewLayout,descriptionSource='host') {
-  const layout=viewLayout??layoutFor(graph,definition);
+function annotatedLayout(graph,manifest,viewLayout,descriptionSource='host') {
+  const layout=viewLayout??defaultLayout(graph);
   if(manifest?.schemaVersion!==1||manifest.graphDigest!==graph.graphDigest||
       !Array.isArray(manifest.nodeDescriptions)||manifest.nodeDescriptions.length>graph.nodes.length)return layout;
   const nodeIds=new Set(graph.nodes.map(node=>node.id));
@@ -128,7 +103,7 @@ export function readWorkflowPageData(html) {
 }
 
 /** Assemble the confirmed offline viewer. The caller owns the same-origin confirmation form. */
-export function workflowPage({ graph, candidateHash, mermaid, definition, controls = '', runView, viewManifest, viewLayout, executionManifest, pendingSkillDigests, design, project }) {
+export function workflowPage({ graph, candidateHash, mermaid, controls = '', runView, viewManifest, viewLayout, executionManifest, pendingSkillDigests, design, project }) {
   if (!graph?.nodes?.length || typeof graph.graphDigest !== 'string') throw new TypeError('Missing compiled workflow graph');
   const executionBindings = new Map();
   for (const { nodeId, id, label } of executionManifest?.nodeRoles ?? []) executionBindings.set(nodeId, { nodeId, role: { id, label }, skills: [] });
@@ -146,7 +121,7 @@ export function workflowPage({ graph, candidateHash, mermaid, definition, contro
   const compiledNotes = executionManifest?.nodeDescriptions && { schemaVersion: 1, graphDigest: graph.graphDigest,
     nodeDescriptions: executionManifest.nodeDescriptions };
   const data = scriptData({ schemaVersion: 1, graph, ...(project ? {} : {
-    layout: annotatedLayout(graph,viewManifest ?? compiledNotes,definition,viewLayout,viewManifest ? 'host' : 'author') }),
+    layout: annotatedLayout(graph,viewManifest ?? compiledNotes,viewLayout,viewManifest ? 'host' : 'author') }),
     ...(candidateHash ? { candidateHash } : {}), ...(typeof mermaid==='string'?{mermaid}:{}), ...(runView ? { runView } : {}),
     ...(design ? { design } : {}), ...(project ? { project } : {}),
     ...(executionBindings.size ? { executionBindings: [...executionBindings.values()] } : {}) });
@@ -250,7 +225,7 @@ export async function workflowRunPage({ auth, ref, options, candidate, afterRevi
       '">更多产物</a>');
   }
   return workflowPage({ graph, candidateHash:candidate?.hash, mermaid:candidate?.files['workflow.mmd'],
-    definition:candidate?.manifest.workflowDefinition,executionManifest:candidate?.manifest,
+    executionManifest:candidate?.manifest,
     controls:links.join(' '),viewManifest:manifest,runView:{
     ...progress,...(live?{progressUrl:runPath+'/progress'}:{}),...(forkEnabled?{forkUrl:runPath+'/fork'}:{}),
     artifacts:artifacts?.items??null, artifactNext:artifacts?.next??null, artifactAfter,

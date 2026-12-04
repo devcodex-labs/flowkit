@@ -1901,7 +1901,7 @@ async function bindLocalMcp({ config, dependencies, host, port, mcpPath, namespa
           const dependencyStatus = unavailable.length ? '<p>当前宿主无法核对依赖，运行前需由宿主补齐或重新授权。</p><ul>' +
             unavailable.map(item => '<li>' + escapeHtml(item) + '</li>').join('') + '</ul>' : '';
           return html(res, workflowPage({ graph, candidateHash: draft.candidate.hash, controls: dependencyStatus + controls,
-            mermaid: draft.candidate.files['workflow.mmd'], definition: draft.candidate.manifest.workflowDefinition,
+            mermaid: draft.candidate.files['workflow.mmd'],
             executionManifest: draft.candidate.manifest, pendingSkillDigests: new Set(skillDrafts.map(skill => skill.manifest.digest)), viewLayout }));
         }
         if (req.method === 'POST' && action === 'confirm' && operator(req) && req.headers.origin === origin) {

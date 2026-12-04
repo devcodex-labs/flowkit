@@ -440,6 +440,52 @@ function retentionQuestion(category, sources, options = []) {
       target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Retention period' } } }) };
 }
 
+test('Author retains all selected Graph documents within the actual turn I/O budget', async t => {
+  for (const [count, maxIoCalls] of [[64, 300], [65, 300], [65, 96]]) {
+    const capabilityId = 'fixture::specs', revision = '1';
+    const documents = new Map(Array.from({ length: count }, (_, index) => {
+      const id = 'doc-' + index;
+      const text = 'Specification ' + index;
+      return [id, { id, text, contentHash: artifactDigest(text), source: { type: 'file', path: 'docs/' + id + '.md' } }];
+    }));
+    const reads = new Map();
+    const pins = [...documents.values()].map(({ id, contentHash }) => ({ kind: 'document', capabilityId, documentId: id, revision, contentHash }));
+    const f = await clarificationFixture(t, () => {}, {
+      budgetPolicy: { maxIoCalls }, proposal: { ...executableProposal, resourceRequirements: pins },
+      capabilityGraph({ requestContext }) {
+        assert.deepEqual(requestContext, context);
+        return {
+          getCapabilities({ ids }) {
+            assert.deepEqual(ids, [capabilityId]);
+            return { meta: { revision, completeness: 'complete' }, items: [{ capability: { id: capabilityId,
+              documents: [...documents.values()].map(({ id, source }) => ({ id, source })) } }] };
+          },
+          readDocument({ capabilityId: requested, documentId }) {
+            assert.equal(requested, capabilityId);
+            const { text, contentHash, source } = documents.get(documentId);
+            reads.set(documentId, (reads.get(documentId) ?? 0) + 1);
+            return { meta: { revision }, source, text, contentHash };
+          }
+        };
+      }
+    });
+    const result = await f.advance(await f.start(), 'document-selection', 'Inspect');
+    if (maxIoCalls === 96) {
+      assert.equal(result.diagnostics[0].code, 'FKA_BUDGET_EXHAUSTED');
+      assert.equal(result.candidate ?? null, null);
+      assert.deepEqual(f.seen.map(({ stage }) => stage), ['intent', 'proposal']);
+    } else {
+      assert.equal(result.status, 'candidate-ready', JSON.stringify(result.diagnostics));
+      const expected = pins.map(({ documentId }) => documentId);
+      assert.deepEqual(result.candidate.manifest.documents.map(({ documentId }) => documentId), expected);
+      const review = f.seen.find(({ stage }) => stage === 'semantic-review');
+      assert.deepEqual(review.input.resourceSnapshot.documents.map(({ evidence }) => evidence.documentId), expected);
+      assert.deepEqual([...reads.values()], expected.map(() => 2));
+      assert.equal(result.reviewReceipt.qualified, true);
+    }
+  }
+});
+
 function replyTo(draft, kind = 'input', fields = {}) {
   const { scopeRef, binding } = draft.questions.find(question => question.clarification).clarification;
   return { clarification: { scopeRef, responses: [{ ref: binding.ref, revision: binding.revision, kind, ...fields }] } };

@@ -26,11 +26,12 @@ export function analyzeDataflow(graph, literal, context) {
     }
   }
   const declared = new Set([...graph.writeSets.values()].flatMap(keys => [...keys]));
+  const requiredInputs = new Set(literal.definition.contract?.input?.required);
   const diagnostics = [];
   literal.definition.nodes.forEach((node, index) => {
     if (node.type !== 'agent') return;
     (node.inputs ?? []).forEach((key, inputIndex) => {
-      if (declared.has(key) && !inputs.get(node.id).has(key)) diagnostics.push(diagnostic(context.source, 'FK_C053',
+      if (declared.has(key) && !requiredInputs.has(key) && !inputs.get(node.id).has(key)) diagnostics.push(diagnostic(context.source, 'FK_C053',
         `Declared input ${key} has no writer on any reaching path`, literal.locations.get(`/nodes/${index}/inputs/${inputIndex}`), node.id));
     });
   });

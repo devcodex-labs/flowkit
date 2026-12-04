@@ -211,10 +211,12 @@ async function testReferenceDelivery(tool) {
   });
   const sourceGraph = checkCandidate(candidate);
   if (!importedFiles) assert.equal(sourceGraph.nodes.length, 140);
+  const sourceFiles = importedFiles ?? publicDelivery(candidate, sourceKey,
+    (await import('../examples/v45/view-layout.mjs')).v45ViewLayout(sourceGraph));
   const cookie = await browserIdentity(service);
   const origin = new URL(service.url).origin;
   const upload = await fetch(origin + '/sources', { method: 'POST', headers: { cookie, origin },
-    body: new URLSearchParams({ source: JSON.stringify(importedFiles ?? publicDelivery(candidate, sourceKey)) }) });
+    body: new URLSearchParams({ source: JSON.stringify(sourceFiles) }) });
   assert.equal(upload.status, 200);
   const { sourceRef } = await upload.json();
   const requestId = 'v45-cli-add';
