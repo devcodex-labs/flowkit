@@ -42,17 +42,45 @@ const missingFact = (field, options = []) => ({ key: field, ownerKey: null,
 const observedFact = (field, value, sourceRef, withdrawn = false) => ({ ownerKey: null, container: 'facts', field,
   presence: withdrawn ? 'unknown' : 'known', withdrawn, valueJson: withdrawn ? null : JSON.stringify(value),
   rawText: null, sources: [sourceRef], semantic: null });
+const proposedDecision = (key, label, question, sourceRef, options = []) => ({
+  key, ownerKey: null, fieldTarget: null, code: 'DECISION_MISSING', category: 'missing',
+  message: question, sources: [sourceRef], candidates: options.map(key => ({ key, description: key, intentKey: null, sources: [sourceRef] })),
+  questions: [{ key, question, optionKeys: options }],
+  clarification: { questionKey: key, target: { kind: 'proposedValue', owner: { kind: 'root' }, label } }
+});
+const recipientIssue = sourceRef => proposedDecision('recipient', 'Recipient', 'Who should receive this view?', sourceRef);
 
-test('B4-R1 issues only equivalent exclusive bindings and preserves distinct coordinates', () => {
+test('B4-R1 issues only equivalent exclusive bindings and preserves distinct coordinates', async () => {
   const location = { container: 'inputs', intentId: 'one', path: '/period', field: 'period' };
   const make = (target, basis = 'formal') => ({ category: 'data', code: 'FIELD_REQUIRED_MISSING',
     questions: [{ question: 'Which period?', optionIds: ['one'] }], candidates: [{ id: 'one', description: 'One month' }],
     clarification: { target, basis, questionIndex: 0 } });
-  const target = { kind: 'reference', intentId: 'one', referenceId: 'period' };
-  const issue = make(target);
-  const { question } = intentQuestion(issue, 'draft', []);
+  const wire = { ...candidate, issues: [{
+    key: 'inventory-target', ownerKey: 'inspect', fieldTarget: null, category: 'ambiguity', code: 'INVENTORY_TARGET',
+    message: 'The inventory target is ambiguous.', sources: [source],
+    candidates: ['warehouse', 'store'].map(key => ({ key, description: key, intentKey: null, sources: [source] })),
+    questions: [{ key: 'target', question: 'Which inventory?', optionKeys: ['warehouse', 'store'] }],
+    clarification: { questionKey: 'target', target: { kind: 'facet', facet: 'target' } }
+  }] };
+  const sdk = new Intent({ executor: { id: 'exclusive-binding-fixture', generate: () =>
+    ({ outcome: 'complete', text: JSON.stringify(wire) }) } });
+  let issue, question;
+  try {
+    const result = await sdk.parse({ input: text });
+    issue = result.issues.find(item => item.clarification?.target.kind === 'facet');
+    assert.ok(issue, JSON.stringify(result.issues));
+    assert.equal(issue.clarification.basis, 'proposed');
+    ({ question } = intentQuestion(issue, 'draft', []));
+    const { scopeRef, binding } = question.clarification;
+    const receipt = await sdk.parse({ baseline: result.effective, clarification: {
+      scopeRef, bindings: [binding], responses: [{ kind: 'choice', ref: binding.ref, revision: binding.revision,
+        optionId: binding.answerForm.options[0].id }]
+    } });
+    assert.equal(receipt.turn.clarificationResults[0].status, 'resolved');
+  } finally { await sdk.dispose(); }
   assert.deepEqual(intentQuestion(issue, 'draft', [question]), { conflict: false });
-  assert.deepEqual(intentQuestion(make(target, 'proposed'), 'draft', [question]), { conflict: true });
+  assert.deepEqual(intentQuestion({ ...issue, clarification: { ...issue.clarification, basis: 'formal' } },
+    'draft', [question]), { conflict: true });
   const mapped = structuredClone(question);
   mapped.clarification.binding.answerForm.options[0].value = 1;
   assert.deepEqual(intentQuestion(issue, 'draft', [mapped]), { conflict: true });
@@ -110,8 +138,174 @@ test('R1 C01: project only the exact resolved choice from a mixed SDK settlement
     const invalid = structuredClone(turn);
     invalid.result.clarificationResults[0].selectedOptionId = 'unknown';
     assert.deepEqual(settledChoiceEvidence([invalid], scopeRef, 8), []);
+    const partial = { ...turn, intentSettlement: [{ stateVersion: 6, clarificationResults: [receipts[0], receipts[2]] }] };
+    assert.deepEqual(settledChoiceEvidence([partial], scopeRef, 5), []);
+    assert.deepEqual(settledChoiceEvidence([partial], scopeRef, 6), settledChoiceEvidence([turn], scopeRef, 8));
+    assert.equal(settledChoiceEvidence([partial], scopeRef, 8).length, 1);
   } finally { await sdk.dispose(); }
 });
+
+for (const authorization of ['allow', 'deny', 'cancel']) {
+  test(`R1-R1 C01: mixed choice settlement survives restart only after commit (${authorization})`, async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'flowkit-mixed-choice-'));
+    const file = path.join(root, 'author.sqlite');
+    const controller = new AbortController();
+    const requests = [];
+    const trusted = '/suppliedContext';
+    let phase = 'ask', host, evidencePointer, beforeCommitVersion;
+    const options = {
+      hostExecutionContracts: [{ id: 'inspect', version: 'test', kind: 'action', effect: 'read-only', reads: [],
+        writes: [], roles: ['operator'], rules: ['Inspect without writes.'], implementationDigest: 'sha256:' + '1'.repeat(64) }],
+      authorization: {
+        async authorize({ action, draftId }) {
+          if (phase === 'mixed' && action === 'advance-commit') {
+            beforeCommitVersion = (await host.readDraft({ draftId }, context)).stateVersion;
+            if (authorization === 'cancel') controller.abort();
+            return authorization !== 'deny';
+          }
+          return true;
+        },
+        resolveApplicableSafetyPolicies: () => [],
+        async verifySettlement({ draftId, turnId, attemptId, evidenceRef, resultHash }) {
+          return { draftId, turnId, attemptId, evidenceRef, resultHash, verified: true, physicalDone: true, noEffect: true };
+        }
+      },
+      execution: {
+        request({ request }) {
+          requests.push(request);
+          const wire = structuredClone(candidate);
+          wire.normalizedInput = request.input;
+          if (request.baseline) {
+            wire.kind = 'amendment';
+            wire.usedHistory = true;
+            wire.nodes[0].priorRef = { root: 'baseline', pointer: '/intents/0' };
+            wire.changes[0].operation = 'modify';
+          }
+          wire.issues = phase === 'ask' ? [
+            proposedDecision('view', 'Inventory view', 'Which view is required?', source, ['detailed', 'summary'])
+          ] : phase === 'mixed' ? [{ key: 'materials', ownerKey: null, fieldTarget: null, code: 'CONTEXT_INCOMPLETE',
+            category: 'context', message: 'The reporting source is unavailable.', sources: [source], candidates: [], questions: [] }]
+            : [recipientIssue({ root: 'context', pointer: evidencePointer })];
+          if (phase === 'feedback') {
+            wire.usedHistory = true;
+            if (!request.context.recognitionFeedback) wire.relatedKeys.push('missing-intent');
+            const { scopeRef, responses: [{ ref, revision }] } = request.clarification;
+            wire.answers = [{ answerRef: { kind: 'answer', scopeRef, ref, revision },
+              interpretation: { explanation: 'The user supplied a recipient.', sources: [source] } }];
+            wire.issues = [proposedDecision('schedule', 'Delivery schedule', 'When should the selected view be delivered?',
+              { root: 'context', pointer: evidencePointer })];
+          }
+          return { outcome: 'complete', text: JSON.stringify(wire) };
+        },
+        async createSession(ports) {
+          return { intentRuntime: { async parse(request, parseOptions) {
+            const sdk = new Intent({ executor: { id: 'mixed-choice-fixture', generate: ({ input: { request }, signal }) =>
+              ports.request({ request }, { signal }) } });
+            try { return await sdk.parse(request, parseOptions); }
+            finally { await sdk.dispose(); }
+          } }, runtime: { validateResult: () => [], runAgentTask: () => assert.fail('No Proposal dispatch expected') } };
+        }
+      }
+    };
+    const advance = (draft, turnId, material, signal) => host.advanceTurn({
+      draftId: draft.id, expectedStateVersion: draft.stateVersion, turnId, ...material
+    }, context, signal);
+    function row(draftId) {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try { return JSON.parse(db.prepare("SELECT payload FROM fk_author_turns WHERE draft_id=? AND turn_id='mixed'").get(draftId).payload); }
+      finally { db.close(); }
+    }
+    try {
+      const created = await fixture(file, options);
+      host = created.host;
+      const draft = await created.start();
+      const pending = await advance(draft, 'ask', { input: text });
+      assert.equal(pending.status, 'needs-clarification', JSON.stringify(pending.diagnostics));
+      const { scopeRef, binding } = pending.questions[0].clarification;
+      const selected = binding.answerForm.options[0];
+      const material = { input: 'Continue the inventory work.', clarification: {
+        scopeRef, responses: [{ kind: 'choice', ref: binding.ref, revision: binding.revision, optionId: selected.id }]
+      } };
+      phase = 'mixed';
+      const processing = advance(pending, 'mixed', material, controller.signal);
+      if (authorization === 'cancel') await assert.rejects(processing, { name: 'AbortError' });
+      else await processing;
+      const settled = await host.readDraft({ draftId: draft.id }, context);
+      const first = row(draft.id);
+      assert.equal(first.result, undefined);
+      assert.equal(first.reconciliationRequired, false);
+      assert.equal(first.failure.sideEffectStatus, 'none');
+      assert.equal(requests.length, 2);
+      const receipt = { answerRef: { kind: 'answer', scopeRef, ref: binding.ref, revision: binding.revision },
+        status: 'resolved', selectedOptionId: selected.id };
+      if (authorization === 'allow') {
+        assert.equal(settled.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+        assert.deepEqual(settled.questions, []);
+        assert.deepEqual(first.intentSettlement, [{ stateVersion: beforeCommitVersion + 1, clarificationResults: [receipt] }]);
+        assert.ok(settled.stateVersion >= first.intentSettlement[0].stateVersion);
+      } else {
+        assert.equal(first.intentSettlement, undefined);
+        assert.deepEqual(settled.questions, pending.questions);
+        assert.equal((settled.clarificationResults ?? []).some(item => item.answerRef.ref === binding.ref), false);
+      }
+      await host.close({ mode: 'cancel' });
+      ({ host } = await fixture(file, options));
+      let latest = await host.readDraft({ draftId: draft.id }, context);
+      if (authorization === 'allow') {
+        await assert.rejects(advance(latest, 'closed-ref', { clarification: material.clarification }), { code: 'FKA_CONFLICT' });
+        const noEffect = await host.settleTurn({ draftId: draft.id, expectedStateVersion: latest.stateVersion,
+          turnId: 'mixed', decision: 'confirm-no-effect', evidenceRef: 'mixed-no-effect' }, context);
+        assert.ok(noEffect.retryRef);
+        latest = await advance({ ...latest, stateVersion: noEffect.stateVersion }, 'mixed', { ...material, kind: 'retry', retryRef: noEffect.retryRef });
+        assert.deepEqual(row(draft.id).intentSettlement, first.intentSettlement);
+        assert.equal(requests.at(-1).context.suppliedContext.settledChoices, undefined);
+        assert.equal(requests.at(-1).clarification.responses[0].ref, binding.ref);
+        assert.equal(row(draft.id).budget.used.requests, first.budget.used.requests + 1);
+      }
+      phase = 'followup';
+      const input = 'Continue with the selected view.';
+      if (authorization === 'allow') {
+        evidencePointer = trusted + '/settledChoices/1/option/description';
+        latest = await advance(latest, 'unknown-choice', { input });
+        assert.equal(latest.diagnostics[0].code, 'MODEL_OUTPUT_INVALID');
+        assert.equal(latest.questions.length, 0);
+        evidencePointer = trusted + '/settledChoices/0/receipt/selectedOptionId';
+        latest = await advance(latest, 'receipt-is-not-choice', { input });
+        assert.equal(latest.diagnostics[0].code, 'FKA_INTENT_CLARIFICATION_UNVERIFIED');
+        assert.equal(latest.questions.length, 0);
+        evidencePointer = trusted + '/settledChoices/0/option/description';
+        const followup = await advance(latest, 'use-choice', { input });
+        assert.equal(followup.status, 'needs-clarification', JSON.stringify(followup.diagnostics));
+        assert.equal(followup.questions.length, 1);
+        assert.deepEqual(requests.at(-1).context.suppliedContext.settledChoices, [{ target: binding.target, option: selected, receipt }]);
+        assert.equal(requests.at(-1).input, input);
+        assert.equal(requests.length, 6);
+        phase = 'feedback';
+        evidencePointer = trusted + trusted + '/settledChoices/0/option/id';
+        const nextBinding = followup.questions[0].clarification.binding;
+        const corrected = await advance(followup, 'feedback', { input: 'Send it to the inventory lead.', clarification: {
+          scopeRef, responses: [{ kind: 'input', ref: nextBinding.ref, revision: nextBinding.revision }]
+        } });
+        assert.equal(corrected.status, 'needs-clarification', JSON.stringify(corrected.diagnostics));
+        assert.equal(corrected.questions.length, 1);
+        assert.match(corrected.questions[0].question, /When should/);
+        assert.equal(requests.length, 8);
+        assert.equal(requests.at(-2).context.recognitionFeedback, undefined);
+        assert.ok(requests.at(-1).context.recognitionFeedback.length);
+      } else {
+        evidencePointer = trusted + '/suppliedContext/settledChoices/0/option/description';
+        const followup = await advance(latest, 'caller-spoof', { input, contextSnapshot: { settledChoices: [{ option: selected }] } });
+        assert.equal(requests.at(-1).context.suppliedContext.settledChoices, undefined);
+        assert.equal(followup.questions.length, 1);
+        assert.equal(followup.questions[0].clarification.binding.ref, binding.ref);
+        assert.equal(requests.length, 3);
+      }
+    } finally {
+      await host?.close({ mode: 'cancel' });
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+}
 
 test('R1 C02: a nested field suggestion accepts current text without inventing a structured value', async () => {
   const fieldTarget = { container: 'facts', field: 'policy', path: '/policy/months' };
@@ -433,12 +627,13 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
       wire.nodes[0].goal = request.input;
       wire.normalizedInput = request.input;
     }
-    if (phase === 'ask' || phase === 'open' || phase === 'choice-followup') wire.issues = [{ key: 'mode', ownerKey: null, fieldTarget: null, code: 'VIEW_SCOPE',
+    if (phase === 'ask' || phase === 'open') wire.issues = [{ key: 'mode', ownerKey: null, fieldTarget: null, code: 'VIEW_SCOPE',
       category: phase === 'open' ? 'missing' : 'conflict', message: 'Choose the inventory view.', sources: [source],
       candidates: phase === 'open' ? [] : ['summary','detail'].map(key => ({ key, description: key, intentKey: null, sources: [source] })),
       questions: [{ key: 'view', question: 'Which view should the workflow deliver?',
         optionKeys: phase === 'open' ? [] : ['summary','detail'] }],
       clarification: { questionKey: 'view', target: { kind: 'proposedValue', owner: { kind: 'root' }, label: 'Inventory view' } } }];
+    if (phase === 'choice-followup') wire.issues = [recipientIssue({ root: 'context', pointer: '/settledChoices/0/option/description' })];
     if (phase === 'text-answer') {
       assert.equal(request.input, 'Deliver a read-only summary of inventory discrepancies.');
       assert.deepEqual(request.context.priorInputs, [text]);
@@ -617,6 +812,8 @@ for (const transport of ['native', 'intent-mcp']) test(`B4 C20: ${transport} str
     const choiceFollowup = 'Continue using the chosen view.';
     const next = await prepare(current, 'choice-followup', choiceFollowup, { candidateHash });
     assert.equal(next.error, undefined, JSON.stringify(next.body));
+    assert.equal(next.body.status, 'needs-clarification', JSON.stringify(next.body.diagnostics));
+    assert.equal(next.body.questions.length, 1);
     const choiceMaterial = intentRequests.at(-1);
     assert.equal(choiceMaterial.input, choiceFollowup);
     assert.deepEqual(choiceMaterial.context?.settledChoices?.[0], { target: binding.target,

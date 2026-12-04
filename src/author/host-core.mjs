@@ -19,7 +19,7 @@ import { evalWhen } from '../when/evaluate.mjs';
 import { activityDeadline, checkTaskDeadline, createBudget, DEFAULT_TASK_BYTES, during, prepareTaskV2, taskDeadlineSignal } from '../runtime/tasks.mjs';
 import { authorDocumentWork } from './document-work.mjs';
 import { intentQuestion, intentResultForRequest, localRootFactAnswers, reconcileRootFactAnswers,
-  reportsMissingRootFact, rootFactHistory, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
+  reportsMissingRootFact, rootFactHistory, intentSettlementOnBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 // Resolve only references into the authorized dialogue or the actual supplied material.
 function userIntentSource({ root, pointer }, context, suppliedPath, pureUserContext) {
@@ -28,7 +28,11 @@ function userIntentSource({ root, pointer }, context, suppliedPath, pureUserCont
   if (pointer === '' && pureUserContext) return true;
   if (pointer !== suppliedPath && !pointer.startsWith(suppliedPath + '/')) return false;
   let value = context;
-  if (pointer !== suppliedPath) for (const part of pointer.slice(suppliedPath.length + 1).split('/')) {
+  if (pointer === suppliedPath) return value != null;
+  const parts = pointer.slice(suppliedPath.length + 1).split('/');
+  // This top-level history name is reserved for the projection from committed Turns.
+  if (parts[0] === 'settledChoices') return false;
+  for (const part of parts) {
     if (/~(?![01])/u.test(part)) return false;
     const key = part.replaceAll('~1', '/').replaceAll('~0', '~');
     if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key)) return false;
@@ -440,7 +444,7 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
       const mayRepairIntentOutput = draft.operation === 'create' && (!draft.candidate || !!turn.reviewRevision) && !baseline;
       const revisionEvidence = revisionIntentEvidence(draft, turn);
       const factHistory = rootFactAnswers.length ? rootFactHistory(rootFactAnswers) : undefined;
-      let factHistoryPath = (trustedContracts.length ? '/suppliedContext' : '') + '/settledRootFacts/facts';
+      let historyPath = trustedContracts.length ? '/suppliedContext' : '';
       const intentContext = draftContext || context != null || rootFactAnswers.length || choiceEvidence?.length ? {
         ...(draftContext ? { currentDraft: { ...draftContext, ...(revisionEvidence ? { revisionEvidence } : {}) } } : {}),
         ...(draftContext && turn.draftInputs.length > 1 ? { priorInputs: turn.draftInputs.slice(0, -1) } : {}),
@@ -466,12 +470,19 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
           const questions = unansweredIntentQuestions(draft.questions, receipts).filter(({ id, clarification }) =>
             clarification || id === 'execution-mode' && !draft.choices.executionMode ||
             id === 'target-version' && draft.operation === 'update' && draft.target.version === draft.previousCandidate.manifest.version);
-          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent, factHistory, factHistoryPath);
+          const { retained, conflict: factConflict } = reconcileRootFactAnswers(rootFactAnswers, intent, factHistory,
+            historyPath + '/settledRootFacts/facts');
           if (retained.length !== rootFactAnswers.length) retainedRootFactAnswers = retained;
+          // Only the selected option's identity and description are evidence for a related decision.
+          const selectedSources = new Set(choiceEvidence?.flatMap(({ option }, index) =>
+            ['id', 'description'].filter(key => typeof option[key] === 'string').map(key =>
+              historyPath + '/settledChoices/' + index + '/option/' + key)));
+          const decisionSource = ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext) ||
+            ref.root === 'context' && selectedSources.has(ref.pointer);
           let bindingConflict = false;
           for (const issue of intent.issues) {
             if (!issue.clarification || issue.category === 'context' || reportsMissingRootFact(issue, retained) ||
-              !issue.sourceRefs?.some(ref => userIntentSource(ref, suppliedContext, suppliedPath, pureUserContext))) continue;
+              !issue.sourceRefs?.some(decisionSource)) continue;
             const { question, conflict } = intentQuestion(issue, draft.id, questions);
             bindingConflict ||= conflict === true;
             if (question) questions.push(question);
@@ -481,8 +492,10 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
           const contextIssue = intent.issues.some(issue => issue.category === 'context');
           const intentObservation = { coverage: intent.coverage, unresolved: intent.unresolved, issues: intent.issues };
           const blocked = { ...(revisionEvidence ? {} : { intentObservation }), clarificationResults: receipts, questions };
-          // Only a validated semantic stop can settle facts outside the normal Core result.
-          if (retainedRootFactAnswers) blocked[settledRootFactsOnIntentBlock] = retainedRootFactAnswers;
+          // Only a validated semantic stop can settle Intent evidence outside the normal Core result.
+          if (retainedRootFactAnswers || receipts.length) {
+            blocked[intentSettlementOnBlock] = { rootFacts: retainedRootFactAnswers, receipts };
+          }
           if (factConflict || bindingConflict) {
             throw Object.assign(authorError('FKA_INTENT_CLARIFICATION_CONFLICT', factConflict ?
               'Intent conflicts with a verified root fact. An exact replacement or withdrawal is required.' :
@@ -518,7 +531,7 @@ export async function executeAuthorCore({ draft, turn, choiceEvidence, options, 
             if (Array.isArray(error.details?.violations)) {
               request.context = { suppliedContext: request.context ?? null, recognitionFeedback: error.details.violations };
               suppliedPath = '/suppliedContext' + suppliedPath;
-              factHistoryPath = '/suppliedContext' + factHistoryPath;
+              historyPath = '/suppliedContext' + historyPath;
             }
             continue;
           }

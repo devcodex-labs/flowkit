@@ -4,7 +4,7 @@ import { INTENT_CONTRACT_VERSION } from '@devcodex/intent-runtime';
 import { authorError } from './host-budget.mjs';
 
 export { INTENT_CONTRACT_VERSION };
-export const settledRootFactsOnIntentBlock = Symbol('settledRootFactsOnIntentBlock');
+export const intentSettlementOnBlock = Symbol('intentSettlementOnBlock');
 
 export function intentClarification(draft, reply, requestContext) {
   const bindings = draft.questions.flatMap(question => question.clarification ? [question.clarification.binding] : []);
@@ -58,11 +58,18 @@ export function unansweredIntentQuestions(questions, receipts) {
 
 export function settledChoiceEvidence(turns, scopeRef, throughVersion) {
   const evidence = [];
+  const seen = new Set();
   const committed = turns.filter(turn => turn.draftId === scopeRef && turn.intentContract === INTENT_CONTRACT_VERSION &&
-    turn.intentClarification?.scopeRef === scopeRef && turn.result?.id === scopeRef && turn.result.stateVersion <= throughVersion);
-  committed.sort((left, right) => left.result.stateVersion - right.result.stateVersion);
-  for (const { intentClarification: { bindings, responses }, result } of committed) {
-    for (const receipt of result.clarificationResults ?? []) {
+    turn.intentClarification?.scopeRef === scopeRef).flatMap(turn => {
+    const entries = [...(turn.intentSettlement ?? [])];
+    if (turn.result?.id === scopeRef) {
+      entries.push({ stateVersion: turn.result.stateVersion, clarificationResults: turn.result.clarificationResults ?? [] });
+    }
+    return entries.filter(entry => entry.stateVersion <= throughVersion).map(entry => ({ ...entry, clarification: turn.intentClarification }));
+  });
+  committed.sort((left, right) => left.stateVersion - right.stateVersion);
+  for (const { clarification: { bindings, responses }, clarificationResults } of committed) {
+    for (const receipt of clarificationResults) {
       const { answerRef, status, selectedOptionId } = receipt;
       if (status !== 'resolved' || answerRef?.kind !== 'answer' || answerRef.scopeRef !== scopeRef || !selectedOptionId) continue;
       const matches = item => item.ref === answerRef.ref && item.revision === answerRef.revision;
@@ -70,7 +77,10 @@ export function settledChoiceEvidence(turns, scopeRef, throughVersion) {
       if (binding?.target.kind === 'field' || binding?.answerForm.kind !== 'choice' ||
           !responses.some(item => matches(item) && item.kind === 'choice' && item.optionId === selectedOptionId)) continue;
       const option = binding.answerForm.options.find(item => item.id === selectedOptionId);
-      if (option) evidence.push({ target: binding.target, option, receipt });
+      const identity = JSON.stringify([answerRef.ref, answerRef.revision]);
+      if (!option || seen.has(identity)) continue;
+      seen.add(identity);
+      evidence.push({ target: binding.target, option, receipt });
     }
   }
   return evidence;

@@ -16,7 +16,7 @@ import { checkProfessionalSkill } from './professional-skills.mjs';
 import { discoverPublication, cleanupPublicationGeneration } from './host-discovery.mjs';
 import { authorError, budgetPolicy, newTurnBudget, positive, createTurnPorts, jsonBytes } from './host-budget.mjs';
 import { hasLongAuthorMaterials } from './document-work.mjs';
-import { INTENT_CONTRACT_VERSION, intentClarification, settledChoiceEvidence, settledRootFactsOnIntentBlock, unansweredIntentQuestions } from './intent-clarification.mjs';
+import { INTENT_CONTRACT_VERSION, intentClarification, intentSettlementOnBlock, settledChoiceEvidence, unansweredIntentQuestions } from './intent-clarification.mjs';
 
 const clone = value => structuredClone(value);
 const select = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -843,13 +843,16 @@ export async function createWorkflowAuthorHost(supplied) {
         if (!flight.pending.size) releaseFlight();
         return response;
       } catch (error) {
-        let settledRootFacts;
-        if (error[settledRootFactsOnIntentBlock] && !combined.aborted) {
+        const intentSettlement = error[intentSettlementOnBlock];
+        const hasIntentReceipts = !!error.clarificationResults?.length;
+        let intentCommitAuthorized = false;
+        if (intentSettlement && !combined.aborted) {
           try {
+            ports.check();
             const commitAuthorization = authorize('advance-commit', initial.collectionId, currentRequestContext, combined, { draftId: initial.id });
             track(commitAuthorization);
             await during(combined, () => commitAuthorization);
-            settledRootFacts = error[settledRootFactsOnIntentBlock];
+            intentCommitAuthorized = true;
           } catch (commitError) { error = commitError; }
         }
         const recordFailure = compact => mutate(input.draftId, undefined, (draft, state) => {
@@ -880,15 +883,24 @@ export async function createWorkflowAuthorHost(supplied) {
             draft.diagnostics = [diagnostic,
               ...(!compact && error.code === 'FKA_REPAIR_EXHAUSTED' ? error.repairDiagnostics ?? [] : [])];
             if (!compact && error.intentObservation) draft.intentObservation = error.intentObservation;
-            const receipts = !deadline && !combined.aborted && !current.reconciliationRequired ? error.clarificationResults : undefined;
-            if (!compact && receipts) draft.clarificationResults = receipts;
-            if (settledRootFacts && !deadline && !combined.aborted && !current.reconciliationRequired &&
-                current.baseContentHash === draft.contentHash && hash(draft.rootFactAnswers ?? []) === hash(current.rootFactAnswers ?? [])) {
-              draft.rootFactAnswers = settledRootFacts;
+            const commitIntent = intentCommitAuthorized && !deadline && !combined.aborted && !current.reconciliationRequired &&
+              current.executionToken === turn.executionToken && current.baseContentHash === draft.contentHash &&
+              hash(draft.rootFactAnswers ?? []) === hash(current.rootFactAnswers ?? []);
+            const receipts = commitIntent && !compact ? intentSettlement.receipts : undefined;
+            if (receipts?.length) {
+              const consumed = receipts.filter(receipt => unansweredIntentQuestions(draft.questions, [receipt]).length < draft.questions.length);
+              if (consumed.length) {
+                // Close bindings only in the same commit that records their settlement on this Turn.
+                (current.intentSettlement ??= []).push({ stateVersion: draft.stateVersion + 1, clarificationResults: consumed });
+              }
+              draft.clarificationResults = receipts;
             }
-            // An invalid/stalled reply has no settlement and cannot consume pending SDK questions.
-            draft.questions = (!compact && error.questions) || unansweredIntentQuestions(
-              draft.questions.filter(question => question.clarification), receipts ?? []);
+            if (commitIntent && intentSettlement.rootFacts) draft.rootFactAnswers = intentSettlement.rootFacts;
+            // An unauthorized or uncommitted answer cannot consume or replace pending questions.
+            if (!hasIntentReceipts || receipts) {
+              draft.questions = (!compact && error.questions) || unansweredIntentQuestions(
+                draft.questions.filter(question => question.clarification), receipts ?? []);
+            }
             draft.reviewReceipt = null; draft.approvalReceipt = null;
           }
           current.status = current.reconciliationRequired ? 'reconciliation-required' : draft.status; current.executionToken = null;
@@ -1148,7 +1160,7 @@ export async function createWorkflowAuthorHost(supplied) {
           for (const turn of turns) {
             delete turn.request; delete turn.result; delete turn.preparedResult; delete turn.priorReview; delete turn.priorApproval;
             delete turn.draftInputs; delete turn.draftContextSnapshot; delete turn.answeredPlanQuestionIds; delete turn.intentClarification;
-            delete turn.rootFactAnswers; delete turn.choiceHistoryVersion;
+            delete turn.rootFactAnswers; delete turn.choiceHistoryVersion; delete turn.intentSettlement;
             delete turn.reviewRevision; delete turn.reviewAuthorization;
             delete turn.validatedStage;
             turn.status = 'expired'; turn.retryRef = null; turn.executionToken = null; state.writeTurn(turn);
