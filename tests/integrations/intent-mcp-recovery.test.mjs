@@ -485,6 +485,131 @@ test('R5 C03 preserves exact structured root and choice receipts from a text tur
   } finally { await host?.close({ mode: 'cancel' }); await rm(dir, { recursive: true, force: true }); }
 });
 
+
+for (const scenario of ['compact mixed', 'compact withdrawal', 'partial']) {
+  test('R5-R1 C03 settles root facts and clarification evidence atomically: ' + scenario, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'flowkit-intent-settlement-'));
+    const file = path.join(dir, 'author.sqlite');
+    const withdraw = scenario === 'compact withdrawal';
+    const partial = scenario === 'partial';
+    const capacity = partial ? {} : { maxDraftBytes: 8500 };
+    const fields = withdraw ? ['priorPeriod'] : ['priorPeriod', 'period'];
+    const schema = { type: 'object', required: fields,
+      properties: Object.fromEntries(fields.map(field => [field, { type: 'integer', minimum: 1 }])) };
+    const requests = [], results = [];
+    let host, phase = 'ask';
+    const history = { root: 'context', pointer: '/settledRootFacts/facts/priorPeriod' };
+    const setup = () => fixture(file, { capacity, execution: {
+      request({ material: { request } }) {
+        requests.push(request);
+        const wire = { ...candidate, normalizedInput: request.input, nodes: [], relatedKeys: [], changes: [] };
+        if (phase === 'ask') {
+          wire.historyCoverage = 'partial';
+          wire.issues = fields.map(field => ({ ...missingFact(field), message: field + ' is missing.' }));
+          if (!withdraw) wire.issues.push(proposedDecision('view', 'View', 'Which view?', source, ['summary', 'detail']));
+        } else {
+          wire.kind = 'amendment';
+          wire.usedHistory = true;
+          if (request.context?.settledRootFacts?.facts.priorPeriod !== undefined) {
+            wire.observations = [observedFact('priorPeriod', 6, withdraw && phase === 'settle' ? source : history,
+              withdraw && phase === 'settle')];
+          }
+          const reply = request.clarification?.responses.find(response => response.kind === 'value');
+          if (reply) {
+            wire.answers = [{ answerRef: { kind: 'answer', scopeRef: request.clarification.scopeRef,
+              ref: reply.ref, revision: reply.revision }, field: { container: 'facts', ownerKey: null, field: 'period' } }];
+          }
+          if (phase === 'settle' && !partial) wire.issues = Array.from({ length: 8 }, (_, i) => ({
+            key: 'material-' + i, ownerKey: null, fieldTarget: null, category: 'context', code: 'CONTEXT_INCOMPLETE',
+            message: 'Missing source material ' + i + '. ' + 'The requested work requires this missing source. '.repeat(10),
+            sources: [source], candidates: [], questions: []
+          }));
+        }
+        return { outcome: 'complete', text: JSON.stringify(wire) };
+      },
+      async createSession(ports) {
+        return { intentRuntime: { async parse(request, options) {
+          const sdk = new Intent({ schema, executor: { id: 'settlement-capacity', generate: ({ input: material, signal }) =>
+            ports.request({ stage: 'intent', material }, { signal }) } });
+          try {
+            const result = await sdk.parse({ ...request, fields: 'all' }, options);
+            results.push(result);
+            return result;
+          } finally { await sdk.dispose(); }
+        } }, runtime: { validateResult: () => [], runAgentTask: () => assert.fail('A provisional baseline must not reach Proposal') } };
+      }
+    } });
+    const advance = (draft, turnId, material) => host.advanceTurn({ draftId: draft.id,
+      expectedStateVersion: draft.stateVersion, turnId, ...material }, context);
+    const read = (draftId, turnId) => host.createMcpOptions().store.authorTransaction(state => ({
+      draft: state.readDraft(draftId), turn: state.readTurn(draftId, turnId)
+    }));
+    const reply = ({ ref, revision }, answer) => ({ ref, revision, ...answer });
+    try {
+      const f = await setup(); host = f.host;
+      const initial = await f.start({ goal: 'Track periods.' });
+      const ask = await advance(initial, 'ask', { input: initial.goal });
+      assert.equal(ask.status, 'needs-clarification');
+      const bindings = ask.questions.map(question => question.clarification.binding);
+      const prior = bindings.find(binding => binding.target.location?.field === 'priorPeriod');
+      const period = bindings.find(binding => binding.target.location?.field === 'period');
+      const choice = bindings.find(binding => binding.answerForm.kind === 'choice');
+      const scopeRef = initial.id;
+      const seeded = await advance(ask, 'seed', { clarification: { scopeRef, responses: [reply(prior, { kind: 'value', value: 6 })] } });
+      assert.equal(requests.length, 1);
+      const before = read(scopeRef, 'seed');
+      assert.deepEqual(before.draft.rootFactAnswers.map(({ field, value }) => [field, value]), [['priorPeriod', 6]]);
+      phase = 'settle';
+      await advance(seeded, 'stop', withdraw ? { input: 'Withdraw the prior period.' } : {
+        input: partial ? 'Set the period. I am unsure which view to use.' : 'Use the supplied period and view.',
+        clarification: { scopeRef, responses: [reply(period, { kind: 'value', value: 13 }),
+          reply(choice, partial ? { kind: 'input' } : { kind: 'choice', optionId: 'detail' })] }
+      });
+      const { draft: after, turn } = read(scopeRef, 'stop');
+      const sdk = results.at(-1);
+      assert.equal(sdk.effective.coverage, 'partial');
+      assert.deepEqual(sdk.turn.clarificationResults.map(({ status }) => status),
+        withdraw ? [] : ['resolved', partial ? 'unresolved' : 'resolved']);
+      if (withdraw) {
+        assert.equal(sdk.fieldResults.find(({ field }) => field === 'priorPeriod').status, 'removed');
+        assert.deepEqual(after.rootFactAnswers, []);
+      } else {
+        assert.equal(sdk.turn.facts.period, 13);
+      }
+      if (partial) {
+        assert.ok(turn.result);
+        assert.deepEqual(after.questions.map(question => question.clarification.binding.ref), [choice.ref]);
+        assert.deepEqual(after.clarificationResults, sdk.turn.clarificationResults);
+      } else {
+        assert.equal(sdk.issues.filter(issue => issue.category === 'context').length, 8);
+        assert.equal(after.diagnostics[0].code, 'FKA_INTENT_CONTEXT_UNVERIFIED');
+        assert.equal(after.intentObservation, undefined, 'Full observation must fall back to a compact commit');
+        assert.equal(turn.result, undefined);
+        assert.equal(turn.intentSettlement, undefined);
+        assert.deepEqual(after.questions, before.draft.questions);
+        assert.deepEqual(after.clarificationResults, before.draft.clarificationResults);
+        if (!withdraw) assert.deepEqual(after.rootFactAnswers, before.draft.rootFactAnswers);
+      }
+      await host.close(); host = undefined;
+      host = (await setup()).host;
+      const reopened = await host.readDraft({ draftId: scopeRef }, context);
+      phase = 'followup';
+      await advance(reopened, 'followup', { input: 'Use the accepted reporting details.' });
+      assert.equal(requests.length, 3);
+      const observed = requests[2].context;
+      assert.equal(observed.settledChoices, undefined);
+      const priorEvidence = requests[1].context.settledRootFacts;
+      const expected = withdraw ? undefined : partial ? {
+        facts: { priorPeriod: 6, period: 13 },
+        provenance: [...priorEvidence.provenance, { field: 'period',
+          answerRef: sdk.turn.clarificationResults[0].answerRef, fieldEffect: sdk.turn.clarificationResults[0].fieldEffect }]
+      } : priorEvidence;
+      assert.deepEqual(observed.settledRootFacts, expected);
+      assert.deepEqual(read(scopeRef, 'seed').turn, before.turn);
+    } finally { await host?.close({ mode: 'cancel' }); await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
 test('R5 C03 leaves a root reply unresolved when a same-named owned field settles', async () => {
   const schema = { type: 'object', properties: { period: { type: 'integer', minimum: 1 } }, required: ['period'] };
   const sdk = new Intent({ schema, executor: { id: 'owned-field-scope', generate({ input: { request } }) {

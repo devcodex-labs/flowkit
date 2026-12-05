@@ -883,7 +883,9 @@ export async function createWorkflowAuthorHost(supplied) {
             draft.diagnostics = [diagnostic,
               ...(!compact && error.code === 'FKA_REPAIR_EXHAUSTED' ? error.repairDiagnostics ?? [] : [])];
             if (!compact && error.intentObservation) draft.intentObservation = error.intentObservation;
-            const commitIntent = intentCommitAuthorized && !deadline && !combined.aborted && !current.reconciliationRequired &&
+            // A compact failure may persist fact changes only when there are no omitted receipts.
+            const commitIntent = intentCommitAuthorized && (!compact || !hasIntentReceipts) &&
+              !deadline && !combined.aborted && !current.reconciliationRequired &&
               current.executionToken === turn.executionToken && current.baseContentHash === draft.contentHash &&
               hash(draft.rootFactAnswers ?? []) === hash(current.rootFactAnswers ?? []);
             const receipts = commitIntent && !compact ? intentSettlement.receipts : undefined;
