@@ -1,7 +1,0 @@
-{
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@devcodex-labs/flowkit": "1.0.0"
-  }
-}
