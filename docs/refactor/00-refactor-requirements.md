@@ -140,7 +140,7 @@ Intent Runtime、Capability Graph 及其他 V1 组件均不默认作为 V2 的�
 | 顺序 | 文档编号 | 建议文件名（位于 `docs/refactor/`） | 必须引用的上游文档 | 状态 |
 | --- | --- | --- | --- | --- |
 | 00 | FK-V2-REQ-001 | `00-refactor-requirements.md` | 无（总需求根文档） | 已确认；入库与远端状态见第 10 节 |
-| 01 | FK-V2-POS-001 | `01-positioning-and-boundaries.md` | REQ-001 | 仓库外修订讨论稿 v0.4，恢复细化及可选接入待确认 |
+| 01 | FK-V2-POS-001 | `01-positioning-and-boundaries.md` | REQ-001 | 仓库外专项讨论稿 v0.5，意图与双执行方向已采纳，API 场景待核阅 |
 | 02 | FK-V2-HOST-001 | `02-host-capability-research.md` | REQ-001、POS-001 | 待调研 |
 | 03 | FK-V2-DSL-001 | `03-workflow-dsl-design.md` | REQ-001、POS-001、HOST-001 | 第一阶段，待设计 |
 | 04 | FK-V2-AUTHOR-001 | `04-author-skill-design.md` | REQ-001、POS-001、HOST-001、DSL-001 | 第二阶段，待设计 |
@@ -265,7 +265,7 @@ V2 的最终验收至少覆盖：
 | --- | --- | --- | --- |
 | S00 | 总需求与管理规则确认 | 用户确认总需求、分支方案及文档与进度规则 | 已完成 |
 | S01 | V1 归档与 V2 main 初始化 | archive/v1 完整保留 V1，原 develop 完成重命名；main 仅保留已确认总需求及 AGENTS.md，提交并核验远端 | 已完成 |
-| S02 | 定位、核心价值、职责边界、非目标、成本及定价 | FK-V2-POS-001 经用户确认并入库 | 存储方向已确认，v0.4 仓库外讨论稿待核阅，Intent Runtime 与模型 API 接入边界待讨论 |
+| S02 | 定位、核心价值、职责边界、非目标、成本及定价 | FK-V2-POS-001 经用户确认并入库 | 存储、意图与双执行方向已确认，v0.5 API 专项细节待核阅，完整 S02 待确认 |
 | S03 | 宿主能力调研与 DSL 可行性 | FK-V2-HOST-001 有实际证据，经用户确认并入库 | 未开始 |
 | S04 | 第一阶段：Workflow DSL 设计 | FK-V2-DSL-001 经用户确认并入库 | 未开始 |
 | S05 | 第二阶段：Author Skill 设计 | FK-V2-AUTHOR-001 经用户确认并入库 | 未开始 |
@@ -281,7 +281,10 @@ V2 的最终验收至少覆盖：
 - v0.3 结构验证已保留原有全部 87 个编号，12 个领域共 123 个唯一职责边界（新增 36 项、调整 40 项）。28 个反例均关联编号，25 个表格的列数均一致。三轮文档级审查未发现仍需整改的文档冲突，第三方独立复审和真实宿主验收均未开展。定位与职责约束、商业形态及成本与定价仍待用户核阅和确认。
 - 用户已明确宿主执行须支持节点级持久化与恢复。默认数据访问层采用 monSQLize，数据库统一使用 MongoDB，本地开发与测试也使用 MongoDB，不采用 SQLite。用户表示本地环境已支持 MongoDB，本轮未实测本机数据库。
 - Chat 已阅读仓库外 v0.3 原稿和 Intent Runtime main 的 README、package.json，并参考此前实际读取的 monSQLize README、package.json。Intent Runtime 在所读源码中的版本为 3.0.0，npm 发布状态未核验。已生成仓库外 FK-V2-POS-001 v0.4 修订讨论稿，保留 123 个职责边界，新增 6 个反例，累计 34 个。v0.4 中曾提出将 Intent Runtime 作为 Author 的可选接入候选，接入方式仍待裁定。正式 Run 的默认持久化与恢复细化仍待确认。
-- 用户提出重新讨论是否默认结合 Intent Runtime 与上下文支持 FlowKit，并要求预留 OpenAI 等模型 API 接入执行，先讨论清楚接入边界。Chat 已读取仓库外 v0.4，查阅 V1 固定提交的 AGENTS、Host integration、Author、Direct Host 指南及 package.json，并核对 Intent Runtime main 的 README 和 package.json。本轮讨论覆盖自然语言 Author 的意图与上下文职责、直接 DSL 执行和节点恢复的边界，以及原生宿主与模型 API 接入的执行职责。具体默认行为、上下文契约和 API 执行适配方案仍待用户确认。v0.4 仍是仓库外待核阅稿。
+- 用户提出重新讨论是否默认结合 Intent Runtime 与上下文支持 FlowKit，并要求预留 OpenAI 等模型 API 接入执行，先讨论清楚接入边界。Chat 已读取仓库外 v0.4，查阅 V1 固定提交的 AGENTS、Host integration、Author、Direct Host 指南及 package.json，并核对 Intent Runtime main 的 README 和 package.json。本轮讨论覆盖自然语言 Author 的意图与上下文职责、直接 DSL 执行和节点恢复的边界，以及原生宿主与模型 API 接入的执行职责。当时相关方向仍待用户确认，v0.4 留在仓库外。
+- 用户已采纳 POS-INTENT-01～04 和 POS-HOST-01～06。Intent Runtime 为自然语言 Author 的正式依赖，使用显式上下文和基线，已有 DSL 的执行与恢复无需重复解析。执行支持原生宿主和模型 API 两个方向，原生模式复用宿主能力，API 模式按缺口做最小适配，两者共享 DSL、状态与恢复契约。通用 Agent 平台不在范围内，OpenAI Responses 为首选真实验证对象。
+- 应用户要求，Chat 进一步分析 API 执行 Loop 和相关场景，已核对 OpenAI 官方 Function Calling、Conversation state、Background、Tools、Structured Outputs、Agents SDK、Agents API、Programmatic tool calling 文档，并参考 V1 固定版本的 Host 和 Author 契约。已将上轮采纳决定同步到仓库外 FK-V2-POS-001 v0.5 专项讨论稿。该稿 616 行，保留 123 个 B 编号和原 34 个 AC，新增 17 个 API 场景与 10 个 AC，累计 44 个 AC。29 个完整表格通过结构检查。
+- API 节点内的 Agent/Tool Loop、外层 Workflow Loop、其他 API 接入候选以及场景和恢复细化仍属待核阅建议，具体实现尚未批准，本轮未开展真实集成验证。完整 S02 尚未确认或入库。
 - 归档前本地及远端 main/develop 均为 924d8f89733377592bf01b93313c702afa8841db，tree dec0812d38c537def694730fc7df0cff8865bcc1，共 539 个跟踪路径。本地与远端 archive/v1 均保留该提交和完整历史，原 develop 已重命名。其他本地分支及其独有提交均已保留。
 - V2 基线已正常推送，git ls-remote 核验远端 main 为 c12fc4768619eb022bbedac727ab573359afb1d7，tree c2134a35ec79e41715fefdfe748d3cc02f4fa6f5 仅含 AGENTS.md 和本总需求。初始化提交直接继承 V1 基线，后续进度同步沿用正常提交历史。
 - 经用户授权，GitHub API 仅移除了 main 的八项 V1 专属必需状态检查，返回 HTTP 204。对比操作前后的保护配置，管理员强制、禁止强推、禁止删除及其他保护设置均保持原值。V2 的 CI 检查及门禁待正式设计。
@@ -291,7 +294,7 @@ V2 的最终验收至少覆盖：
 
 S01 已完成，已核验远端 V2 文档基线和 V1 归档。
 
-唯一下一步为 S02：先确认 Intent Runtime 与上下文的职责及模型 API 接入执行的边界，再更新完整定位稿，继续讨论正式 Run 持久化与恢复细化、商业形态、成本与定价等未决事项。完整 S02 经用户确认后正式入库，同步更新 AGENTS.md 及本总需求，随后进入 S03。
+唯一下一步为 S02：先核阅 v0.5 的 API 执行 Loop 与场景边界，再继续讨论商业形态、成本与定价及其他未决事项，并复审完整定位稿。完整 S02 经用户确认后正式入库，同步更新 AGENTS.md 及本总需求，随后进入 S03。
 
 其后依次进行 S03 宿主能力调研 → S04 DSL 设计 → S05 Author Skill 设计 → S06 宿主驱动执行设计 → S07 整体复审 → S08 实施与验收计划 → S09 正式开发 → S10 最终验收。重构完成后可按用户决定清理阶段性文档，不计入必需步骤。
 
